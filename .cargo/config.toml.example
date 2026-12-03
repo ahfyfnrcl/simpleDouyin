@@ -1,0 +1,9 @@
+# Copy to .cargo/config.toml and fix the paths for your machine.
+[target.x86_64-pc-windows-gnu]
+linker = "C:/path/to/mingw64/bin/gcc.exe"
+ar = "C:/path/to/mingw64/bin/ar.exe"
+rustflags = ["-L", "C:/path/to/mpv-dev"]
+
+[env]
+# Folder holding libmpv-2.dll and libmpv.dll.a.
+MPV_DEV_DIR = "C:/path/to/mpv-dev"
