@@ -2,7 +2,8 @@
 //! and avatars (JPEG / WebP / PNG).
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::io::{Cursor, Read};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -13,9 +14,16 @@ use crate::douyin::UA;
 
 const WORKER_COUNT: usize = 4;
 const MAX_TEXTURES: usize = 384;
+const MAX_PENDING: usize = 96;
+const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_DECODE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_TEXTURE_BYTES: usize = 96 * 1024 * 1024;
+const MAX_DIM: u32 = 1280;
+
+type ImageKey = (String, u32);
 
 struct LoadedImage {
-    url: String,
+    key: ImageKey,
     image: Option<egui::ColorImage>,
 }
 
@@ -27,9 +35,10 @@ struct QueueState {
 pub struct ImageCache {
     queue: Arc<(Mutex<QueueState>, Condvar)>,
     rx: Receiver<LoadedImage>,
-    textures: HashMap<String, Option<egui::TextureHandle>>,
-    in_flight: HashSet<String>,
-    order: VecDeque<String>,
+    textures: HashMap<ImageKey, Option<egui::TextureHandle>>,
+    in_flight: HashSet<ImageKey>,
+    order: VecDeque<ImageKey>,
+    texture_bytes: usize,
 }
 
 impl ImageCache {
@@ -41,7 +50,7 @@ impl ImageCache {
             }),
             Condvar::new(),
         ));
-        let (tx, rx) = channel::<LoadedImage>();
+        let (tx, rx) = sync_channel::<LoadedImage>(8);
 
         for _ in 0..WORKER_COUNT {
             let q = Arc::clone(&queue);
@@ -56,6 +65,7 @@ impl ImageCache {
             textures: HashMap::new(),
             in_flight: HashSet::new(),
             order: VecDeque::new(),
+            texture_bytes: 0,
         }
     }
 
@@ -66,16 +76,21 @@ impl ImageCache {
             let Ok(done) = self.rx.try_recv() else {
                 break;
             };
-            self.in_flight.remove(&done.url);
+            self.in_flight.remove(&done.key);
             let handle = done.image.map(|img| {
-                ctx.load_texture(format!("img:{}", done.url), img, egui::TextureOptions::LINEAR)
+                let [w, h] = img.resolution();
+                self.texture_bytes += w * h * 4;
+                ctx.load_texture(format!("img:{:?}", done.key), img, egui::TextureOptions::LINEAR)
             });
-            self.textures.insert(done.url.clone(), handle);
-            self.order.push_back(done.url);
+            self.textures.insert(done.key.clone(), handle);
+            touch_lru(&mut self.order, &done.key);
 
-            while self.order.len() > MAX_TEXTURES {
+            while self.order.len() > MAX_TEXTURES || self.texture_bytes > MAX_TEXTURE_BYTES {
                 if let Some(old) = self.order.pop_front() {
-                    self.textures.remove(&old);
+                    if let Some(Some(tex)) = self.textures.remove(&old) {
+                        let [w, h] = tex.resolution();
+                        self.texture_bytes -= w * h * 4;
+                    }
                 }
             }
         }
@@ -87,14 +102,19 @@ impl ImageCache {
         if url.is_empty() {
             return None;
         }
-        if let Some(entry) = self.textures.get(url) {
-            return entry.as_ref();
+        let key = (url.to_owned(), max_dim.clamp(1, MAX_DIM));
+        if self.textures.contains_key(&key) {
+            touch_lru(&mut self.order, &key);
+            return self.textures.get(&key).and_then(Option::as_ref);
         }
-        if self.in_flight.insert(url.to_owned()) {
+        if !self.in_flight.contains(&key) && self.in_flight.len() < MAX_PENDING {
             let (lock, cv) = &*self.queue;
             if let Ok(mut q) = lock.lock() {
-                q.pending.push_back((url.to_owned(), max_dim));
-                cv.notify_one();
+                if !q.shutdown {
+                    q.pending.push_back(key.clone());
+                    self.in_flight.insert(key);
+                    cv.notify_one();
+                }
             }
         }
         None
@@ -112,9 +132,49 @@ impl Drop for ImageCache {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::ImageEncoder;
+
+    #[test]
+    fn lru_hit_moves_key_to_back_without_duplicates() {
+        let small = ("image".to_owned(), 96);
+        let large = ("image".to_owned(), 1280);
+        let mut order = VecDeque::new();
+        touch_lru(&mut order, &small);
+        touch_lru(&mut order, &large);
+        touch_lru(&mut order, &small);
+        assert_eq!(order.into_iter().collect::<Vec<_>>(), vec![large, small]);
+    }
+
+    #[test]
+    fn response_size_limit_is_enforced() {
+        assert_eq!(read_limited(&b"1234"[..], 4), Some(b"1234".to_vec()));
+        assert!(read_limited(&b"12345"[..], 4).is_none());
+        assert!(read_limited(&b"12345"[..], 0).is_none());
+    }
+
+    #[test]
+    fn oversized_image_dimensions_are_rejected() {
+        let mut bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bytes)
+            .write_image(&vec![0; 8193 * 4], 8193, 1, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        assert!(decode_image(&bytes).is_none());
+    }
+}
+
+fn touch_lru(order: &mut VecDeque<ImageKey>, key: &ImageKey) {
+    if let Some(index) = order.iter().position(|entry| entry == key) {
+        order.remove(index);
+    }
+    order.push_back(key.clone());
+}
+
 fn worker_loop(
     queue: Arc<(Mutex<QueueState>, Condvar)>,
-    tx: Sender<LoadedImage>,
+    tx: SyncSender<LoadedImage>,
     ctx: egui::Context,
 ) {
     let http = match reqwest::blocking::Client::builder()
@@ -153,7 +213,7 @@ fn worker_loop(
         };
 
         let image = fetch_and_decode(&http, &url, max_dim);
-        if tx.send(LoadedImage { url, image }).is_err() {
+        if tx.send(LoadedImage { key: (url, max_dim), image }).is_err() {
             return;
         }
         ctx.request_repaint();
@@ -173,8 +233,8 @@ fn fetch_and_decode(
     if !resp.status().is_success() {
         return None;
     }
-    let bytes = resp.bytes().ok()?;
-    let dyn_img = image::load_from_memory(&bytes).ok()?;
+    let bytes = read_limited(resp, MAX_RESPONSE_BYTES)?;
+    let dyn_img = decode_image(&bytes)?;
     let (w, h) = (dyn_img.width(), dyn_img.height());
     let resized = if w > max_dim || h > max_dim {
         dyn_img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
@@ -184,6 +244,22 @@ fn fetch_and_decode(
     let rgba = resized.to_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
     Some(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+}
+
+fn read_limited(reader: impl Read, limit: u64) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
+}
+
+fn decode_image(bytes: &[u8]) -> Option<image::DynamicImage> {
+    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    reader.limits(limits);
+    reader.decode().ok()
 }
 
 /// Computes aspect-fill ("object-fit: cover") UVs so cover images and avatars

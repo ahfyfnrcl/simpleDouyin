@@ -3,9 +3,11 @@
 mod danmaku;
 mod douyin;
 mod download;
+mod feed_history;
 mod image_cache;
 mod mpv_player;
 mod sign;
+mod settings_store;
 mod ui_icons;
 
 use std::collections::{HashMap, HashSet};
@@ -135,26 +137,104 @@ enum FetchMsg {
     },
 }
 
-/// Owns the Douyin client on its own thread: the client is not Send-friendly
-/// (blocking reqwest + its own state), and network I/O must never stall the UI.
-fn spawn_fetcher() -> (Sender<FetchReq>, Receiver<FetchMsg>) {
-    let (req_tx, req_rx) = channel::<FetchReq>();
+type RequestKind = std::mem::Discriminant<FetchReq>;
+type RequestToken = (RequestKind, u64);
+
+#[derive(Default)]
+struct RequestVersions {
+    next: u64,
+    current: HashMap<RequestKind, (String, u64)>,
+}
+
+impl RequestVersions {
+    fn register(&mut self, req: &FetchReq) -> Option<RequestToken> {
+        if matches!(req, FetchReq::LoginCookie { .. } | FetchReq::Logout) {
+            // Session changes stay FIFO and are never coalesced. Since the worker
+            // is serial, older authenticated results arrive before login/logout.
+            return None;
+        }
+        let kind = std::mem::discriminant(req);
+        if let FetchReq::Danmaku { aweme_id, .. } = req {
+            // All windows for the same video belong to one generation.
+            if let Some((id, version)) = self.current.get(&kind) {
+                if id == aweme_id {
+                    return Some((kind, *version));
+                }
+            }
+        }
+        self.next += 1;
+        let scope = match req {
+            FetchReq::Danmaku { aweme_id, .. } => aweme_id.clone(),
+            _ => String::new(),
+        };
+        self.current.insert(kind, (scope, self.next));
+        Some((kind, self.next))
+    }
+
+    fn is_current(&self, token: Option<RequestToken>) -> bool {
+        token.is_none_or(|(kind, version)| {
+            self.current.get(&kind).is_some_and(|(_, v)| *v == version)
+        })
+    }
+}
+
+struct QueuedRequest {
+    token: Option<RequestToken>,
+    req: FetchReq,
+}
+
+struct FetchResponse {
+    token: Option<RequestToken>,
+    msg: FetchMsg,
+}
+
+struct Fetcher {
+    tx: Sender<QueuedRequest>,
+    versions: Arc<std::sync::Mutex<RequestVersions>>,
+}
+
+impl Fetcher {
+    fn send(&self, req: FetchReq) -> Result<(), std::sync::mpsc::SendError<QueuedRequest>> {
+        let token = self.versions.lock().unwrap().register(&req);
+        self.tx.send(QueuedRequest { token, req })
+    }
+
+    fn is_current(&self, token: Option<RequestToken>) -> bool {
+        self.versions.lock().unwrap().is_current(token)
+    }
+}
+
+/// Own the client on a worker; discard superseded queued work and responses.
+/// Keep authenticated requests serial so login/logout ordering stays deterministic.
+fn spawn_fetcher() -> (Fetcher, Receiver<FetchResponse>) {
+    let (req_tx, req_rx) = channel::<QueuedRequest>();
     let (msg_tx, msg_rx) = channel();
+    let versions = Arc::new(std::sync::Mutex::new(RequestVersions::default()));
+    let worker_versions = Arc::clone(&versions);
 
     std::thread::spawn(move || {
         let mut client = match douyin::Client::new() {
             Ok(mut c) => {
                 if let Some(profile) = c.try_restore_session() {
-                    let _ = msg_tx.send(FetchMsg::SessionRestored(profile));
+                    let _ = msg_tx.send(FetchResponse {
+                        token: None,
+                        msg: FetchMsg::SessionRestored(profile),
+                    });
                 }
                 Some(c)
             }
             Err(e) => {
-                let _ = msg_tx.send(FetchMsg::FeedErr(e));
+                let _ = msg_tx.send(FetchResponse {
+                    token: None,
+                    msg: FetchMsg::FeedErr(e),
+                });
                 None
             }
         };
-        while let Ok(req) = req_rx.recv() {
+        while let Ok(QueuedRequest { token, req }) = req_rx.recv() {
+            if !worker_versions.lock().unwrap().is_current(token) {
+                continue;
+            }
             let Some(c) = client.as_mut() else { break };
             let msg = match req {
                 FetchReq::Feed => match c.feed() {
@@ -236,13 +316,13 @@ fn spawn_fetcher() -> (Sender<FetchReq>, Receiver<FetchMsg>) {
                     Err(err) => FetchMsg::JumpErr { seq, err },
                 },
             };
-            if msg_tx.send(msg).is_err() {
+            if msg_tx.send(FetchResponse { token, msg }).is_err() {
                 break;
             }
         }
     });
 
-    (req_tx, msg_rx)
+    (Fetcher { tx: req_tx, versions }, msg_rx)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -483,12 +563,13 @@ struct PlayerApp {
     player: mpv_player::Player,
     standby: mpv_player::Player,
     images: image_cache::ImageCache,
-    fetcher: Sender<FetchReq>,
-    responses: Receiver<FetchMsg>,
+    fetcher: Fetcher,
+    responses: Receiver<FetchResponse>,
 
     mode: ViewMode,
     items: Vec<douyin::FeedItem>,
     index: usize,
+    feed_offset: usize,
     author_page: AuthorPageState,
     liked_list: VideoListState,
     collected_list: VideoListState,
@@ -521,6 +602,7 @@ struct PlayerApp {
     page_fullscreen: bool,
     fullscreen: bool,
     settings: danmaku::AppSettings,
+    settings_writer: settings_store::SettingsWriter,
     danmaku_overlay: danmaku::DanmakuOverlay,
 
     // Interactive state
@@ -572,7 +654,7 @@ impl PlayerApp {
         let images = image_cache::ImageCache::spawn(cc.egui_ctx.clone());
         let brand_icon = load_brand_texture(&cc.egui_ctx);
         let icons = ui_icons::IconSet::load(&cc.egui_ctx);
-        let settings = danmaku::load_settings();
+        let settings = settings_store::load_settings();
 
         Self {
             player,
@@ -583,6 +665,7 @@ impl PlayerApp {
             mode: ViewMode::Feed,
             items: Vec::new(),
             index: 0,
+            feed_offset: 0,
             author_page: AuthorPageState::default(),
             liked_list: VideoListState::default(),
             collected_list: VideoListState::default(),
@@ -609,6 +692,7 @@ impl PlayerApp {
             page_fullscreen: false,
             fullscreen: false,
             settings,
+            settings_writer: settings_store::SettingsWriter::spawn(),
             danmaku_overlay: danmaku::DanmakuOverlay::default(),
             dragging_progress: false,
             drag_ratio: 0.0,
@@ -755,6 +839,15 @@ impl PlayerApp {
         if let Some(item) = self.items.get(self.index).cloned() {
             self.load_video_item(&item, dir);
         }
+    }
+
+    fn trim_feed_history(&mut self) {
+        self.feed_offset += feed_history::trim(
+            &mut self.items,
+            &mut self.index,
+            &mut self.seen_ids,
+            |item| item.id.as_str(),
+        );
     }
 
     fn play_author_index(&mut self, index: usize, slide_dir: f32) {
@@ -1427,7 +1520,10 @@ impl PlayerApp {
     }
 
     fn pump_network(&mut self) {
-        while let Ok(msg) = self.responses.try_recv() {
+        while let Ok(FetchResponse { token, msg }) = self.responses.try_recv() {
+            if !self.fetcher.is_current(token) {
+                continue;
+            }
             match msg {
                 FetchMsg::SessionRestored(profile) => {
                     let name = profile.nickname.clone();
@@ -1506,6 +1602,9 @@ impl PlayerApp {
                             self.prewarm_next();
                         }
                     }
+                    // Trim only after pending-advance uses old_len. The active
+                    // video, next URL and slide snapshot remain unchanged.
+                    self.trim_feed_history();
                 }
                 FetchMsg::FeedErr(e) => {
                     self.fetching = false;
@@ -1830,7 +1929,7 @@ impl PlayerApp {
 
     fn toggle_loudness_norm(&mut self) {
         self.settings.loudness_norm = !self.settings.loudness_norm;
-        danmaku::save_settings(&self.settings);
+        self.settings_writer.schedule(&self.settings);
         let meta = self.current().and_then(|it| it.loudness);
         self.player.set_loudness(self.settings.loudness_norm, meta);
         self.show_toast(if self.settings.loudness_norm {
@@ -1842,7 +1941,7 @@ impl PlayerApp {
 
     fn toggle_danmaku(&mut self) {
         self.settings.danmaku.enabled = !self.settings.danmaku.enabled;
-        danmaku::save_settings(&self.settings);
+        self.settings_writer.schedule(&self.settings);
         self.show_toast(if self.settings.danmaku.enabled {
             "弹幕：已开启 (D)"
         } else {
@@ -2286,7 +2385,7 @@ impl PlayerApp {
                     "推荐流".to_owned()
                 }
             } else {
-                format!("第 {} 条", self.index + 1)
+                format!("第 {} 条", self.feed_offset + self.index + 1)
             };
             let badge_galley = painter.layout_no_wrap(
                 count_text,
@@ -5344,7 +5443,9 @@ impl PlayerApp {
         let dl_saved = self.downloads.is_saved(dl_key);
         let dl_cyan = Color32::from_rgb(0x45, 0xd9, 0xe8);
         let (dl_label, dl_col, dl_txt_col, dl_tip) = if let Some(p) = dl_prog {
-            let txt = if p.total > 0 {
+            let txt = if p.queued {
+                "排队中".to_owned()
+            } else if p.total > 0 {
                 let pct = ((p.received.saturating_mul(100)) / p.total).min(99);
                 format!("{pct}%")
             } else if p.received >= 1024 * 1024 {
@@ -5375,7 +5476,7 @@ impl PlayerApp {
         if dl_left {
             let ctx = ui.ctx().clone();
             match self.downloads.start(item, &self.quality_pref, ctx) {
-                Ok(q) => self.show_toast(format!("开始下载（{q}）到「下载」文件夹…")),
+                Ok(q) => self.show_toast(format!("已加入下载队列（{q}），保存到「下载」文件夹…")),
                 Err(msg) => self.show_toast(msg),
             }
         } else if dl_right {
@@ -7236,7 +7337,7 @@ impl PlayerApp {
 
         if changed {
             self.settings.danmaku.clamp();
-            danmaku::save_settings(&self.settings);
+            self.settings_writer.schedule(&self.settings);
         }
     }
 
@@ -7541,6 +7642,34 @@ mod emoji_tests {
     use super::*;
 
     #[test]
+    fn superseded_requests_and_responses_are_rejected() {
+        let mut versions = RequestVersions::default();
+        let a = versions.register(&FetchReq::AuthorProfile { sec_uid: "a".into() });
+        let b = versions.register(&FetchReq::AuthorProfile { sec_uid: "b".into() });
+        let a_again = versions.register(&FetchReq::AuthorProfile { sec_uid: "a".into() });
+        assert!(!versions.is_current(a));
+        assert!(!versions.is_current(b));
+        assert!(versions.is_current(a_again));
+        // Other request types must not cancel each other.
+        versions.register(&FetchReq::Feed);
+        assert!(versions.is_current(a_again));
+    }
+
+    #[test]
+    fn danmaku_windows_share_video_generation() {
+        let mut versions = RequestVersions::default();
+        let request = |id: &str, start_ms| FetchReq::Danmaku {
+            aweme_id: id.into(), duration_ms: 100_000, start_ms, end_ms: start_ms + 32_000,
+        };
+        let first = versions.register(&request("a", 0));
+        let second = versions.register(&request("a", 32_000));
+        assert_eq!(first, second);
+        versions.register(&request("b", 0));
+        assert!(!versions.is_current(first));
+        assert!(versions.register(&FetchReq::Logout).is_none());
+    }
+
+    #[test]
     fn split_inline_emojis() {
         let mut map = HashMap::new();
         map.insert("[微笑]".into(), "https://e/smile.png".into());
@@ -7815,6 +7944,7 @@ impl eframe::App for PlayerApp {
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.settings_writer.flush();
         self.player.destroy_gl(gl);
         self.standby.destroy_gl(gl);
     }

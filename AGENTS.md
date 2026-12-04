@@ -28,8 +28,10 @@
   - 清晰度提取（`4K / 2K / 1080P / 720P / 540P / 智能`，跳过无音频的 `dash` 与 `adapt*`）与 `video.meta` EBU R128 响度元数据（LUFS / Peak）解析
 - `src/sign.rs`：SM3 哈希与抖音 `a_bogus` 签名实现。
 - `src/mpv_player.rs`：双实例 `libmpv` 播放器（`player` + `standby` 纯内存预热 `cache-on-disk=no`、`MPV_RENDER_API_TYPE_OPENGL` FBO 零拷贝渲染 + GPU `glBlitFramebuffer` 切屏快照、两阶段帧屏障、断点续播 `load_at`、实时 `hwdec-current` 状态与基于 `video.meta` LUFS + `alimiter` / `dynaudnorm` 的音量均衡）。
-- `src/danmaku.rs`：弹幕 32 秒窗口预拉调度、60fps 平滑插值时钟、多轨道防重叠排布、6 秒同文刷屏合并（`×N`）、弹幕样式与音量均衡设置持久化。
-- `src/download.rs`：后台流式无水印视频下载器（通过 Win32 `SHGetKnownFolderPath(FOLDERID_Downloads)` 定位系统「下载」文件夹、`.mp4.part` 原子落盘、自动清洗文件名与防重名、右键资源管理器定位文件）。
+- `src/danmaku.rs`：弹幕 32 秒窗口预拉调度、60fps 平滑插值时钟、多轨道防重叠排布、6 秒同文刷屏合并（`×N`）、弹幕样式与音量均衡设置数据结构（持久化见 `settings_store.rs`）。
+- `src/settings_store.rs`：设置加载与后台保存（400ms 防抖、同目录临时文件原子替换、失败保留快照重试、退出 flush）。设置变更统一走 `SettingsWriter::schedule`，不要在 UI 线程直接写盘。
+- `src/feed_history.rs`：推荐流上限 300 条，超限时保留当前条及最多 100 条前序历史，同步修正索引和去重集合；`feed_offset` 保持显示条数连续。
+- `src/download.rs`：固定 2 个工作线程、32 项等待队列的后台流式无水印视频下载器（通过 Win32 `SHGetKnownFolderPath(FOLDERID_Downloads)` 定位系统「下载」文件夹、`.mp4.part` 原子落盘、自动清洗文件名与防重名、右键资源管理器定位文件）。
 - `src/image_cache.rs`：4 线程异步图片下载与解码缓存（容量 384，提供 `paint_cover_image` 裁剪填充与 `paint_contain_image` 等比完整展示）。
 - `src/ui_icons.rs`：矢量控件图标、渐变与嵌入的 128×128 平滑抗锯齿 PNG 图标集（`IconSet`）。
 - `assets/`：

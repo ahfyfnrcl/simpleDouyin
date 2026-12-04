@@ -1,0 +1,232 @@
+//! Debounced settings persistence. Disk I/O runs off the UI thread.
+
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use crate::danmaku::AppSettings;
+
+const SAVE_DELAY: Duration = Duration::from_millis(400);
+
+enum SaveMsg {
+    Update(AppSettings),
+    Flush(Sender<io::Result<()>>),
+    Stop,
+}
+
+pub struct SettingsWriter {
+    tx: Sender<SaveMsg>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl SettingsWriter {
+    pub fn spawn() -> Self {
+        let (tx, rx) = mpsc::channel();
+        let path = settings_path();
+        let worker = thread::spawn(move || {
+            save_loop(rx, SAVE_DELAY, |settings| write_settings(&path, settings))
+        });
+        Self {
+            tx,
+            worker: Some(worker),
+        }
+    }
+
+    pub fn schedule(&self, settings: &AppSettings) {
+        let _ = self.tx.send(SaveMsg::Update(settings.clone()));
+    }
+
+    pub fn flush(&self) {
+        let (tx, rx) = mpsc::channel();
+        if self.tx.send(SaveMsg::Flush(tx)).is_ok() {
+            match rx.recv() {
+                Ok(Ok(())) => {}
+                result => eprintln!("settings flush failed: {result:?}"),
+            }
+        }
+    }
+}
+
+impl Drop for SettingsWriter {
+    fn drop(&mut self) {
+        let _ = self.tx.send(SaveMsg::Stop);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn save_loop(
+    rx: Receiver<SaveMsg>,
+    delay: Duration,
+    mut save: impl FnMut(&AppSettings) -> io::Result<()>,
+) {
+    let mut pending = None;
+    loop {
+        let msg = if pending.is_some() {
+            rx.recv_timeout(delay)
+        } else {
+            rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        };
+        match msg {
+            Ok(SaveMsg::Update(settings)) => pending = Some(settings),
+            Ok(SaveMsg::Flush(ack)) => {
+                let _ = ack.send(save_pending(&mut pending, &mut save));
+            }
+            Ok(SaveMsg::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if let Err(e) = save_pending(&mut pending, &mut save) {
+                    eprintln!("settings save on exit failed: {e}");
+                }
+                return;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Keep the latest snapshot on failure and retry after another delay.
+                if let Err(e) = save_pending(&mut pending, &mut save) {
+                    eprintln!("settings save failed: {e}");
+                }
+            }
+        }
+    }
+}
+
+fn save_pending(
+    pending: &mut Option<AppSettings>,
+    save: &mut impl FnMut(&AppSettings) -> io::Result<()>,
+) -> io::Result<()> {
+    if let Some(settings) = pending.as_ref() {
+        save(settings)?;
+        *pending = None;
+    }
+    Ok(())
+}
+
+fn settings_path() -> PathBuf {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        if !appdata.trim().is_empty() {
+            return PathBuf::from(appdata)
+                .join("douyin-egui")
+                .join("settings.json");
+        }
+    }
+    PathBuf::from(".douyin-egui-settings.json")
+}
+
+pub fn load_settings() -> AppSettings {
+    let Ok(raw) = std::fs::read_to_string(settings_path()) else {
+        return AppSettings::default();
+    };
+    let mut settings: AppSettings = serde_json::from_str(&raw).unwrap_or_default();
+    settings.danmaku.clamp();
+    settings
+}
+
+fn write_settings(path: &Path, settings: &AppSettings) -> io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_vec_pretty(settings)?;
+    // Use the same directory/volume for atomic rename, and never truncate the
+    // previous valid settings file before the replacement is fully written.
+    let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), fastrand::u64(..)));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(&json)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn updates_are_coalesced_and_flush_saves_latest() {
+        let (tx, rx) = mpsc::channel();
+        let (saved_tx, saved_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            save_loop(rx, Duration::from_secs(60), |s| {
+                saved_tx.send(s.danmaku.font_size).unwrap();
+                Ok(())
+            })
+        });
+        for size in [18.0, 20.0, 24.0] {
+            let mut settings = AppSettings::default();
+            settings.danmaku.font_size = size;
+            tx.send(SaveMsg::Update(settings)).unwrap();
+        }
+        let (ack_tx, ack_rx) = mpsc::channel();
+        tx.send(SaveMsg::Flush(ack_tx)).unwrap();
+        ack_rx.recv().unwrap().unwrap();
+        assert_eq!(saved_rx.try_recv().unwrap(), 24.0);
+        assert!(saved_rx.try_recv().is_err());
+        tx.send(SaveMsg::Stop).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn idle_timeout_saves_without_explicit_flush() {
+        let (tx, rx) = mpsc::channel();
+        let (saved_tx, saved_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            save_loop(rx, Duration::from_millis(20), |_| {
+                saved_tx.send(()).unwrap();
+                Ok(())
+            })
+        });
+        tx.send(SaveMsg::Update(AppSettings::default())).unwrap();
+        saved_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        tx.send(SaveMsg::Stop).unwrap();
+        worker.join().unwrap();
+        assert!(saved_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn stop_flushes_pending_update() {
+        let (tx, rx) = mpsc::channel();
+        let (saved_tx, saved_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            save_loop(rx, Duration::from_secs(60), |_| {
+                saved_tx.send(()).unwrap();
+                Ok(())
+            })
+        });
+        tx.send(SaveMsg::Update(AppSettings::default())).unwrap();
+        tx.send(SaveMsg::Stop).unwrap();
+        worker.join().unwrap();
+        saved_rx.try_recv().unwrap();
+    }
+
+    #[test]
+    fn failed_save_retains_pending_snapshot() {
+        let mut pending = Some(AppSettings::default());
+        assert!(save_pending(&mut pending, &mut |_| Err(io::Error::other("test"))).is_err());
+        assert!(pending.is_some());
+        save_pending(&mut pending, &mut |_| Ok(())).unwrap();
+        assert!(pending.is_none());
+    }
+
+    #[test]
+    fn atomic_save_replaces_existing_file() {
+        let dir = std::env::temp_dir().join(format!("medouyin-settings-{}", fastrand::u64(..)));
+        let path = dir.join("settings.json");
+        let mut settings = AppSettings::default();
+        write_settings(&path, &settings).unwrap();
+        settings.danmaku.font_size = 25.0;
+        write_settings(&path, &settings).unwrap();
+        let loaded: AppSettings = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(loaded.danmaku.font_size, 25.0);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
