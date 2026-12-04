@@ -2,9 +2,10 @@
 //! smooth 60fps renderer, and persisted playback settings.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, CornerRadius, FontId, Pos2, Rect, Vec2};
+use eframe::egui::{self, Color32, CornerRadius, FontId, Galley, Pos2, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 
 use crate::douyin::DanmakuItem;
@@ -13,6 +14,11 @@ pub const WINDOW_MS: u64 = 32_000;
 const BASE_FLIGHT_SECS: f32 = 8.5;
 const LANE_GAP_X: f32 = 34.0;
 const DEDUP_WINDOW_MS: u64 = 6_000;
+/// Cap danmaku-driven redraws to ~48Hz (exact 144/3 divisor on 144Hz panels).
+/// Using a non-zero delay avoids egui's `outstanding = 1` double-repaint and
+/// prevents 120/144Hz monitors from compositing the full video stage every refresh,
+/// while 60fps videos naturally drive danmaku at 60fps with zero extra frames.
+const DANMAKU_FRAME_INTERVAL: Duration = Duration::from_millis(21);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -71,10 +77,11 @@ impl Default for AppSettings {
 struct PlacedDanmaku {
     start_sec: f64,
     flight_sec: f64,
-    text: String,
-    count: u32,
     lane: usize,
+    text_galley: Arc<Galley>,
     text_w: f32,
+    badge_galley: Option<Arc<Galley>>,
+    badge_text_size: Vec2,
     badge_w: f32,
     total_w: f32,
 }
@@ -83,6 +90,7 @@ struct PlacedDanmaku {
 struct LayoutKey {
     stage_w_q: i32,
     stage_h_q: i32,
+    ppp_q: i32,
     font_q: i32,
     speed_q: i32,
     area_q: i32,
@@ -275,6 +283,7 @@ impl DanmakuOverlay {
         let key = LayoutKey {
             stage_w_q: (stage_rect.width() / 16.0).round() as i32,
             stage_h_q: (stage_rect.height() / 16.0).round() as i32,
+            ppp_q: (ctx.pixels_per_point() * 100.0).round() as i32,
             font_q: (settings.font_size * 2.0).round() as i32,
             speed_q: (settings.speed * 20.0).round() as i32,
             area_q: (settings.area_ratio * 20.0).round() as i32,
@@ -290,8 +299,6 @@ impl DanmakuOverlay {
         }
 
         let clip = painter.with_clip_rect(stage_rect);
-        let font = FontId::proportional(settings.font_size);
-        let badge_font = FontId::proportional((settings.font_size * 0.68).clamp(10.0, 16.0));
         let top_pad = 12.0;
         let alpha_fg = (settings.opacity.clamp(0.25, 1.0) * 255.0).round() as u8;
         let alpha_shadow = (settings.opacity.clamp(0.25, 1.0) * 190.0).round() as u8;
@@ -305,7 +312,11 @@ impl DanmakuOverlay {
 
         for dm in &self.placed {
             let elapsed = pos - dm.start_sec;
-            if elapsed < 0.0 || elapsed > dm.flight_sec {
+            if elapsed < 0.0 {
+                // `self.placed` is ordered by `start_sec`; remaining items are in the future.
+                break;
+            }
+            if elapsed > dm.flight_sec {
                 continue;
             }
             any_visible = true;
@@ -317,40 +328,37 @@ impl DanmakuOverlay {
                 continue;
             }
 
-            // Crisp soft drop-shadow + primary text
-            clip.text(
+            // Crisp soft drop-shadow + primary text using cached galleys (zero per-frame shaping).
+            clip.galley_with_override_text_color(
                 Pos2::new(x + 1.2, y + 1.4),
-                egui::Align2::LEFT_TOP,
-                &dm.text,
-                font.clone(),
+                Arc::clone(&dm.text_galley),
                 shadow,
             );
-            clip.text(
+            clip.galley_with_override_text_color(
                 Pos2::new(x, y),
-                egui::Align2::LEFT_TOP,
-                &dm.text,
-                font.clone(),
+                Arc::clone(&dm.text_galley),
                 fg,
             );
 
-            if dm.count > 1 && dm.badge_w > 0.0 {
-                let bx = x + dm.text_w + 5.0;
-                let bh = (settings.font_size * 0.92).max(15.0);
-                let by = y + (settings.font_size - bh) * 0.5 + 1.0;
-                let brect = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(dm.badge_w, bh));
-                clip.rect_filled(brect, CornerRadius::same((bh * 0.5) as u8), badge_bg);
-                clip.text(
-                    brect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    format!("×{}", dm.count),
-                    badge_font.clone(),
-                    badge_fg,
-                );
+            if let Some(badge_galley) = &dm.badge_galley {
+                if dm.badge_w > 0.0 {
+                    let bx = x + dm.text_w + 5.0;
+                    let bh = (settings.font_size * 0.92).max(15.0);
+                    let by = y + (settings.font_size - bh) * 0.5 + 1.0;
+                    let brect = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(dm.badge_w, bh));
+                    clip.rect_filled(brect, CornerRadius::same((bh * 0.5) as u8), badge_bg);
+                    let text_pos = brect.center() - dm.badge_text_size * 0.5;
+                    clip.galley_with_override_text_color(
+                        text_pos,
+                        Arc::clone(badge_galley),
+                        badge_fg,
+                    );
+                }
             }
         }
 
         if any_visible && !paused {
-            ctx.request_repaint();
+            ctx.request_repaint_after(DANMAKU_FRAME_INTERVAL);
         }
         any_visible
     }
@@ -399,18 +407,14 @@ impl DanmakuOverlay {
 
         for (offset_ms, text, count) in merged {
             let start_sec = offset_ms as f64 / 1000.0;
-            let text_w = painter
-                .layout_no_wrap(text.clone(), font.clone(), Color32::WHITE)
-                .size()
-                .x;
-            let badge_w = if count > 1 {
-                let bw = painter
-                    .layout_no_wrap(format!("×{count}"), badge_font.clone(), Color32::WHITE)
-                    .size()
-                    .x;
-                bw + 10.0
+            let text_galley = painter.layout_no_wrap(text, font.clone(), Color32::WHITE);
+            let text_w = text_galley.size().x;
+            let (badge_galley, badge_text_size, badge_w) = if count > 1 {
+                let bg = painter.layout_no_wrap(format!("×{count}"), badge_font.clone(), Color32::WHITE);
+                let sz = bg.size();
+                (Some(bg), sz, sz.x + 10.0)
             } else {
-                0.0
+                (None, Vec2::ZERO, 0.0)
             };
             let total_w = text_w + if badge_w > 0.0 { 5.0 + badge_w } else { 0.0 };
             let speed_px = (stage_w as f64 + total_w as f64) / flight;
@@ -449,10 +453,11 @@ impl DanmakuOverlay {
                 self.placed.push(PlacedDanmaku {
                     start_sec,
                     flight_sec: flight,
-                    text,
-                    count,
                     lane,
+                    text_galley,
                     text_w,
+                    badge_galley,
+                    badge_text_size,
                     badge_w,
                     total_w,
                 });
