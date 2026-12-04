@@ -357,7 +357,7 @@ struct SlideAnim {
     /// +1.0 = switching to next (slides up); -1.0 = switching to prev (slides down).
     dir: f32,
     started: Instant,
-    outgoing_tex: Option<egui::TextureHandle>,
+    outgoing_tex_id: Option<egui::TextureId>,
     outgoing_aspect: f32,
 }
 
@@ -505,7 +505,6 @@ struct PlayerApp {
     current_load_seq: u64,
     eof_handled_seq: u64,
 
-    texture: Option<egui::TextureHandle>,
     brand_icon: Option<egui::TextureHandle>,
     icons: ui_icons::IconSet,
     aspect: f32,
@@ -567,9 +566,9 @@ impl PlayerApp {
         let _ = fetcher.send(FetchReq::Feed);
         let _ = fetcher.send(FetchReq::Emojis);
 
-        let player = mpv_player::Player::spawn(cc.egui_ctx.clone());
+        let player = mpv_player::Player::spawn(cc.egui_ctx.clone(), cc.gl.clone());
         player.set_loop(true);
-        let standby = mpv_player::Player::spawn(cc.egui_ctx.clone());
+        let standby = mpv_player::Player::spawn(cc.egui_ctx.clone(), cc.gl.clone());
         let images = image_cache::ImageCache::spawn(cc.egui_ctx.clone());
         let brand_icon = load_brand_texture(&cc.egui_ctx);
         let icons = ui_icons::IconSet::load(&cc.egui_ctx);
@@ -596,7 +595,6 @@ impl PlayerApp {
             direct_return_mode: None,
             current_load_seq: 0,
             eof_handled_seq: 0,
-            texture: None,
             brand_icon,
             icons,
             aspect: 16.0 / 9.0,
@@ -675,23 +673,34 @@ impl PlayerApp {
     }
 
     fn load_video_item(&mut self, item: &douyin::FeedItem, slide_dir: f32) {
+        let (target_url, _) = item.resolve_url(&self.quality_pref);
+        let hit_standby = self.standby.current_url() == target_url;
+
         if slide_dir.abs() > 0.01 {
-            let outgoing_tex = self.texture.take().or_else(|| {
-                self.slide.as_mut().and_then(|s| s.outgoing_tex.take())
-            });
+            let had_frame = self.player.ready_aspect(self.current_load_seq).is_some();
+            let outgoing_tex_id = if had_frame {
+                if hit_standby {
+                    // After swap, the outgoing frame stays frozen in `self.standby`'s GPU FBO
+                    // for the duration of the slide animation.
+                    self.player.texture_id()
+                } else {
+                    // Cache-miss reload: GPU-blit the outgoing frame to `snap_fbo` before rendering.
+                    self.player.request_snapshot();
+                    self.player.snapshot_texture_id()
+                }
+            } else {
+                self.slide.as_ref().and_then(|s| s.outgoing_tex_id)
+            };
             self.slide = Some(SlideAnim {
                 dir: slide_dir,
                 started: Instant::now(),
-                outgoing_tex,
+                outgoing_tex_id,
                 outgoing_aspect: self.aspect,
             });
         } else {
             self.slide = None;
-            self.texture = None;
         }
 
-        let (target_url, _) = item.resolve_url(&self.quality_pref);
-        let hit_standby = self.standby.current_url() == target_url;
         if hit_standby {
             std::mem::swap(&mut self.player, &mut self.standby);
             self.current_load_seq = self.player.activate(
@@ -1804,23 +1813,6 @@ impl PlayerApp {
                 self.play_collection_index(kind, old_len, 1.0);
             } else {
                 self.prewarm_next();
-            }
-        }
-    }
-
-    fn pump_video(&mut self, ctx: &egui::Context) {
-        let Some(frame) = self.player.take_frame() else {
-            return;
-        };
-        if frame.load_seq != self.current_load_seq {
-            return;
-        }
-        self.aspect = frame.aspect;
-        match &mut self.texture {
-            Some(texture) => texture.set(frame.image, egui::TextureOptions::LINEAR),
-            None => {
-                let name = format!("video_{}", self.current_load_seq);
-                self.texture = Some(ctx.load_texture(name, frame.image, egui::TextureOptions::LINEAR));
             }
         }
     }
@@ -4797,15 +4789,27 @@ impl PlayerApp {
             .map(|(dir, eased)| dir * stage.height() * (1.0 - eased))
             .unwrap_or(0.0);
 
+        // Execute mpv OpenGL FBO render callbacks strictly BEFORE painting the FBO textures.
+        if !self.listen_mode {
+            if let Some(cb) = self.player.paint_callback(stage) {
+                painter.add(cb);
+            }
+            if self.slide.is_none() && self.standby.needs_standby_pre_render() {
+                if let Some(cb) = self.standby.paint_callback(stage) {
+                    painter.add(cb);
+                }
+            }
+        }
+
         // 1) Outgoing sliding frame
         if let (Some((dir, eased)), Some(anim)) = (slide_state, &self.slide) {
             let y_out = -dir * stage.height() * eased;
             let out_rect = stage.translate(Vec2::new(0.0, y_out));
-            if let Some(tex) = &anim.outgoing_tex {
+            if let Some(tex_id) = anim.outgoing_tex_id {
                 let placed = fit_contain(out_rect, anim.outgoing_aspect);
                 let alpha = (255.0 * (1.0 - 0.45 * eased)).clamp(0.0, 255.0) as u8;
                 painter.image(
-                    tex.id(),
+                    tex_id,
                     placed,
                     Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                     Color32::from_white_alpha(alpha),
@@ -4815,6 +4819,11 @@ impl PlayerApp {
 
         // 2) Incoming / current video
         let in_rect = stage.translate(Vec2::new(0.0, incoming_offset_y));
+        let ready_aspect = self.player.ready_aspect(self.current_load_seq);
+        if let Some(a) = ready_aspect {
+            self.aspect = a;
+        }
+        let video_tex_id = ready_aspect.and_then(|_| self.player.texture_id());
         if self.listen_mode {
             ui_icons::vertical_gradient(
                 &painter,
@@ -4857,10 +4866,10 @@ impl PlayerApp {
                     Color32::from_rgba_unmultiplied(255, 255, 255, 150),
                 );
             }
-        } else if let Some(texture) = &self.texture {
+        } else if let Some(tex_id) = video_tex_id {
             let placed = fit_contain(in_rect, self.aspect);
             painter.image(
-                texture.id(),
+                tex_id,
                 placed,
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                 Color32::WHITE,
@@ -6670,7 +6679,13 @@ impl PlayerApp {
                     Color32::from_rgba_unmultiplied(255, 255, 255, 215)
                 },
             );
-            let q_resp = q_resp.on_hover_text("切换清晰度");
+            let hw = self.player.hwdec_current();
+            let q_tip = if !hw.is_empty() && hw != "no" {
+                format!("切换清晰度 · GPU硬解 ({hw})")
+            } else {
+                "切换清晰度 · OpenGL渲染".to_owned()
+            };
+            let q_resp = q_resp.on_hover_text(q_tip);
             if q_resp.clicked() {
                 let next = !self.quality_open;
                 self.close_control_popovers();
@@ -7617,7 +7632,9 @@ fn draw_compact_slider(
 }
 
 impl eframe::App for PlayerApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.player.ensure_gl_textures(frame);
+        self.standby.ensure_gl_textures(frame);
         let ctx = ui.ctx().clone();
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32().clamp(0.001, 0.05);
@@ -7636,9 +7653,6 @@ impl eframe::App for PlayerApp {
         self.poll_downloads();
         self.images.pump(&ctx);
         self.maybe_fetch_more();
-        if !self.mode.is_grid() {
-            self.pump_video(&ctx);
-        }
 
         let status = self.player.status();
 
@@ -7703,9 +7717,6 @@ impl eframe::App for PlayerApp {
         });
 
         self.handle_input(&ctx, pointer_in_comments);
-        if !self.mode.is_grid() && self.texture.is_none() {
-            self.pump_video(&ctx);
-        }
 
         let animating = self.slide.is_some()
             || (self.comments.open_anim - target_anim).abs() > 0.001
@@ -7801,6 +7812,11 @@ impl eframe::App for PlayerApp {
                 egui::StrokeKind::Inside,
             );
         }
+    }
+
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.player.destroy_gl(gl);
+        self.standby.destroy_gl(gl);
     }
 }
 

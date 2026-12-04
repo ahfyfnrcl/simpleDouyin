@@ -7,7 +7,7 @@
 ## 主要功能
 
 - **无边框桌面体验**：合并 Windows 标题栏与顶部控制区、自定义应用图标、无黑框启动（`windows_subsystem = "windows"`）、平滑竖向滑动切视频、自动过滤直播卡片与纯图文占位。
-- **双引擎零卡顿预热**：双 `libmpv` 实例（主播放 + 后台内存预热）配合严格两阶段帧屏障，切视频不闪旧帧、即点即播。
+- **原生 GPU 硬解 + 纯内存不写盘双引擎**：双 `libmpv` 实例（主播放 + 后台纯 RAM 预热，`cache-on-disk=no`），采用 `MPV_RENDER_API_TYPE_OPENGL` 直接渲染到 OpenGL FBO 纹理并由 `egui_glow` 合成（零 CPU 像素拷贝、自动启用 `d3d11va` / `dxva2` / `nvdec` 硬件解码，悬停底部清晰度按钮可查看实时硬解后端），配合严格两阶段帧屏障，切视频不闪旧帧、即点即播。
 - **清晰度切换**：支持 `4K` / `2K` / `1080P` / `720P` / `540P` / `智能`，播放中切换清晰度自动断点续播。
 - **只读 Cookie 登录与个人内容**：支持粘贴多种格式浏览器 Cookie（Raw Header、JSON 数组、DevTools 表格）及一键读取剪贴板，解锁 **我的喜欢**、**我的收藏**、完整 UP 主主页翻页以及右侧只读喜欢/收藏状态指示。
 - **评论区与合集侧栏**：
@@ -40,7 +40,13 @@
 
 ---
 
-## 构建与运行（Windows）
+## 下载与安装（Windows）
+
+前往 [Releases 页面](https://github.com/qq2291482528/douyin-egui/releases) 下载最新 `MeDouyin-v*-windows-x86_64.zip`，解压后直接双击 `MeDouyin.exe` 即可运行（已内置 `libmpv-2.dll`，免安装、无黑框启动）。
+
+---
+
+## 从源码构建（Windows）
 
 ### 环境要求
 - Rust 工具链（`x86_64-pc-windows-gnu`，Edition 2024）
@@ -65,10 +71,10 @@ cargo build --release -j 2
 
 | 文件 | 职责 |
 | --- | --- |
-| `src/main.rs` | `egui` 主界面、无边框窗口、评论/合集侧栏、UP 主与喜欢/收藏视图、大图灯箱、崩溃日志钩子 |
-| `src/douyin.rs` | 抖音 Web 只读客户端：推荐流、评论与配图/表情包、官方表情表、弹幕、合集、UP 主主页、Cookie 鉴权与响度解析 |
+| `src/main.rs` | `egui` 主界面、无边框窗口、OpenGL 纹理合成、评论/合集侧栏、链接直达弹窗、UP 主作品/喜欢/收藏视图、大图灯箱、崩溃日志钩子 |
+| `src/douyin.rs` | 抖音 Web 只读客户端：推荐流、评论与配图/表情包、官方表情表、弹幕、合集、短链与链接解析、用户查找、UP 主主页与公开喜欢、Cookie 鉴权与响度解析 |
 | `src/sign.rs` | `a_bogus` 签名实现（SM3 哈希 + RC4 变体） |
-| `src/mpv_player.rs` | 双实例 `libmpv` 播放器：软件渲染 RGBA 帧、两阶段帧屏障、断点续播与音量均衡滤镜 |
+| `src/mpv_player.rs` | 双实例 `libmpv` 播放器：OpenGL FBO GPU 硬解直出（零 CPU 拷贝、`cache-on-disk=no`）、两阶段帧屏障、断点续播与音量均衡滤镜 |
 | `src/danmaku.rs` | 弹幕 32 秒窗口调度、60fps 平滑时钟、防重叠轨道排布、刷屏合并与设置持久化 |
 | `src/download.rs` | 后台流式下载器、Windows 系统「下载」目录识别、文件名清洗与资源管理器定位 |
 | `src/image_cache.rs` | 4 线程异步图片下载解码与 LRU 纹理缓存（封面、头像、表情、表情包、配图） |
