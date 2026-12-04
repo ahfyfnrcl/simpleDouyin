@@ -1,0 +1,511 @@
+//! Bullet-comment (danmaku) window scheduler, anti-overlap lane layout,
+//! smooth 60fps renderer, and persisted playback settings.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::time::Instant;
+
+use eframe::egui::{self, Color32, CornerRadius, FontId, Pos2, Rect, Vec2};
+use serde::{Deserialize, Serialize};
+
+use crate::douyin::DanmakuItem;
+
+pub const WINDOW_MS: u64 = 32_000;
+const BASE_FLIGHT_SECS: f32 = 8.5;
+const LANE_GAP_X: f32 = 34.0;
+const DEDUP_WINDOW_MS: u64 = 6_000;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DanmakuSettings {
+    pub enabled: bool,
+    pub opacity: f32,
+    pub font_size: f32,
+    pub speed: f32,
+    pub area_ratio: f32,
+    pub dedup: bool,
+}
+
+impl Default for DanmakuSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            opacity: 0.86,
+            font_size: 19.0,
+            speed: 1.0,
+            area_ratio: 0.50,
+            dedup: true,
+        }
+    }
+}
+
+impl DanmakuSettings {
+    pub fn clamp(&mut self) {
+        self.opacity = self.opacity.clamp(0.25, 1.0);
+        self.font_size = self.font_size.clamp(14.0, 28.0);
+        self.speed = self.speed.clamp(0.6, 1.8);
+        self.area_ratio = self.area_ratio.clamp(0.25, 1.0);
+    }
+
+    pub fn flight_secs(&self) -> f32 {
+        (BASE_FLIGHT_SECS / self.speed.clamp(0.6, 1.8)).clamp(4.0, 15.0)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    pub loudness_norm: bool,
+    pub danmaku: DanmakuSettings,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            loudness_norm: true,
+            danmaku: DanmakuSettings::default(),
+        }
+    }
+}
+
+fn settings_path() -> PathBuf {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        if !appdata.trim().is_empty() {
+            return PathBuf::from(appdata).join("douyin-egui").join("settings.json");
+        }
+    }
+    PathBuf::from(".douyin-egui-settings.json")
+}
+
+pub fn load_settings() -> AppSettings {
+    let Ok(raw) = std::fs::read_to_string(settings_path()) else {
+        return AppSettings::default();
+    };
+    let mut parsed: AppSettings = serde_json::from_str(&raw).unwrap_or_default();
+    parsed.danmaku.clamp();
+    parsed
+}
+
+pub fn save_settings(settings: &AppSettings) {
+    let path = settings_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(settings) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PlacedDanmaku {
+    start_sec: f64,
+    flight_sec: f64,
+    text: String,
+    count: u32,
+    lane: usize,
+    text_w: f32,
+    badge_w: f32,
+    total_w: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LayoutKey {
+    stage_w_q: i32,
+    stage_h_q: i32,
+    font_q: i32,
+    speed_q: i32,
+    area_q: i32,
+    dedup: bool,
+    raw_len: usize,
+    raw_rev: u64,
+}
+
+pub struct DanmakuOverlay {
+    aweme_id: String,
+    duration_ms: u64,
+    requested_windows: HashSet<u64>,
+    loaded_windows: HashSet<u64>,
+    raw: Vec<DanmakuItem>,
+    raw_rev: u64,
+    placed: Vec<PlacedDanmaku>,
+    layout_key: Option<LayoutKey>,
+    // Smooth interpolation clock between mpv's 80ms status polls.
+    clock_base_pos: f64,
+    clock_base_at: Instant,
+    clock_last_mpv: f64,
+}
+
+impl Default for DanmakuOverlay {
+    fn default() -> Self {
+        Self {
+            aweme_id: String::new(),
+            duration_ms: 0,
+            requested_windows: HashSet::new(),
+            loaded_windows: HashSet::new(),
+            raw: Vec::new(),
+            raw_rev: 0,
+            placed: Vec::new(),
+            layout_key: None,
+            clock_base_pos: 0.0,
+            clock_base_at: Instant::now(),
+            clock_last_mpv: -1.0,
+        }
+    }
+}
+
+impl DanmakuOverlay {
+    pub fn reset_for_video(&mut self, aweme_id: &str, duration_ms: u64) {
+        if self.aweme_id == aweme_id && !aweme_id.is_empty() {
+            if duration_ms > 0 {
+                self.duration_ms = duration_ms;
+            }
+            return;
+        }
+        self.aweme_id = aweme_id.to_owned();
+        self.duration_ms = duration_ms;
+        self.requested_windows.clear();
+        self.loaded_windows.clear();
+        self.raw.clear();
+        self.raw_rev = self.raw_rev.wrapping_add(1);
+        self.placed.clear();
+        self.layout_key = None;
+        self.clock_base_pos = 0.0;
+        self.clock_base_at = Instant::now();
+        self.clock_last_mpv = -1.0;
+    }
+
+    pub fn clear(&mut self) {
+        self.aweme_id.clear();
+        self.duration_ms = 0;
+        self.requested_windows.clear();
+        self.loaded_windows.clear();
+        self.raw.clear();
+        self.placed.clear();
+        self.layout_key = None;
+    }
+
+    pub fn loaded_count(&self) -> usize {
+        self.raw.len()
+    }
+
+    /// Returns any `(start_ms, end_ms)` windows that should be fetched now.
+    pub fn next_windows_to_fetch(
+        &mut self,
+        pos_sec: f64,
+        dur_sec: f64,
+        enabled: bool,
+    ) -> Vec<(u64, u64)> {
+        if !enabled || self.aweme_id.is_empty() {
+            return Vec::new();
+        }
+        let dur_ms = if dur_sec > 0.5 {
+            (dur_sec * 1000.0).round() as u64
+        } else {
+            self.duration_ms
+        };
+        if dur_ms > 0 {
+            self.duration_ms = dur_ms;
+        }
+
+        let pos_ms = (pos_sec.max(0.0) * 1000.0) as u64;
+        let cur_win = (pos_ms / WINDOW_MS) * WINDOW_MS;
+        let mut to_fetch = Vec::new();
+
+        let mut enqueue = |start: u64| {
+            if dur_ms > 0 && start >= dur_ms + WINDOW_MS {
+                return;
+            }
+            if !self.requested_windows.contains(&start) {
+                self.requested_windows.insert(start);
+                to_fetch.push((start, start + WINDOW_MS));
+            }
+        };
+
+        enqueue(cur_win);
+        // Pre-fetch the next 32s window once we are past halfway through the current window
+        // (or right after the first window is queued if the video is longer than 32s).
+        let into_win = pos_ms.saturating_sub(cur_win);
+        if into_win >= WINDOW_MS / 2 && (dur_ms == 0 || cur_win + WINDOW_MS < dur_ms) {
+            enqueue(cur_win + WINDOW_MS);
+        }
+        to_fetch
+    }
+
+    pub fn ingest_window(&mut self, aweme_id: &str, start_ms: u64, items: Vec<DanmakuItem>) {
+        if self.aweme_id != aweme_id {
+            return;
+        }
+        self.loaded_windows.insert(start_ms);
+        if items.is_empty() {
+            return;
+        }
+        // Replace any existing items inside this window range to stay idempotent.
+        let end_ms = start_ms + WINDOW_MS;
+        self.raw.retain(|d| d.offset_ms < start_ms || d.offset_ms >= end_ms);
+        self.raw.extend(items);
+        self.raw.sort_by_key(|d| d.offset_ms);
+        self.raw_rev = self.raw_rev.wrapping_add(1);
+        self.layout_key = None;
+    }
+
+    pub fn mark_window_failed(&mut self, aweme_id: &str, start_ms: u64) {
+        if self.aweme_id != aweme_id {
+            return;
+        }
+        // Keep in requested_windows to avoid hot-loop retries on transient errors;
+        // switching videos resets requested_windows automatically.
+        let _ = start_ms;
+    }
+
+    fn smooth_pos(&mut self, mpv_pos: f64, paused: bool, speed: f64) -> f64 {
+        let now = Instant::now();
+        let spd = speed.clamp(0.25, 4.0);
+        if paused || mpv_pos <= 0.001 {
+            self.clock_base_pos = mpv_pos.max(0.0);
+            self.clock_base_at = now;
+            self.clock_last_mpv = mpv_pos;
+            return self.clock_base_pos;
+        }
+        let est = self.clock_base_pos + self.clock_base_at.elapsed().as_secs_f64() * spd;
+        let mpv_moved = (mpv_pos - self.clock_last_mpv).abs() > 1e-4;
+        if mpv_moved {
+            self.clock_last_mpv = mpv_pos;
+            // Snap immediately on seek/loop/large drift; gently blend small jitter.
+            if (est - mpv_pos).abs() > 0.28 || mpv_pos + 0.15 < est {
+                self.clock_base_pos = mpv_pos;
+            } else {
+                self.clock_base_pos = est * 0.65 + mpv_pos * 0.35;
+            }
+            self.clock_base_at = now;
+            self.clock_base_pos
+        } else {
+            // Cap forward extrapolation in case mpv is buffering.
+            est.min(mpv_pos + 0.35)
+        }
+    }
+
+    /// Lays out and paints all active scrolling bullet comments inside `stage_rect`.
+    /// Returns `true` if any danmaku is currently flying (so caller can keep repainting).
+    pub fn paint(
+        &mut self,
+        ctx: &egui::Context,
+        painter: &egui::Painter,
+        stage_rect: Rect,
+        mpv_pos: f64,
+        paused: bool,
+        playback_speed: f64,
+        settings: &DanmakuSettings,
+    ) -> bool {
+        if !settings.enabled || self.raw.is_empty() || stage_rect.width() < 120.0 || stage_rect.height() < 80.0 {
+            return false;
+        }
+
+        let pos = self.smooth_pos(mpv_pos, paused, playback_speed);
+        let key = LayoutKey {
+            stage_w_q: (stage_rect.width() / 16.0).round() as i32,
+            stage_h_q: (stage_rect.height() / 16.0).round() as i32,
+            font_q: (settings.font_size * 2.0).round() as i32,
+            speed_q: (settings.speed * 20.0).round() as i32,
+            area_q: (settings.area_ratio * 20.0).round() as i32,
+            dedup: settings.dedup,
+            raw_len: self.raw.len(),
+            raw_rev: self.raw_rev,
+        };
+
+        let lane_h = (settings.font_size * 1.48).round().max(22.0);
+        if self.layout_key != Some(key) {
+            self.rebuild_layout(painter, stage_rect, lane_h, settings);
+            self.layout_key = Some(key);
+        }
+
+        let clip = painter.with_clip_rect(stage_rect);
+        let font = FontId::proportional(settings.font_size);
+        let badge_font = FontId::proportional((settings.font_size * 0.68).clamp(10.0, 16.0));
+        let top_pad = 12.0;
+        let alpha_fg = (settings.opacity.clamp(0.25, 1.0) * 255.0).round() as u8;
+        let alpha_shadow = (settings.opacity.clamp(0.25, 1.0) * 190.0).round() as u8;
+        let fg = Color32::from_rgba_unmultiplied(255, 255, 255, alpha_fg);
+        let shadow = Color32::from_rgba_unmultiplied(0, 0, 0, alpha_shadow);
+        let badge_bg = Color32::from_rgba_unmultiplied(18, 22, 28, (alpha_fg as f32 * 0.72) as u8);
+        let badge_fg = Color32::from_rgba_unmultiplied(105, 232, 245, alpha_fg);
+
+        let mut any_visible = false;
+        let stage_w = stage_rect.width() as f64;
+
+        for dm in &self.placed {
+            let elapsed = pos - dm.start_sec;
+            if elapsed < 0.0 || elapsed > dm.flight_sec {
+                continue;
+            }
+            any_visible = true;
+            let progress = (elapsed / dm.flight_sec) as f32;
+            let travel = stage_w as f32 + dm.total_w;
+            let x = stage_rect.right() - progress * travel;
+            let y = stage_rect.top() + top_pad + (dm.lane as f32) * lane_h;
+            if y + lane_h > stage_rect.bottom() - 42.0 {
+                continue;
+            }
+
+            // Crisp soft drop-shadow + primary text
+            clip.text(
+                Pos2::new(x + 1.2, y + 1.4),
+                egui::Align2::LEFT_TOP,
+                &dm.text,
+                font.clone(),
+                shadow,
+            );
+            clip.text(
+                Pos2::new(x, y),
+                egui::Align2::LEFT_TOP,
+                &dm.text,
+                font.clone(),
+                fg,
+            );
+
+            if dm.count > 1 && dm.badge_w > 0.0 {
+                let bx = x + dm.text_w + 5.0;
+                let bh = (settings.font_size * 0.92).max(15.0);
+                let by = y + (settings.font_size - bh) * 0.5 + 1.0;
+                let brect = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(dm.badge_w, bh));
+                clip.rect_filled(brect, CornerRadius::same((bh * 0.5) as u8), badge_bg);
+                clip.text(
+                    brect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format!("×{}", dm.count),
+                    badge_font.clone(),
+                    badge_fg,
+                );
+            }
+        }
+
+        if any_visible && !paused {
+            ctx.request_repaint();
+        }
+        any_visible
+    }
+
+    fn rebuild_layout(
+        &mut self,
+        painter: &egui::Painter,
+        stage_rect: Rect,
+        lane_h: f32,
+        settings: &DanmakuSettings,
+    ) {
+        self.placed.clear();
+        let usable_h = ((stage_rect.height() - 56.0) * settings.area_ratio.clamp(0.25, 1.0)).max(lane_h);
+        let max_lanes = ((usable_h / lane_h).floor() as usize).clamp(1, 24);
+        let stage_w = stage_rect.width().max(200.0);
+        let flight = settings.flight_secs() as f64;
+        let font = FontId::proportional(settings.font_size);
+        let badge_font = FontId::proportional((settings.font_size * 0.68).clamp(10.0, 16.0));
+
+        // Optional deduplication within DEDUP_WINDOW_MS.
+        let mut merged: Vec<(u64, String, u32)> = Vec::with_capacity(self.raw.len());
+        let mut recent: HashMap<&str, usize> = HashMap::new();
+        for item in &self.raw {
+            if settings.dedup {
+                if let Some(&idx) = recent.get(item.text.as_str()) {
+                    if item.offset_ms.saturating_sub(merged[idx].0) <= DEDUP_WINDOW_MS {
+                        merged[idx].2 = merged[idx].2.saturating_add(1);
+                        continue;
+                    }
+                }
+                let idx = merged.len();
+                recent.insert(item.text.as_str(), idx);
+                merged.push((item.offset_ms, item.text.clone(), 1));
+            } else {
+                merged.push((item.offset_ms, item.text.clone(), 1));
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        struct LaneTail {
+            start_sec: f64,
+            total_w: f32,
+            speed_px: f64,
+        }
+        let mut lanes: Vec<Option<LaneTail>> = vec![None; max_lanes];
+
+        for (offset_ms, text, count) in merged {
+            let start_sec = offset_ms as f64 / 1000.0;
+            let text_w = painter
+                .layout_no_wrap(text.clone(), font.clone(), Color32::WHITE)
+                .size()
+                .x;
+            let badge_w = if count > 1 {
+                let bw = painter
+                    .layout_no_wrap(format!("×{count}"), badge_font.clone(), Color32::WHITE)
+                    .size()
+                    .x;
+                bw + 10.0
+            } else {
+                0.0
+            };
+            let total_w = text_w + if badge_w > 0.0 { 5.0 + badge_w } else { 0.0 };
+            let speed_px = (stage_w as f64 + total_w as f64) / flight;
+
+            let mut chosen = None;
+            for (li, tail_slot) in lanes.iter().enumerate() {
+                let fits = match tail_slot {
+                    None => true,
+                    Some(prev) => {
+                        let dt = start_sec - prev.start_sec;
+                        if dt <= 0.0 {
+                            false
+                        } else {
+                            // 1. Previous comment's tail must already be inside the right edge + gap.
+                            let tail_cleared = prev.speed_px * dt >= (prev.total_w + LANE_GAP_X) as f64;
+                            // 2. When previous exits left edge, this comment's head must not overtake it.
+                            let prev_end = prev.start_sec + flight;
+                            let remain = (prev_end - start_sec).max(0.0);
+                            let no_catchup = speed_px * remain <= (stage_w - LANE_GAP_X).max(0.0) as f64;
+                            tail_cleared && no_catchup
+                        }
+                    }
+                };
+                if fits {
+                    chosen = Some(li);
+                    break;
+                }
+            }
+
+            if let Some(lane) = chosen {
+                lanes[lane] = Some(LaneTail {
+                    start_sec,
+                    total_w,
+                    speed_px,
+                });
+                self.placed.push(PlacedDanmaku {
+                    start_sec,
+                    flight_sec: flight,
+                    text,
+                    count,
+                    lane,
+                    text_w,
+                    badge_w,
+                    total_w,
+                });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_scheduler_fetches_current_and_prefetch() {
+        let mut dm = DanmakuOverlay::default();
+        dm.reset_for_video("v1", 90_000);
+        let w1 = dm.next_windows_to_fetch(1.0, 90.0, true);
+        assert_eq!(w1, vec![(0, 32_000)]);
+        // Still early in window 0 -> no duplicate fetch
+        assert!(dm.next_windows_to_fetch(5.0, 90.0, true).is_empty());
+        // Past halfway of window 0 -> prefetches window 1
+        let w2 = dm.next_windows_to_fetch(18.0, 90.0, true);
+        assert_eq!(w2, vec![(32_000, 64_000)]);
+        // Disabled -> fetches nothing
+        assert!(dm.next_windows_to_fetch(50.0, 90.0, false).is_empty());
+    }
+}

@@ -1,5 +1,6 @@
 /target
 /samples
+/mpv-dev
 *.log
 *.dll
 .cargo/config.toml
