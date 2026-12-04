@@ -1,0 +1,186 @@
+name: Build & Release MeDouyin
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v0.1.0)'
+        required: true
+        default: 'v0.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: Windows x86_64 Release
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $tag = "${{ inputs.tag }}".Trim()
+          } else {
+            $tag = "${{ github.ref_name }}".Trim()
+          }
+          if (-not $tag) { $tag = "v0.1.0" }
+          Write-Output "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Release tag: $tag"
+
+      - name: Setup MinGW-w64 & Rust GNU toolchain
+        run: |
+          $candidates = @(
+            "C:\msys64\mingw64\bin",
+            "C:\mingw64\bin",
+            "C:\ProgramData\chocolatey\lib\mingw\tools\install\mingw64\bin"
+          )
+          $mingw = $candidates | Where-Object { Test-Path (Join-Path $_ "gcc.exe") } | Select-Object -First 1
+          if (-not $mingw) {
+            $found = Get-Command gcc.exe -ErrorAction SilentlyContinue
+            if ($found) { $mingw = Split-Path $found.Source -Parent }
+          }
+          if (-not $mingw) {
+            throw "MinGW-w64 gcc.exe not found on runner"
+          }
+          Write-Host "Using MinGW-w64: $mingw"
+          $mingw | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          $env:PATH = "$mingw;$env:PATH"
+
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+          rustup default stable-x86_64-pc-windows-gnu
+          rustc --version
+          cargo --version
+          gcc --version
+
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-gnu-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-gnu-cargo-
+
+      - name: Download libmpv dev bundle
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $headers = @{
+            "User-Agent" = "MeDouyin-CI"
+            "Authorization" = "Bearer $env:GH_TOKEN"
+          }
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest" -Headers $headers
+          $asset = $rel.assets | Where-Object { $_.name -match '^mpv-dev-x86_64-\d{8}.*\.7z$' } | Select-Object -First 1
+          if (-not $asset) {
+            throw "Could not find mpv-dev-x86_64-*.7z in latest shinchiro release"
+          }
+          Write-Host "Downloading $($asset.name) ($($asset.size) bytes)..."
+          $archive = Join-Path $env:RUNNER_TEMP $asset.name
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archive -UseBasicParsing
+
+          $mpvDir = Join-Path $PWD "mpv-dev"
+          New-Item -ItemType Directory -Force -Path $mpvDir | Out-Null
+          7z x -y "-o$mpvDir" $archive | Out-Null
+
+          # Flatten if files landed inside a subfolder
+          $dll = Get-ChildItem -Path $mpvDir -Recurse -Filter "libmpv-2.dll" | Select-Object -First 1
+          if (-not $dll) { throw "libmpv-2.dll missing after extraction" }
+          if ($dll.DirectoryName -ne $mpvDir) {
+            Copy-Item $dll.FullName (Join-Path $mpvDir "libmpv-2.dll") -Force
+          }
+
+          $implib = Get-ChildItem -Path $mpvDir -Recurse -Filter "libmpv.dll.a" | Select-Object -First 1
+          if ($implib) {
+            if ($implib.DirectoryName -ne $mpvDir) {
+              Copy-Item $implib.FullName (Join-Path $mpvDir "libmpv.dll.a") -Force
+            }
+          } else {
+            $def = Get-ChildItem -Path $mpvDir -Recurse -Filter "mpv.def" | Select-Object -First 1
+            if (-not $def) { throw "Neither libmpv.dll.a nor mpv.def found in mpv-dev archive" }
+            dlltool -d $def.FullName -l (Join-Path $mpvDir "libmpv.dll.a") -D libmpv-2.dll
+          }
+
+          Write-Output "MPV_DEV_DIR=$mpvDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Get-ChildItem $mpvDir | Select-Object Name, Length
+
+      - name: Run unit tests
+        run: cargo test --target x86_64-pc-windows-gnu
+
+      - name: Build release binary
+        run: cargo build --release --target x86_64-pc-windows-gnu
+
+      - name: Package portable Windows zip
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $distName = "MeDouyin-$tag-windows-x86_64"
+          $stage = Join-Path $PWD "dist\$distName"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          $exe = Join-Path $PWD "target\x86_64-pc-windows-gnu\release\douyin-gpui.exe"
+          $dll = Join-Path $env:MPV_DEV_DIR "libmpv-2.dll"
+          if (-not (Test-Path $exe)) { throw "Built exe not found at $exe" }
+          if (-not (Test-Path $dll)) { throw "libmpv-2.dll not found at $dll" }
+
+          Copy-Item $exe (Join-Path $stage "MeDouyin.exe") -Force
+          Copy-Item $dll (Join-Path $stage "libmpv-2.dll") -Force
+          Copy-Item "README.md" (Join-Path $stage "README.md") -Force
+          Copy-Item "LICENSE" (Join-Path $stage "LICENSE") -Force
+
+          $zipPath = Join-Path $PWD "dist\$distName.zip"
+          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+          7z a -tzip -mx=7 $zipPath "$stage\*" | Out-Null
+
+          $hash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $distName.zip" | Out-File -FilePath "$zipPath.sha256" -Encoding ascii -NoNewline
+
+          Write-Output "zip_path=$zipPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Output "sha_path=$zipPath.sha256" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Get-Item $zipPath, "$zipPath.sha256" | Select-Object Name, Length
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $notesLines = @(
+            "## MeDouyin $tag (Windows x86_64)",
+            "",
+            '解压压缩包后直接双击 `MeDouyin.exe` 运行即可（已内置 `libmpv-2.dll`，无黑框启动）。',
+            "",
+            "### 主要特性",
+            "- 无边框合并标题栏、自定义图标、双 mpv 内存预热与顺滑上下切视频",
+            "- 支持游客开箱即用 + 导入浏览器 Cookie 只读登录（我的喜欢 / 我的收藏 / 完整 UP 主主页 / 右侧只读喜欢与收藏状态）",
+            "- 清晰度切换（4K / 2K / 1080P / 720P / 540P / 智能，播放中无缝断点续播）",
+            "- 实时滚屏弹幕 + 弹幕设置浮层（显示区域 / 透明度 / 字号 / 速度 / 刷屏合并）",
+            "- EBU R128 响度元数据 + 动态均衡防炸耳",
+            "- 评论区官方行内小表情、表情包、配图与点击大图灯箱预览 + 合集选集连播",
+            "- 右侧栏一键无水印下载视频到本地「下载」文件夹（右键直接定位文件）"
+          )
+          $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          ($notesLines -join "`n") | Out-File -FilePath $notesFile -Encoding utf8
+
+          gh release view $tag 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            gh release edit $tag --title "MeDouyin $tag" --notes-file $notesFile
+            gh release upload $tag $env:zip_path $env:sha_path --clobber
+          } else {
+            gh release create $tag $env:zip_path $env:sha_path `
+              --title "MeDouyin $tag" `
+              --notes-file $notesFile
+          }
