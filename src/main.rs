@@ -4902,8 +4902,9 @@ impl PlayerApp {
         let show_overlays = !self.page_fullscreen && !self.clear_mode;
 
         let controls_h = if show_controls { 62.0 } else { 0.0 };
+        let page_drag = page_fullscreen_drag_rect(stage, self.page_fullscreen, self.fullscreen);
         let video_hit = Rect::from_min_max(
-            stage.min,
+            Pos2::new(stage.left(), page_drag.map_or(stage.top(), |r| r.bottom())),
             Pos2::new(stage.right(), (stage.bottom() - controls_h).max(stage.top())),
         );
 
@@ -5060,6 +5061,18 @@ impl PlayerApp {
 
         let video_resp =
             ui.interact(video_hit, ui.make_persistent_id("stage_video_hit"), Sense::click());
+        if let Some(rect) = page_drag {
+            let response = ui.interact(
+                rect, ui.make_persistent_id("page_fullscreen_title_drag"), Sense::click_and_drag(),
+            ).on_hover_text("拖动窗口 · 双击最大化 / 还原");
+            if response.drag_started_by(egui::PointerButton::Primary) {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            if response.double_clicked_by(egui::PointerButton::Primary) {
+                let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+            }
+        }
 
         // Center pause indicator
         if status.paused && self.current().is_some() && slide_state.is_none() {
@@ -7707,6 +7720,18 @@ mod emoji_tests {
     }
 
     #[test]
+    fn page_fullscreen_drag_strip_excludes_resize_edges_and_system_fullscreen() {
+        let stage = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0));
+        let drag = page_fullscreen_drag_rect(stage, true, false).unwrap();
+        assert!(drag.contains(Pos2::new(500.0, 20.0)));
+        assert!(!drag.contains(Pos2::new(500.0, 2.0)));
+        assert!(!drag.contains(Pos2::new(500.0, 100.0)));
+        assert!(page_fullscreen_drag_rect(stage, false, false).is_none());
+        assert!(page_fullscreen_drag_rect(stage, true, true).is_none());
+        assert!(page_fullscreen_drag_rect(Rect::NOTHING, true, false).is_none());
+    }
+
+    #[test]
     fn split_inline_emojis() {
         let mut map = HashMap::new();
         map.insert("[微笑]".into(), "https://e/smile.png".into());
@@ -8045,6 +8070,18 @@ fn read_windows_clipboard() -> Option<String> {
 #[cfg(not(windows))]
 fn read_windows_clipboard() -> Option<String> {
     None
+}
+
+/// Reserve an invisible title strip only for page fullscreen. Leave the outer
+/// six pixels to borderless resize hit-testing; system fullscreen is immovable.
+fn page_fullscreen_drag_rect(stage: Rect, page_fullscreen: bool, fullscreen: bool) -> Option<Rect> {
+    if !page_fullscreen || fullscreen || stage.width() <= 12.0 || stage.height() <= 46.0 {
+        return None;
+    }
+    Some(Rect::from_min_max(
+        Pos2::new(stage.left() + 6.0, stage.top() + 6.0),
+        Pos2::new(stage.right() - 6.0, stage.top() + 40.0),
+    ))
 }
 
 fn fit_contain(bounds: Rect, aspect: f32) -> Rect {
