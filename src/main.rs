@@ -7229,7 +7229,7 @@ impl PlayerApp {
 
     fn draw_danmaku_popover(&mut self, ctx: &egui::Context, id: egui::Id, anchor: Rect) {
         let menu_w = 258.0;
-        let menu_h = 266.0;
+        let menu_h = 316.0;
         let max_x = (ctx.content_rect().right() - menu_w - 8.0).max(8.0);
         let pos = Pos2::new(
             (anchor.center().x - menu_w * 0.5).clamp(8.0, max_x),
@@ -7364,6 +7364,67 @@ impl PlayerApp {
                                     );
                                     if resp.clicked() {
                                         self.settings.danmaku.area_ratio = val;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        });
+
+                        // FPS selector: 30 / 48 / 60 / 原生
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            ui.label(
+                                egui::RichText::new("弹幕帧率")
+                                    .font(FontId::proportional(11.5))
+                                    .color(Color32::from_rgba_unmultiplied(255, 255, 255, 165)),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                const FPS_OPTIONS: [(&str, u32); 4] = [
+                                    ("30fps", 30),
+                                    ("48fps", 48),
+                                    ("60fps", 60),
+                                    ("原生", 0),
+                                ];
+                                let chip_w = (menu_w - 24.0 - 15.0) / 4.0;
+                                for (label, val) in FPS_OPTIONS {
+                                    let active = self.settings.danmaku.fps == val;
+                                    let (r, resp) = ui.allocate_exact_size(
+                                        Vec2::new(chip_w, 25.0),
+                                        Sense::click(),
+                                    );
+                                    if resp.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    let bg = if active {
+                                        Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 58)
+                                    } else if resp.hovered() {
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 12)
+                                    };
+                                    ui.painter().rect_filled(r, CornerRadius::same(7), bg);
+                                    if active {
+                                        ui.painter().rect_stroke(
+                                            r,
+                                            CornerRadius::same(7),
+                                            Stroke::new(1.0, ui_icons::ACCENT),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                    }
+                                    ui.painter().text(
+                                        r.center(),
+                                        Align2::CENTER_CENTER,
+                                        label,
+                                        FontId::proportional(11.5),
+                                        if active {
+                                            Color32::WHITE
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 185)
+                                        },
+                                    );
+                                    if resp.clicked() {
+                                        self.settings.danmaku.fps = val;
                                         changed = true;
                                     }
                                 }
