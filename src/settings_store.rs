@@ -118,7 +118,7 @@ pub fn load_settings() -> AppSettings {
         return AppSettings::default();
     };
     let mut settings: AppSettings = serde_json::from_str(&raw).unwrap_or_default();
-    settings.danmaku.clamp();
+    settings.clamp();
     settings
 }
 
@@ -223,9 +223,11 @@ mod tests {
         let mut settings = AppSettings::default();
         write_settings(&path, &settings).unwrap();
         settings.danmaku.font_size = 25.0;
+        settings.quality_pref = "4K".to_owned();
         write_settings(&path, &settings).unwrap();
         let loaded: AppSettings = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(loaded.danmaku.font_size, 25.0);
+        assert_eq!(loaded.quality_pref, "4K");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }

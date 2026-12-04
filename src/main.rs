@@ -693,7 +693,7 @@ impl PlayerApp {
             muted: false,
             volume: 70.0,
             speed: 1.0,
-            quality_pref: "智能".to_owned(),
+            quality_pref: settings.quality_pref.clone(),
             auto_next: false,
             clear_mode: false,
             listen_mode: false,
@@ -2063,6 +2063,8 @@ impl PlayerApp {
 
     fn set_quality(&mut self, pref: &str) {
         self.quality_pref = pref.to_owned();
+        self.settings.quality_pref = self.quality_pref.clone();
+        self.settings_writer.schedule(&self.settings);
         if let Some(item) = self.current().cloned() {
             let (url, label) = item.resolve_url(&self.quality_pref);
             let url = url.to_owned();
