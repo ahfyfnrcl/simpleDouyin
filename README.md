@@ -1,63 +1,92 @@
-# douyin-egui
+# MeDouyin (`douyin-egui`)
 
-用 Rust 写的抖音桌面客户端，只做抖音、游客态（不登录）。界面 egui/eframe，播放内核 libmpv。
+用 Rust 写的原生暗色风格 Windows 抖音桌面客户端。界面基于 `egui` / `eframe`，视频播放内核基于 `libmpv`，支持游客开箱即用与浏览器 Cookie 只读增强。
 
-界面和播放器都是自己接的：mpv 负责解封装、解码、音视频同步、缓冲、seek，应用只负责把帧画出来和把交互发下去。
+---
 
-## 现在能干什么
+## 主要功能
 
-- 拉取游客推荐流（`/aweme/v1/web/tab/feed/`），签名 `a_bogus` 在 Rust 里实现
-- 一条一屏，上下切换，光标前保持 4 条预取
-- 进度条、静音、快进快退、窗口失焦自动暂停
-- 作者名、文案、点赞/评论/转发数浮层
+- **无边框桌面体验**：合并 Windows 标题栏与顶部控制区、自定义应用图标、无黑框启动（`windows_subsystem = "windows"`）、平滑竖向滑动切视频、自动过滤直播卡片与纯图文占位。
+- **双引擎零卡顿预热**：双 `libmpv` 实例（主播放 + 后台内存预热）配合严格两阶段帧屏障，切视频不闪旧帧、即点即播。
+- **清晰度切换**：支持 `4K` / `2K` / `1080P` / `720P` / `540P` / `智能`，播放中切换清晰度自动断点续播。
+- **只读 Cookie 登录与个人内容**：支持粘贴多种格式浏览器 Cookie（Raw Header、JSON 数组、DevTools 表格）及一键读取剪贴板，解锁 **我的喜欢**、**我的收藏**、完整 UP 主主页翻页以及右侧只读喜欢/收藏状态指示。
+- **评论区与合集侧栏**：
+  - 评论区支持抖音官方行内小表情图文混排（`[微笑]`、`[捂脸]` 等）、表情包（`sticker`）、评论配图与点击全屏大图预览灯箱；
+  - 视频所属合集自动显示胶囊入口，支持合集剧集列表与连续播放。
+- **弹幕与个性化设置**：32 秒窗口分段预拉、60fps 平滑插值、多轨道防重叠与刷屏自动合并（`×N`），支持自定义显示区域（1/4 屏 / 半屏 / 3/4 屏 / 全屏）、不透明度、字号、速度并本地持久化。
+- **音量均衡**：优先读取抖音 `video.meta` 自带的 EBU R128 响度元数据（`-16 LUFS` 目标 + `alimiter` 软限幅防破音），无元数据时自动以 `mpv` `dynaudnorm` 兜底，音量弹窗内一键开关。
+- **无水印视频下载**：右侧栏一键后台下载当前清晰度无水印视频到 Windows 系统「下载」文件夹（实时显示百分比，`.part` 原子落盘防残缺，右键直接打开目录并定位文件）。
+- **播放模式齐全**：可拖动进度条与悬停时间预览、倍速（`0.75x–2.0x`）、连播 / 单条循环、清屏模式、听抖音（纯音频）、页面全屏（纯视频无边）与系统全屏。
 
-| 操作 | 键 |
+---
+
+## 快捷键与鼠标操作
+
+| 操作 | 快捷键 / 鼠标 |
 | --- | --- |
-| 下一条 / 上一条 | `↓` `J` / `↑` `K`，或滚轮 |
-| 暂停 / 继续 | `空格` |
-| 快进 / 快退 5 秒 | `→` / `←` |
-| 静音 | `M` |
+| 下一条 / 上一条视频 | `↓` / `J`、`↑` / `K`，或鼠标滚轮 |
+| 暂停 / 继续 | `空格`，或单击视频画面 |
+| 快退 / 快进 5 秒 | `←` / `→` |
+| 静音切换 | `M`，或右键点击底部音量图标 |
+| 清屏模式 | `C` |
+| 弹幕开关 | `D` |
+| 页面全屏（纯视频） | `Y`（`Esc` 退出） |
+| 系统全屏 | `F` / `F11` |
+| 关闭弹窗 / 侧栏 / 灯箱 / 返回上一层 | `Esc` |
+| 下载视频 / 打开下载目录 | 左键点击右侧下载图标 / 右键定位文件 |
 
-## 构建
+---
 
-需要：
+## 构建与运行（Windows）
 
-- Rust（`x86_64-pc-windows-gnu` 或 MSVC 均可，本项目在 GNU 目标下开发）
-- mingw-w64（GNU 目标下需要 `dlltool`，且 `.cargo/config.toml` 里指定了 gcc 作 linker）
-- libmpv 开发包：把 `libmpv-2.dll` 和 `libmpv.dll.a` 放在一个目录里，用环境变量 `MPV_DEV_DIR` 指过去（默认 `C:/Users/<you>/Desktop/gongsi/.tools/mpv`）
+### 环境要求
+- Rust 工具链（`x86_64-pc-windows-gnu`，Edition 2024）
+- MinGW-w64（提供 `gcc` / `dlltool`）
+- `libmpv` 开发包：将 `libmpv-2.dll`、`libmpv.dll.a` 与 `include/` 放入目录（如项目下的 `mpv-dev/`），并通过环境变量 `MPV_DEV_DIR` 指向该目录
 
-```bash
-# 1. 链接 libmpv 的导入库
-export MPV_DEV_DIR=/path/to/mpv-dev
-export RUSTFLAGS="-L $MPV_DEV_DIR"
+### 构建命令（PowerShell）
 
-# 2. 构建；build.rs 会把 libmpv-2.dll 复制到 exe 旁边
-cargo build --release
-./target/release/douyin-egui
+```powershell
+$env:MPV_DEV_DIR = "$PWD\mpv-dev"
+cargo test -j 2
+cargo build --release -j 2
+# build.rs 会自动把 libmpv-2.dll 复制到可执行文件旁
+.\target\release\douyin-gpui.exe
 ```
 
-启动后自动拉推荐流并播放第一条。
+> 提示：项目根目录下的 [AGENTS.md](AGENTS.md) 记录了更完整的本地开发与调试约定。
 
-## 模块
+---
+
+## 模块结构
 
 | 文件 | 职责 |
 | --- | --- |
-| `src/main.rs` | egui 界面、输入、feed 队列与预取 |
-| `src/mpv_player.rs` | libmpv 封装：软件渲染出 RGBA 帧，命令通道（load / pause / seek / mute），状态回读 |
-| `src/douyin.rs` | 游客 HTTP 客户端：ttwid 注册、查询串拼装、feed 解析 |
-| `src/sign.rs` | `a_bogus` 签名，含 SM3 与 SDK 的 RC4 变体 |
+| `src/main.rs` | `egui` 主界面、无边框窗口、评论/合集侧栏、UP 主与喜欢/收藏视图、大图灯箱、崩溃日志钩子 |
+| `src/douyin.rs` | 抖音 Web 只读客户端：推荐流、评论与配图/表情包、官方表情表、弹幕、合集、UP 主主页、Cookie 鉴权与响度解析 |
+| `src/sign.rs` | `a_bogus` 签名实现（SM3 哈希 + RC4 变体） |
+| `src/mpv_player.rs` | 双实例 `libmpv` 播放器：软件渲染 RGBA 帧、两阶段帧屏障、断点续播与音量均衡滤镜 |
+| `src/danmaku.rs` | 弹幕 32 秒窗口调度、60fps 平滑时钟、防重叠轨道排布、刷屏合并与设置持久化 |
+| `src/download.rs` | 后台流式下载器、Windows 系统「下载」目录识别、文件名清洗与资源管理器定位 |
+| `src/image_cache.rs` | 4 线程异步图片下载解码与 LRU 纹理缓存（封面、头像、表情、表情包、配图） |
+| `src/ui_icons.rs` | 矢量控件图标、渐变原语与嵌入的 128×128 平滑抗锯齿 PNG 图标集 |
 
-## 已知问题
+---
 
-- 单条循环播放，没有"播完自动下一条"
-- 进度条只显示，不能拖动
-- 1080P 下每帧要 CPU 转一次 RGBA 再上传纹理，约占 0.5–0.8 个核
-- 未做登录，点赞/评论/收藏/私信都不支持
+## 本地数据与安全说明
 
-## 协议与来源
+- **纯只读设计**：本客户端**不会**使用导入的 Cookie 发送点赞、收藏、关注、发评论、发弹幕等写请求（无浏览器风控 SDK 签名的写请求容易导致账号掉登录），右侧喜欢/收藏图标仅用于展示当前状态。
+- **本地存储路径**（`%APPDATA%\douyin-egui\`）：
+  - `session.json`：已导入的浏览器 Cookie
+  - `settings.json`：弹幕样式与音量均衡偏好
+  - `crash.log`：发生异常时自动落盘的 panic 堆栈日志
 
-代码以 Apache-2.0 发布，见 `LICENSE`。
+---
 
-- `a_bogus` 的算法移植自 [MyDouyin](https://github.com/margbug01/MyDouyin)（Apache-2.0），后者又来自 [Evil0ctal/Douyin_TikTok_Download_API](https://github.com/Evil0ctal/Douyin_TikTok_Download_API)。
-- 播放依赖 libmpv。发行时请自行确认所用 mpv 构建的许可证（官方构建通常带 GPL 组件）。
-- 本项目只用于个人学习，抓取的是抖音公开的游客接口，请遵守抖音的服务条款。
+## 协议与致谢
+
+代码以 Apache-2.0 协议发布，见 [LICENSE](LICENSE)。
+
+- `a_bogus` 签名算法及部分接口字段参考自 [MyDouyin](https://github.com/margbug01/MyDouyin)（Apache-2.0）与 [Evil0ctal/Douyin_TikTok_Download_API](https://github.com/Evil0ctal/Douyin_TikTok_Download_API)。
+- 视频解码与播放依赖 `libmpv`，如二次分发请注意遵守所用 `libmpv` 构建对应的开源许可证。
+- 本项目仅用于个人学习与桌面浏览体验探索，请遵守抖音平台的服务条款。
