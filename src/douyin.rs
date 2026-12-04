@@ -1553,8 +1553,10 @@ impl Aweme {
         let top_url = video.play_addr.as_ref().and_then(pick_play_url);
 
         // Extract selectable quality tiers (4K, 2K, 1080P, 720P, 540P) with audio.
-        // Skip DASH and `adapt*` gears since they are video-only without audio.
-        // Prefer H.264 per tier; allow muxed MP4 H.265 fallback (libmpv decodes HEVC natively).
+        // Skip DASH gears since they are video-only without audio.
+        // For H.264, also skip `adapt*` gears (video-only); for H.265 muxed MP4
+        // (`format == "mp4"`), keep `adapt*` gears since Douyin serves 4K/2K UHD
+        // muxed streams under `adapt_*` names.
         const TIERS: [&str; 5] = ["4K", "2K", "1080P", "720P", "540P"];
         let mut h264_by_tier: [Option<(String, u64)>; 5] = Default::default();
         let mut h265_by_tier: [Option<(String, u64)>; 5] = Default::default();
@@ -1564,7 +1566,7 @@ impl Aweme {
             for g in gears {
                 let fmt = g.format.as_deref().unwrap_or("");
                 let gname = g.gear_name.as_deref().unwrap_or("");
-                if fmt.eq_ignore_ascii_case("dash") || gname.starts_with("adapt") {
+                if fmt.eq_ignore_ascii_case("dash") {
                     continue;
                 }
                 let Some(addr) = g.play_addr.as_ref() else {
@@ -1591,13 +1593,18 @@ impl Aweme {
                     }
                 };
                 if g.is_h265 == 0 {
+                    if gname.starts_with("adapt") {
+                        continue;
+                    }
                     if better(&smart_pick, size) {
                         smart_pick = Some((url.clone(), size));
                     }
                     if better(&h264_by_tier[ti], size) {
                         h264_by_tier[ti] = Some((url, size));
                     }
-                } else if fmt.is_empty() || fmt.eq_ignore_ascii_case("mp4") {
+                } else if fmt.eq_ignore_ascii_case("mp4")
+                    || (fmt.is_empty() && !gname.starts_with("adapt"))
+                {
                     if better(&h265_by_tier[ti], size) {
                         h265_by_tier[ti] = Some((url, size));
                     }
@@ -1797,6 +1804,33 @@ mod tests {
         )
         .unwrap();
         assert!(album.into_item().is_none());
+    }
+
+    #[test]
+    fn extract_4k_and_2k_adapt_h265_mp4_gears() {
+        let raw: Aweme = serde_json::from_str(
+            r#"{
+                "aweme_id": "4k_test",
+                "desc": "UHD",
+                "video": {
+                    "play_addr": {"url_list": ["https://www.douyin.com/aweme/v1/play/?video_id=top"], "width": 1080, "height": 1920, "data_size": 3000000},
+                    "bit_rate": [
+                        {"gear_name": "adapt_lowest_4k_1", "is_h265": 1, "format": "mp4", "play_addr": {"url_list": ["https://www.douyin.com/aweme/v1/play/?video_id=4k_mp4"], "width": 2160, "height": 3840, "data_size": 15000000}},
+                        {"gear_name": "adapt_lowest_4k_dash", "is_h265": 1, "format": "dash", "play_addr": {"url_list": ["https://www.douyin.com/aweme/v1/play/?video_id=4k_dash"], "width": 2160, "height": 3840, "data_size": 9000000}},
+                        {"gear_name": "adapt_lowest_2k_1", "is_h265": 1, "format": "mp4", "play_addr": {"url_list": ["https://www.douyin.com/aweme/v1/play/?video_id=2k_mp4"], "width": 1440, "height": 2560, "data_size": 8000000}},
+                        {"gear_name": "adapt_1080_h264", "is_h265": 0, "format": "mp4", "play_addr": {"url_list": ["https://www.douyin.com/aweme/v1/play/?video_id=adapt_h264"], "width": 1080, "height": 1920, "data_size": 1000000}},
+                        {"gear_name": "normal_1080_0", "is_h265": 0, "format": "mp4", "play_addr": {"url_list": ["https://www.douyin.com/aweme/v1/play/?video_id=1080_h264"], "width": 1080, "height": 1920, "data_size": 3000000}}
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+        let item = raw.into_item().unwrap();
+        let names: Vec<&str> = item.qualities.iter().map(|q| q.name.as_str()).collect();
+        assert_eq!(names, vec!["4K", "2K", "1080P"]);
+        assert!(item.qualities[0].url.contains("4k_mp4"));
+        assert!(item.qualities[1].url.contains("2k_mp4"));
+        assert!(item.qualities[2].url.contains("1080_h264"));
     }
 
     #[test]
