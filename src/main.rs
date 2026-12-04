@@ -6,6 +6,8 @@ mod download;
 mod feed_history;
 mod image_cache;
 mod mpv_player;
+mod playback_diagnostics;
+mod playback_idle;
 mod sign;
 mod settings_store;
 mod ui_icons;
@@ -206,7 +208,7 @@ impl Fetcher {
 
 /// Own the client on a worker; discard superseded queued work and responses.
 /// Keep authenticated requests serial so login/logout ordering stays deterministic.
-fn spawn_fetcher() -> (Fetcher, Receiver<FetchResponse>) {
+fn spawn_fetcher(ctx: egui::Context) -> (Fetcher, Receiver<FetchResponse>) {
     let (req_tx, req_rx) = channel::<QueuedRequest>();
     let (msg_tx, msg_rx) = channel();
     let versions = Arc::new(std::sync::Mutex::new(RequestVersions::default()));
@@ -319,6 +321,7 @@ fn spawn_fetcher() -> (Fetcher, Receiver<FetchResponse>) {
             if msg_tx.send(FetchResponse { token, msg }).is_err() {
                 break;
             }
+            ctx.request_repaint();
         }
     });
 
@@ -574,6 +577,7 @@ struct PlayerApp {
     liked_list: VideoListState,
     collected_list: VideoListState,
     feed_paused_by_subview: bool,
+    prewarm_policy: playback_idle::PrewarmPolicy,
 
     // Login / account state (Cookie mode)
     me: Option<douyin::AuthorProfile>,
@@ -610,6 +614,7 @@ struct PlayerApp {
     drag_ratio: f32,
     speed_open: bool,
     quality_open: bool,
+    diagnostics_open: bool,
     volume_open: bool,
     danmaku_open: bool,
     scroll: f32,
@@ -644,7 +649,7 @@ impl PlayerApp {
         cc.egui_ctx.set_visuals(visuals);
         install_chinese_font(&cc.egui_ctx);
 
-        let (fetcher, responses) = spawn_fetcher();
+        let (fetcher, responses) = spawn_fetcher(cc.egui_ctx.clone());
         let _ = fetcher.send(FetchReq::Feed);
         let _ = fetcher.send(FetchReq::Emojis);
 
@@ -670,6 +675,7 @@ impl PlayerApp {
             liked_list: VideoListState::default(),
             collected_list: VideoListState::default(),
             feed_paused_by_subview: false,
+            prewarm_policy: playback_idle::PrewarmPolicy::default(),
             me: None,
             login_modal: LoginModalState::default(),
             jump_modal: JumpModalState::default(),
@@ -698,6 +704,7 @@ impl PlayerApp {
             drag_ratio: 0.0,
             speed_open: false,
             quality_open: false,
+            diagnostics_open: false,
             volume_open: false,
             danmaku_open: false,
             scroll: 0.0,
@@ -1056,6 +1063,9 @@ impl PlayerApp {
     /// Pre-warms the next upcoming video on the standby mpv instance (paused at
     /// frame 0, muted, buffered in RAM) so scrolling down starts instantly.
     fn prewarm_next(&mut self) {
+        if self.prewarm_policy.suspended || self.mode.is_grid() {
+            return;
+        }
         let next_item = match self.mode {
             ViewMode::Feed => self.items.get(self.index + 1).cloned(),
             ViewMode::AuthorPlayer => self
@@ -1079,8 +1089,26 @@ impl PlayerApp {
                 }
             }
             None => {
+                if !self.standby.current_url().is_empty() {
+                    self.standby.stop();
+                }
+            }
+        }
+    }
+
+    fn sync_prewarm_policy(&mut self, ctx: &egui::Context, status: mpv_player::Status) {
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let resume = self.prewarm_policy.update(
+            Instant::now(), status.paused, minimized, self.mode.is_grid(),
+        );
+        if self.prewarm_policy.suspended {
+            // The old player may still own the outgoing slide frame. Do not
+            // stop/reuse its texture until that animation has finished.
+            if self.slide.is_none() && !self.standby.current_url().is_empty() {
                 self.standby.stop();
             }
+        } else if resume {
+            self.prewarm_next();
         }
     }
 
@@ -2063,6 +2091,16 @@ impl PlayerApp {
 
     fn handle_input(&mut self, ctx: &egui::Context, pointer_in_comments: bool) {
         let text_focused = ctx.egui_wants_keyboard_input();
+        if ctx.input(|i| i.key_pressed(egui::Key::F8)) {
+            self.diagnostics_open = !self.diagnostics_open;
+        }
+        if self.diagnostics_open {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.diagnostics_open = false;
+            }
+            // Scrolling/selecting diagnostic logs must not switch videos.
+            return;
+        }
 
         let (
             down,
@@ -6780,13 +6818,12 @@ impl PlayerApp {
                     Color32::from_rgba_unmultiplied(255, 255, 255, 215)
                 },
             );
-            let hw = self.player.hwdec_current();
-            let q_tip = if !hw.is_empty() && hw != "no" {
-                format!("切换清晰度 · GPU硬解 ({hw})")
-            } else {
-                "切换清晰度 · OpenGL渲染".to_owned()
-            };
+            let q_tip = format!("切换清晰度 · {}\n右键或 F8 打开播放诊断", self.player.decode_label());
             let q_resp = q_resp.on_hover_text(q_tip);
+            if q_resp.secondary_clicked() {
+                self.close_control_popovers();
+                self.diagnostics_open = true;
+            }
             if q_resp.clicked() {
                 let next = !self.quality_open;
                 self.close_control_popovers();
@@ -7784,6 +7821,7 @@ impl eframe::App for PlayerApp {
         self.maybe_fetch_more();
 
         let status = self.player.status();
+        self.sync_prewarm_policy(&ctx, status);
 
         if !self.mode.is_grid()
             && self.auto_next
@@ -7853,7 +7891,8 @@ impl eframe::App for PlayerApp {
         if animating {
             ctx.request_repaint();
         } else {
-            ctx.request_repaint_after(Duration::from_millis(100));
+            let idle = status.paused || self.mode.is_grid();
+            ctx.request_repaint_after(Duration::from_millis(if idle { 500 } else { 100 }));
         }
 
         if !edge_to_edge {
@@ -7931,6 +7970,14 @@ impl eframe::App for PlayerApp {
             ui.make_persistent_id("jump_modal_card"),
         );
         self.draw_image_lightbox(&ctx, ui.make_persistent_id("comment_image_lightbox"));
+        if self.diagnostics_open {
+            playback_diagnostics::draw_window(
+                &ctx,
+                &mut self.diagnostics_open,
+                &self.player.diagnostics(),
+                &self.standby.diagnostics(),
+            );
+        }
 
         // Subtle outer border for borderless window when unmaximized
         if !self.fullscreen && !is_maximized {

@@ -19,6 +19,7 @@ use eframe::egui;
 use eframe::glow::{self, HasContext as _};
 
 use crate::douyin::LoudnessMeta;
+use crate::playback_diagnostics::{PlaybackDiagnostics, VideoSample};
 
 pub const LOUDNESS_TARGET_LUFS: f32 = -16.0;
 
@@ -503,7 +504,7 @@ unsafe extern "C" fn win_gl_get_proc_address(
 pub struct Player {
     commands: Sender<Command>,
     status: Arc<Mutex<Status>>,
-    hwdec: Arc<Mutex<String>>,
+    diagnostics: Arc<Mutex<PlaybackDiagnostics>>,
     gate: Arc<Mutex<RenderGate>>,
     viewport_w: Arc<AtomicU32>,
     viewport_h: Arc<AtomicU32>,
@@ -520,7 +521,10 @@ impl Player {
     pub fn spawn(ctx: egui::Context, gl: Option<Arc<glow::Context>>) -> Self {
         let (cmd_tx, cmd_rx) = channel();
         let status = Arc::new(Mutex::new(Status::default()));
-        let hwdec = Arc::new(Mutex::new(String::new()));
+        let diagnostics = Arc::new(Mutex::new(PlaybackDiagnostics::default()));
+        if let Some(gl) = gl.as_deref() {
+            diagnostics.lock().unwrap().gl_renderer = unsafe { gl.get_parameter_string(glow::RENDERER) };
+        }
         let gate = Arc::new(Mutex::new(RenderGate::default()));
         let viewport_w = Arc::new(AtomicU32::new(1280));
         let viewport_h = Arc::new(AtomicU32::new(720));
@@ -533,24 +537,24 @@ impl Player {
 
         #[cfg(target_os = "windows")]
         let surface = {
-            match init_mpv_handle() {
+            match init_mpv_handle(&diagnostics) {
                 Ok(handle) => {
                     let surf = match gl.as_deref() {
                         Some(gl_ctx) => match GlSurface::new_with_gl(handle, gl_ctx, Arc::clone(&notify)) {
                             Ok(s) => Some(s),
                             Err(e) => {
-                                eprintln!("mpv gl surface: {e}");
+                                diagnostics.lock().unwrap().init_error = Some(e);
                                 None
                             }
                         },
                         None => {
-                            eprintln!("mpv: eframe CreationContext has no OpenGL context");
+                            diagnostics.lock().unwrap().init_error = Some("没有可用的 OpenGL 上下文".into());
                             None
                         }
                     };
                     let handle_ptr = MpvHandlePtr(handle);
                     let shared_status = Arc::clone(&status);
-                    let shared_hwdec = Arc::clone(&hwdec);
+                    let shared_diagnostics = Arc::clone(&diagnostics);
                     let shared_gate = Arc::clone(&gate);
                     let worker_ctx = ctx.clone();
                     thread::spawn(move || {
@@ -558,7 +562,7 @@ impl Player {
                             handle_ptr,
                             cmd_rx,
                             shared_status,
-                            shared_hwdec,
+                            shared_diagnostics,
                             shared_gate,
                             worker_ctx,
                         );
@@ -566,7 +570,7 @@ impl Player {
                     Arc::new(Mutex::new(surf))
                 }
                 Err(e) => {
-                    eprintln!("mpv init: {e}");
+                    diagnostics.lock().unwrap().init_error = Some(e);
                     Arc::new(Mutex::new(None))
                 }
             }
@@ -580,7 +584,7 @@ impl Player {
         Self {
             commands: cmd_tx,
             status,
-            hwdec,
+            diagnostics,
             gate,
             viewport_w,
             viewport_h,
@@ -706,13 +710,12 @@ impl Player {
         let _ = self.commands.send(Command::Shutdown);
     }
 
-    /// Returns mpv's active hardware decoder name (e.g. `"d3d11va"`, `"dxva2"`, `"nvdec"`),
-    /// or empty string if software decoding.
-    pub fn hwdec_current(&self) -> String {
-        self.hwdec
-            .lock()
-            .map(|s| s.clone())
-            .unwrap_or_default()
+    pub fn diagnostics(&self) -> PlaybackDiagnostics {
+        self.diagnostics.lock().map(|d| d.clone()).unwrap_or_default()
+    }
+
+    pub fn decode_label(&self) -> String {
+        self.diagnostics.lock().map(|d| d.sample.decode_label()).unwrap_or_default()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -789,6 +792,7 @@ impl Player {
     ) -> u64 {
         self.next_seq += 1;
         let seq = self.next_seq;
+        self.diagnostics.lock().unwrap().reset(seq);
         self.current_id = id.to_string();
         self.current_url = url.to_string();
         if let Ok(mut g) = self.gate.lock() {
@@ -833,6 +837,7 @@ impl Player {
     }
 
     pub fn stop(&mut self) {
+        self.diagnostics.lock().unwrap().reset(0);
         self.current_id.clear();
         self.current_url.clear();
         if let Ok(mut g) = self.gate.lock() {
@@ -901,7 +906,7 @@ fn compute_render_size(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, 
 }
 
 #[cfg(target_os = "windows")]
-fn init_mpv_handle() -> Result<*mut libmpv2_sys::mpv_handle, String> {
+fn init_mpv_handle(diagnostics: &Mutex<PlaybackDiagnostics>) -> Result<*mut libmpv2_sys::mpv_handle, String> {
     use libmpv2_sys as sys;
     use std::ffi::CString;
 
@@ -916,7 +921,7 @@ fn init_mpv_handle() -> Result<*mut libmpv2_sys::mpv_handle, String> {
             let v = CString::new(value).unwrap();
             let rc = sys::mpv_set_option_string(handle, n.as_ptr(), v.as_ptr());
             if rc < 0 {
-                eprintln!("mpv: option {name}={value} rejected ({rc})");
+                diagnostics.lock().unwrap().log(&format!("mpv: option {name} rejected ({rc})"));
             }
         };
         set("terminal", "no");
@@ -938,6 +943,10 @@ fn init_mpv_handle() -> Result<*mut libmpv2_sys::mpv_handle, String> {
         );
         set("volume", "70");
 
+        let log_rc = sys::mpv_request_log_messages(handle, c"warn".as_ptr());
+        if log_rc < 0 {
+            diagnostics.lock().unwrap().log(&format!("无法订阅 mpv 警告日志 ({log_rc})"));
+        }
         let rc = sys::mpv_initialize(handle);
         if rc < 0 {
             sys::mpv_terminate_destroy(handle);
@@ -948,11 +957,45 @@ fn init_mpv_handle() -> Result<*mut libmpv2_sys::mpv_handle, String> {
 }
 
 #[cfg(target_os = "windows")]
+unsafe fn sample_video_diagnostics(handle: *mut libmpv2_sys::mpv_handle) -> VideoSample {
+    use libmpv2_sys as sys;
+    use std::ffi::{CStr, c_void};
+    // Property unavailability is represented by None, never by a stale/zero value.
+    let text = |name: &CStr| unsafe {
+        let raw = sys::mpv_get_property_string(handle, name.as_ptr());
+        if raw.is_null() { return None; }
+        let value = CStr::from_ptr(raw).to_string_lossy().into_owned();
+        sys::mpv_free(raw as *mut c_void);
+        Some(value)
+    };
+    let integer = |name: &CStr| unsafe {
+        let mut value = 0i64;
+        (sys::mpv_get_property(handle, name.as_ptr(), sys::mpv_format_MPV_FORMAT_INT64,
+            &mut value as *mut i64 as *mut c_void) >= 0).then_some(value)
+    };
+    let double = |name: &CStr| unsafe {
+        let mut value = 0f64;
+        let rc = sys::mpv_get_property(handle, name.as_ptr(), sys::mpv_format_MPV_FORMAT_DOUBLE,
+            &mut value as *mut f64 as *mut c_void);
+        (rc >= 0 && value.is_finite() && value > 0.0).then_some(value)
+    };
+    VideoSample {
+        hwdec: text(c"hwdec-current"),
+        codec: text(c"video-format"),
+        width: integer(c"width"),
+        height: integer(c"height"),
+        fps: double(c"container-fps").or_else(|| double(c"estimated-vf-fps")),
+        decoder_drops: integer(c"decoder-frame-drop-count"),
+        output_drops: integer(c"frame-drop-count"),
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn run_worker(
     handle_ptr: MpvHandlePtr,
     commands: Receiver<Command>,
     status: Arc<Mutex<Status>>,
-    hwdec: Arc<Mutex<String>>,
+    diagnostics: Arc<Mutex<PlaybackDiagnostics>>,
     gate: Arc<Mutex<RenderGate>>,
     ctx: egui::Context,
 ) {
@@ -978,7 +1021,6 @@ fn run_worker(
         let c_loop = prop("loop-file");
         let c_af = prop("af");
         let c_path = prop("path");
-        let c_hwdec_cur = prop("hwdec-current");
         let c_yes = prop("yes");
         let c_no = prop("no");
         let c_inf = prop("inf");
@@ -1016,12 +1058,15 @@ fn run_worker(
         let mut target_url = String::new();
         let mut started_target = false;
         let mut playback_ready = false;
-        let mut is_standby = false;
+        let mut is_standby = true;
+        let mut paused_for_poll = true;
+        let mut pending_command = None;
         let mut loaded_at = Instant::now();
         let mut last_status = Instant::now();
+        let mut last_diagnostics = Instant::now();
 
         loop {
-            while let Ok(command) = commands.try_recv() {
+            while let Some(command) = pending_command.take().or_else(|| commands.try_recv().ok()) {
                 match command {
                     Command::Shutdown => {
                         sys::mpv_terminate_destroy(handle);
@@ -1094,7 +1139,7 @@ fn run_worker(
                         ];
                         let rc = sys::mpv_command(handle, args.as_mut_ptr() as *mut *const i8);
                         if rc < 0 {
-                            eprintln!("mpv: loadfile failed ({rc})");
+                            diagnostics.lock().unwrap().log(&format!("mpv: loadfile failed ({rc})"));
                         }
                         for a in args.iter().take(3) {
                             drop(CString::from_raw(*a));
@@ -1107,6 +1152,7 @@ fn run_worker(
                         started_target = false;
                         playback_ready = false;
                         is_standby = start_paused;
+                        paused_for_poll = start_paused;
                         loaded_at = Instant::now();
                         if let Ok(mut g) = gate.lock() {
                             g.ready_seq = 0;
@@ -1129,7 +1175,9 @@ fn run_worker(
                         loudness_norm,
                         loudness,
                     } => {
+                        diagnostics.lock().unwrap().mark_action("预热转为播放");
                         is_standby = false;
+                        paused_for_poll = false;
                         loaded_at = Instant::now();
                         let _ = sys::mpv_set_property_string(
                             handle,
@@ -1183,6 +1231,7 @@ fn run_worker(
                         started_target = false;
                         playback_ready = false;
                         is_standby = true;
+                        paused_for_poll = true;
                         src_w = 0;
                         src_h = 0;
                         if let Ok(mut g) = gate.lock() {
@@ -1192,6 +1241,7 @@ fn run_worker(
                         }
                     }
                     Command::TogglePause => {
+                        diagnostics.lock().unwrap().mark_action("暂停 / 恢复");
                         let mut paused = 0i32;
                         let _ = sys::mpv_get_property(
                             handle,
@@ -1200,6 +1250,7 @@ fn run_worker(
                             &mut paused as *mut i32 as *mut c_void,
                         );
                         let mut next = if paused == 0 { 1i32 } else { 0i32 };
+                        paused_for_poll = next != 0;
                         let _ = sys::mpv_set_property(
                             handle,
                             c_pause.as_ptr(),
@@ -1208,6 +1259,8 @@ fn run_worker(
                         );
                     }
                     Command::SetPaused(p) => {
+                        diagnostics.lock().unwrap().mark_action(if p { "暂停" } else { "恢复播放" });
+                        paused_for_poll = p;
                         let mut flag = if p { 1i32 } else { 0i32 };
                         let _ = sys::mpv_set_property(
                             handle,
@@ -1217,6 +1270,7 @@ fn run_worker(
                         );
                     }
                     Command::SeekRelative(secs) => {
+                        diagnostics.lock().unwrap().mark_action("跳转进度");
                         let name = CString::new("seek").unwrap();
                         let amount = CString::new(secs.to_string()).unwrap();
                         let mode = CString::new("relative").unwrap();
@@ -1229,6 +1283,7 @@ fn run_worker(
                         let _ = sys::mpv_command(handle, args.as_mut_ptr() as *mut *const i8);
                     }
                     Command::SeekAbsolute(secs) => {
+                        diagnostics.lock().unwrap().mark_action("跳转进度");
                         let name = CString::new("seek").unwrap();
                         let amount = CString::new(format!("{:.3}", secs.max(0.0))).unwrap();
                         let mode = CString::new("absolute").unwrap();
@@ -1286,7 +1341,18 @@ fn run_worker(
                 if id == sys::mpv_event_id_MPV_EVENT_NONE {
                     break;
                 }
-                if id == sys::mpv_event_id_MPV_EVENT_START_FILE {
+                if id == sys::mpv_event_id_MPV_EVENT_LOG_MESSAGE {
+                    if !(*ev).data.is_null() {
+                        let log = &*((*ev).data as *const sys::mpv_event_log_message);
+                        let read = |p: *const std::os::raw::c_char| {
+                            if p.is_null() { String::new() } else {
+                                std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
+                            }
+                        };
+                        diagnostics.lock().unwrap().log(&format!("[{}] {}: {}",
+                            read(log.level), read(log.prefix), read(log.text)));
+                    }
+                } else if id == sys::mpv_event_id_MPV_EVENT_START_FILE {
                     let raw = sys::mpv_get_property_string(handle, c_path.as_ptr());
                     let matched = if !raw.is_null() {
                         let s = std::ffi::CStr::from_ptr(raw).to_string_lossy().into_owned();
@@ -1340,6 +1406,13 @@ fn run_worker(
                 }
             }
 
+            let diagnostic_interval = if is_standby || paused_for_poll { 2000 } else { 500 };
+            if started_target && playback_ready && last_diagnostics.elapsed() >= Duration::from_millis(diagnostic_interval) {
+                last_diagnostics = Instant::now();
+                let sample = sample_video_diagnostics(handle);
+                diagnostics.lock().unwrap().publish(current_seq, sample);
+            }
+
             if !is_standby && last_status.elapsed() >= Duration::from_millis(80) {
                 last_status = Instant::now();
                 if !started_target || !playback_ready {
@@ -1381,18 +1454,7 @@ fn run_worker(
                         sys::mpv_format_MPV_FORMAT_FLAG,
                         &mut eof as *mut i32 as *mut c_void,
                     );
-                    let raw_hw = sys::mpv_get_property_string(handle, c_hwdec_cur.as_ptr());
-                    if !raw_hw.is_null() {
-                        let s = std::ffi::CStr::from_ptr(raw_hw)
-                            .to_string_lossy()
-                            .into_owned();
-                        sys::mpv_free(raw_hw as *mut c_void);
-                        if let Ok(mut h) = hwdec.lock() {
-                            if *h != s {
-                                *h = s;
-                            }
-                        }
-                    }
+                    paused_for_poll = paused != 0;
                     let eof_reached =
                         eof != 0 && dur > 0.0 && loaded_at.elapsed() >= Duration::from_millis(600);
                     if let Ok(mut s) = status.lock() {
@@ -1407,7 +1469,20 @@ fn run_worker(
                 }
             }
 
-            thread::sleep(Duration::from_millis(if is_standby { 16 } else { 6 }));
+            // Channel waiting wakes immediately for seek/pause/load/shutdown,
+            // unlike sleep. Render callbacks remain driven by mpv frame updates.
+            let wait_ms = if target_url.is_empty() { 250 }
+                else if !playback_ready { 16 }
+                else if is_standby || paused_for_poll { 100 }
+                else { 16 };
+            match commands.recv_timeout(Duration::from_millis(wait_ms)) {
+                Ok(command) => pending_command = Some(command),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {},
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    sys::mpv_terminate_destroy(handle);
+                    return;
+                }
+            }
         }
     }
 }
