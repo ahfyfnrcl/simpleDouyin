@@ -7,6 +7,17 @@ name = "douyin-gpui"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+interop-probe = []
+
+[[example]]
+name = "interop_probe"
+required-features = ["interop-probe"]
+
+[[example]]
+name = "angle_probe"
+required-features = ["interop-probe"]
+
 [dependencies]
 # Use glow to composite libmpv's OpenGL FBO textures without CPU pixel copies.
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
@@ -19,3 +30,8 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 
 [target.'cfg(target_os = "windows")'.dependencies]
 libmpv2-sys = "4.0.1"
+glutin-winit = { version = "0.5", default-features = false, features = ["egl", "wgl", "medouyin-angle"] }
+
+[patch.crates-io]
+# Small feature-gated EGL preference hook; upstream source and MIT license retained.
+glutin-winit = { path = "vendor/glutin-winit" }
