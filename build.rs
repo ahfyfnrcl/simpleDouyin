@@ -1,4 +1,4 @@
-// Copies libmpv-2.dll and optional ANGLE runtime DLLs next to the built exe.
+// Embeds Windows executable resources and copies playback runtime DLLs.
 use std::path::{Path, PathBuf};
 
 fn copy_if_needed(src: &Path, dst: &Path) {
@@ -46,6 +46,15 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    println!("cargo:rerun-if-changed=assets/icon.ico");
+    let mut resources = winresource::WindowsResource::new();
+    resources
+        .set_icon("assets/icon.ico")
+        .set("ProductName", "MeDouyin")
+        .set("FileDescription", "MeDouyin")
+        .set("OriginalFilename", "douyin-gpui.exe");
+    resources.compile().expect("failed to embed Windows executable resources");
+
     // Set MPV_DEV_DIR (the folder with libmpv-2.dll and libmpv.dll.a) or drop
     // the files in ./mpv-dev next to Cargo.toml.
     let dir = std::env::var("MPV_DEV_DIR").unwrap_or_else(|_| "mpv-dev".to_string());
