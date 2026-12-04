@@ -987,6 +987,17 @@ fn init_mpv_handle(diagnostics: &Mutex<PlaybackDiagnostics>) -> Result<*mut libm
         };
         let interop = explicit_interop.unwrap_or(default_interop);
         set("gpu-hwdec-interop", interop);
+        // Lightweight single-pass GPU path: avoids intermediate 16-bit FBOs,
+        // multi-pass scaling, and dithering so integrated GPUs handle 4K60 smoothly.
+        set("gpu-dumb-mode", "yes");
+        set("scale", "bilinear");
+        set("cscale", "bilinear");
+        set("dscale", "bilinear");
+        set("dither-depth", "no");
+        set("deband", "no");
+        set("correct-downscaling", "no");
+        set("sigmoid-upscaling", "no");
+        set("fbo-format", "rgba8");
         set("audio-display", "no");
         set("keep-open", "yes");
         set("loop-file", "inf");
