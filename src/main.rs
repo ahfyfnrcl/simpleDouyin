@@ -1,45 +1,201 @@
+#![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
+
+mod danmaku;
 mod douyin;
+mod download;
+mod image_cache;
 mod mpv_player;
 mod sign;
+mod ui_icons;
 
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use eframe::egui;
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Vec2,
+};
+
+const TOP_BAR_H: f32 = 52.0;
+const DOCK_W: f32 = 50.0;
+const SLIDE_DURATION: f32 = 0.32;
+const WHEEL_COOLDOWN: Duration = Duration::from_millis(260);
+const SPEEDS: &[f64] = &[2.0, 1.5, 1.25, 1.0, 0.75];
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+
+enum FetchReq {
+    Feed,
+    Comments { aweme_id: String, cursor: i64 },
+    AuthorProfile { sec_uid: String },
+    AuthorPosts { sec_uid: String, max_cursor: i64 },
+    LoginCookie { raw: String },
+    Logout,
+    LikedPosts { sec_uid: String, max_cursor: i64 },
+    CollectedPosts { cursor: i64 },
+    MixPosts { mix_id: String, cursor: i64 },
+    Danmaku {
+        aweme_id: String,
+        duration_ms: u64,
+        start_ms: u64,
+        end_ms: u64,
+    },
+    Emojis,
+}
 
 enum FetchMsg {
-    Page(Vec<douyin::FeedItem>),
-    Err(String),
+    SessionRestored(douyin::AuthorProfile),
+    LoginOk(douyin::AuthorProfile),
+    LoginErr(String),
+    LoggedOut,
+    FeedPage(Vec<douyin::FeedItem>),
+    FeedErr(String),
+    CommentsPage {
+        aweme_id: String,
+        page: douyin::CommentPage,
+    },
+    CommentsErr {
+        aweme_id: String,
+        err: String,
+    },
+    AuthorProfile {
+        sec_uid: String,
+        profile: douyin::AuthorProfile,
+    },
+    AuthorProfileErr {
+        sec_uid: String,
+        err: String,
+    },
+    AuthorPosts {
+        sec_uid: String,
+        page: douyin::AuthorPostsPage,
+    },
+    AuthorPostsErr {
+        sec_uid: String,
+        err: String,
+    },
+    LikedPosts {
+        sec_uid: String,
+        page: douyin::AuthorPostsPage,
+    },
+    LikedPostsErr {
+        sec_uid: String,
+        err: String,
+    },
+    CollectedPosts {
+        page: douyin::AuthorPostsPage,
+    },
+    CollectedPostsErr(String),
+    MixPosts {
+        mix_id: String,
+        page: douyin::AuthorPostsPage,
+    },
+    MixPostsErr {
+        mix_id: String,
+        err: String,
+    },
+    DanmakuWindow {
+        aweme_id: String,
+        start_ms: u64,
+        items: Vec<douyin::DanmakuItem>,
+    },
+    DanmakuErr {
+        aweme_id: String,
+        start_ms: u64,
+        err: String,
+    },
+    Emojis(HashMap<String, String>),
+    EmojisErr(String),
 }
 
 /// Owns the Douyin client on its own thread: the client is not Send-friendly
-/// (blocking reqwest + its own state), and fetching must never stall the UI.
-fn spawn_fetcher() -> (Sender<()>, Receiver<FetchMsg>) {
-    let (req_tx, req_rx) = channel::<()>();
+/// (blocking reqwest + its own state), and network I/O must never stall the UI.
+fn spawn_fetcher() -> (Sender<FetchReq>, Receiver<FetchMsg>) {
+    let (req_tx, req_rx) = channel::<FetchReq>();
     let (msg_tx, msg_rx) = channel();
 
     std::thread::spawn(move || {
         let mut client = match douyin::Client::new() {
-            Ok(c) => Some(c),
+            Ok(mut c) => {
+                if let Some(profile) = c.try_restore_session() {
+                    let _ = msg_tx.send(FetchMsg::SessionRestored(profile));
+                }
+                Some(c)
+            }
             Err(e) => {
-                let _ = msg_tx.send(FetchMsg::Err(e));
+                let _ = msg_tx.send(FetchMsg::FeedErr(e));
                 None
             }
         };
-        while req_rx.recv().is_ok() {
+        while let Ok(req) = req_rx.recv() {
             let Some(c) = client.as_mut() else { break };
-            match c.feed() {
-                Ok(items) => {
-                    if msg_tx.send(FetchMsg::Page(items)).is_err() {
-                        break;
-                    }
+            let msg = match req {
+                FetchReq::Feed => match c.feed() {
+                    Ok(items) => FetchMsg::FeedPage(items),
+                    Err(e) => FetchMsg::FeedErr(e),
+                },
+                FetchReq::Comments { aweme_id, cursor } => match c.comments(&aweme_id, cursor) {
+                    Ok(page) => FetchMsg::CommentsPage { aweme_id, page },
+                    Err(err) => FetchMsg::CommentsErr { aweme_id, err },
+                },
+                FetchReq::AuthorProfile { sec_uid } => match c.author_profile(&sec_uid) {
+                    Ok(profile) => FetchMsg::AuthorProfile { sec_uid, profile },
+                    Err(err) => FetchMsg::AuthorProfileErr { sec_uid, err },
+                },
+                FetchReq::AuthorPosts {
+                    sec_uid,
+                    max_cursor,
+                } => match c.author_posts(&sec_uid, max_cursor) {
+                    Ok(page) => FetchMsg::AuthorPosts { sec_uid, page },
+                    Err(err) => FetchMsg::AuthorPostsErr { sec_uid, err },
+                },
+                FetchReq::LoginCookie { raw } => match c.set_login_cookie(&raw) {
+                    Ok(profile) => FetchMsg::LoginOk(profile),
+                    Err(err) => FetchMsg::LoginErr(err),
+                },
+                FetchReq::Logout => {
+                    c.logout();
+                    FetchMsg::LoggedOut
                 }
-                Err(e) => {
-                    if msg_tx.send(FetchMsg::Err(e)).is_err() {
-                        break;
-                    }
-                }
+                FetchReq::LikedPosts {
+                    sec_uid,
+                    max_cursor,
+                } => match c.liked_posts(&sec_uid, max_cursor) {
+                    Ok(page) => FetchMsg::LikedPosts { sec_uid, page },
+                    Err(err) => FetchMsg::LikedPostsErr { sec_uid, err },
+                },
+                FetchReq::CollectedPosts { cursor } => match c.collected_posts(cursor) {
+                    Ok(page) => FetchMsg::CollectedPosts { page },
+                    Err(err) => FetchMsg::CollectedPostsErr(err),
+                },
+                FetchReq::MixPosts { mix_id, cursor } => match c.mix_posts(&mix_id, cursor) {
+                    Ok(page) => FetchMsg::MixPosts { mix_id, page },
+                    Err(err) => FetchMsg::MixPostsErr { mix_id, err },
+                },
+                FetchReq::Danmaku {
+                    aweme_id,
+                    duration_ms,
+                    start_ms,
+                    end_ms,
+                } => match c.danmaku(&aweme_id, duration_ms, start_ms, end_ms) {
+                    Ok(items) => FetchMsg::DanmakuWindow {
+                        aweme_id,
+                        start_ms,
+                        items,
+                    },
+                    Err(err) => FetchMsg::DanmakuErr {
+                        aweme_id,
+                        start_ms,
+                        err,
+                    },
+                },
+                FetchReq::Emojis => match c.emojis() {
+                    Ok(map) => FetchMsg::Emojis(map),
+                    Err(err) => FetchMsg::EmojisErr(err),
+                },
+            };
+            if msg_tx.send(msg).is_err() {
+                break;
             }
         }
     });
@@ -47,132 +203,1371 @@ fn spawn_fetcher() -> (Sender<()>, Receiver<FetchMsg>) {
     (req_tx, msg_rx)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CollectionKind {
+    Liked,
+    Collected,
+}
+
+impl CollectionKind {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Liked => "我的喜欢",
+            Self::Collected => "我的收藏",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    Feed,
+    AuthorGrid,
+    AuthorPlayer,
+    CollectionGrid(CollectionKind),
+    CollectionPlayer(CollectionKind),
+    MixPlayer,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum DrawerTab {
+    #[default]
+    Comments,
+    Mix,
+}
+
+#[derive(Default)]
+struct MixState {
+    mix_id: String,
+    name: String,
+    updated: u32,
+    items: Vec<douyin::FeedItem>,
+    seen_ids: HashSet<String>,
+    cursor: i64,
+    has_more: bool,
+    loading: bool,
+    error: Option<String>,
+    index: usize,
+    pending_advance: bool,
+    return_mode: Option<ViewMode>,
+}
+
+impl ViewMode {
+    fn is_grid(self) -> bool {
+        matches!(self, Self::AuthorGrid | Self::CollectionGrid(_))
+    }
+}
+
+#[derive(Default)]
+struct VideoListState {
+    items: Vec<douyin::FeedItem>,
+    seen_ids: HashSet<String>,
+    cursor: i64,
+    has_more: bool,
+    loaded_once: bool,
+    loading: bool,
+    error: Option<String>,
+    index: usize,
+    pending_advance: bool,
+}
+
+impl VideoListState {
+    fn clear(&mut self) {
+        self.items.clear();
+        self.seen_ids.clear();
+        self.cursor = 0;
+        self.has_more = false;
+        self.loaded_once = false;
+        self.loading = false;
+        self.error = None;
+        self.index = 0;
+        self.pending_advance = false;
+    }
+}
+
+#[derive(Default)]
+struct LoginModalState {
+    open: bool,
+    cookie_input: String,
+    submitting: bool,
+    error: Option<String>,
+    pending_after_login: Option<CollectionKind>,
+}
+
+struct Toast {
+    text: String,
+    until: Instant,
+}
+
+struct SlideAnim {
+    /// +1.0 = switching to next (slides up); -1.0 = switching to prev (slides down).
+    dir: f32,
+    started: Instant,
+    outgoing_tex: Option<egui::TextureHandle>,
+    outgoing_aspect: f32,
+}
+
+#[derive(Default)]
+struct CommentsState {
+    open: bool,
+    open_anim: f32,
+    aweme_id: String,
+    items: Vec<douyin::CommentItem>,
+    cursor: i64,
+    has_more: bool,
+    total: u64,
+    loading: bool,
+    error: Option<String>,
+}
+
+#[derive(Default)]
+struct AuthorPageState {
+    sec_uid: String,
+    fallback_name: String,
+    fallback_avatar: String,
+    profile: Option<douyin::AuthorProfile>,
+    profile_loading: bool,
+    profile_error: Option<String>,
+    posts: Vec<douyin::FeedItem>,
+    seen_post_ids: HashSet<String>,
+    max_cursor: i64,
+    has_more: bool,
+    posts_loading: bool,
+    posts_error: Option<String>,
+    index: usize,
+    pending_advance: bool,
+}
+
+impl AuthorPageState {
+    fn display_name(&self) -> &str {
+        self.profile
+            .as_ref()
+            .map(|p| p.nickname.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.fallback_name.as_str())
+    }
+
+    fn display_avatar(&self) -> &str {
+        self.profile
+            .as_ref()
+            .map(|p| p.avatar.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.fallback_avatar.as_str())
+    }
+}
+
 struct PlayerApp {
     player: mpv_player::Player,
-    fetcher: Sender<()>,
-    pages: Receiver<FetchMsg>,
+    standby: mpv_player::Player,
+    images: image_cache::ImageCache,
+    fetcher: Sender<FetchReq>,
+    responses: Receiver<FetchMsg>,
+
+    mode: ViewMode,
     items: Vec<douyin::FeedItem>,
     index: usize,
+    author_page: AuthorPageState,
+    liked_list: VideoListState,
+    collected_list: VideoListState,
+    feed_paused_by_subview: bool,
+
+    // Login / account state (Cookie mode)
+    me: Option<douyin::AuthorProfile>,
+    login_modal: LoginModalState,
+    account_menu_open: bool,
+
+    current_load_seq: u64,
+    eof_handled_seq: u64,
+
     texture: Option<egui::TextureHandle>,
+    brand_icon: Option<egui::TextureHandle>,
+    icons: ui_icons::IconSet,
     aspect: f32,
+    slide: Option<SlideAnim>,
+
+    // Playback state
     muted: bool,
+    volume: f64,
+    speed: f64,
+    quality_pref: String,
+    auto_next: bool,
+    clear_mode: bool,
+    listen_mode: bool,
+    page_fullscreen: bool,
+    fullscreen: bool,
+    settings: danmaku::AppSettings,
+    danmaku_overlay: danmaku::DanmakuOverlay,
+
+    // Interactive state
+    dragging_progress: bool,
+    drag_ratio: f32,
+    speed_open: bool,
+    quality_open: bool,
+    volume_open: bool,
+    danmaku_open: bool,
     scroll: f32,
-    auto_paused: bool,
-    focused: bool,
+    last_wheel_switch: Option<Instant>,
+    last_frame: Instant,
+
+    // Comments & Mix side drawer
+    drawer_tab: DrawerTab,
+    comments: CommentsState,
+    mix_state: MixState,
+    emojis: HashMap<String, String>,
+    lightbox_url: Option<String>,
+    downloads: download::DownloadManager,
+
+    // Infinite feed
+    seen_ids: HashSet<String>,
+    pending_advance_on_fetch: bool,
+    last_fetch_err_at: Option<Instant>,
+
+    // Status / notifications
     last_error: Option<String>,
+    toast: Option<Toast>,
     fetching: bool,
 }
 
 impl PlayerApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = Color32::BLACK;
+        visuals.window_fill = ui_icons::POPOVER_BG;
+        visuals.selection.bg_fill = ui_icons::ACCENT.linear_multiply(0.35);
+        cc.egui_ctx.set_visuals(visuals);
         install_chinese_font(&cc.egui_ctx);
 
-        let (fetcher, pages) = spawn_fetcher();
-        let _ = fetcher.send(());
+        let (fetcher, responses) = spawn_fetcher();
+        let _ = fetcher.send(FetchReq::Feed);
+        let _ = fetcher.send(FetchReq::Emojis);
+
+        let player = mpv_player::Player::spawn(cc.egui_ctx.clone());
+        player.set_loop(true);
+        let standby = mpv_player::Player::spawn(cc.egui_ctx.clone());
+        let images = image_cache::ImageCache::spawn(cc.egui_ctx.clone());
+        let brand_icon = load_brand_texture(&cc.egui_ctx);
+        let icons = ui_icons::IconSet::load(&cc.egui_ctx);
+        let settings = danmaku::load_settings();
 
         Self {
-            player: mpv_player::Player::spawn(),
+            player,
+            standby,
+            images,
             fetcher,
-            pages,
+            responses,
+            mode: ViewMode::Feed,
             items: Vec::new(),
             index: 0,
+            author_page: AuthorPageState::default(),
+            liked_list: VideoListState::default(),
+            collected_list: VideoListState::default(),
+            feed_paused_by_subview: false,
+            me: None,
+            login_modal: LoginModalState::default(),
+            account_menu_open: false,
+            current_load_seq: 0,
+            eof_handled_seq: 0,
             texture: None,
-            aspect: 9.0 / 16.0,
+            brand_icon,
+            icons,
+            aspect: 16.0 / 9.0,
+            slide: None,
             muted: false,
+            volume: 70.0,
+            speed: 1.0,
+            quality_pref: "智能".to_owned(),
+            auto_next: false,
+            clear_mode: false,
+            listen_mode: false,
+            page_fullscreen: false,
+            fullscreen: false,
+            settings,
+            danmaku_overlay: danmaku::DanmakuOverlay::default(),
+            dragging_progress: false,
+            drag_ratio: 0.0,
+            speed_open: false,
+            quality_open: false,
+            volume_open: false,
+            danmaku_open: false,
             scroll: 0.0,
-            auto_paused: false,
-            focused: true,
+            last_wheel_switch: None,
+            last_frame: Instant::now(),
+            drawer_tab: DrawerTab::Comments,
+            comments: CommentsState::default(),
+            mix_state: MixState::default(),
+            emojis: HashMap::new(),
+            lightbox_url: None,
+            downloads: download::DownloadManager::default(),
+            seen_ids: HashSet::new(),
+            pending_advance_on_fetch: false,
+            last_fetch_err_at: None,
             last_error: None,
-            fetching: false,
+            toast: None,
+            fetching: true,
+        }
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some(Toast {
+            text: msg.into(),
+            until: Instant::now() + Duration::from_secs(2),
+        });
+    }
+
+    fn collection(&self, kind: CollectionKind) -> &VideoListState {
+        match kind {
+            CollectionKind::Liked => &self.liked_list,
+            CollectionKind::Collected => &self.collected_list,
+        }
+    }
+
+    fn collection_mut(&mut self, kind: CollectionKind) -> &mut VideoListState {
+        match kind {
+            CollectionKind::Liked => &mut self.liked_list,
+            CollectionKind::Collected => &mut self.collected_list,
         }
     }
 
     fn current(&self) -> Option<&douyin::FeedItem> {
-        self.items.get(self.index)
+        match self.mode {
+            ViewMode::Feed => self.items.get(self.index),
+            ViewMode::AuthorPlayer => self.author_page.posts.get(self.author_page.index),
+            ViewMode::CollectionPlayer(kind) => {
+                let list = self.collection(kind);
+                list.items.get(list.index)
+            }
+            ViewMode::MixPlayer => self.mix_state.items.get(self.mix_state.index),
+            ViewMode::AuthorGrid | ViewMode::CollectionGrid(_) => None,
+        }
     }
 
-    fn play_index(&mut self, index: usize) {
-        if self.items.is_empty() {
-            return;
+    fn load_video_item(&mut self, item: &douyin::FeedItem, slide_dir: f32) {
+        if slide_dir.abs() > 0.01 {
+            let outgoing_tex = self.texture.take().or_else(|| {
+                self.slide.as_mut().and_then(|s| s.outgoing_tex.take())
+            });
+            self.slide = Some(SlideAnim {
+                dir: slide_dir,
+                started: Instant::now(),
+                outgoing_tex,
+                outgoing_aspect: self.aspect,
+            });
+        } else {
+            self.slide = None;
+            self.texture = None;
         }
-        self.index = index.min(self.items.len() - 1);
-        if let Some(item) = self.items.get(self.index) {
-            self.player.load(&item.play_url);
+
+        let (target_url, _) = item.resolve_url(&self.quality_pref);
+        let hit_standby = self.standby.current_url() == target_url;
+        if hit_standby {
+            std::mem::swap(&mut self.player, &mut self.standby);
+            self.current_load_seq = self.player.activate(
+                self.muted,
+                self.volume,
+                self.speed,
+                !self.auto_next,
+                self.settings.loudness_norm,
+                item.loudness,
+            );
+        } else {
+            self.current_load_seq = self.player.load_playing(
+                &item.id,
+                target_url,
+                self.muted,
+                self.volume,
+                self.speed,
+                !self.auto_next,
+                self.settings.loudness_norm,
+                item.loudness,
+            );
         }
-        // A new video may arrive in a different aspect ratio; the old frame
-        // stays on screen until the first new one lands.
+        self.danmaku_overlay.reset_for_video(&item.id, item.duration_ms);
+
+        if self.comments.open && self.drawer_tab == DrawerTab::Comments {
+            self.load_comments_for(item, true);
+        } else if self.comments.open && self.drawer_tab == DrawerTab::Mix {
+            // If user scrolled to a video that has a different (or no) mix, keep drawer coherent.
+            if self.mode != ViewMode::MixPlayer {
+                if let Some(m) = &item.mix {
+                    if m.id != self.mix_state.mix_id {
+                        self.load_mix(m.clone(), true);
+                    }
+                } else {
+                    self.drawer_tab = DrawerTab::Comments;
+                    self.load_comments_for(item, true);
+                }
+            }
+        }
+        self.prewarm_next();
+        self.dragging_progress = false;
         self.scroll = 0.0;
     }
 
-    fn next(&mut self) {
-        if self.index + 1 < self.items.len() {
-            self.play_index(self.index + 1);
+    fn play_feed_index(&mut self, index: usize, slide_dir: f32) {
+        if self.items.is_empty() {
+            return;
         }
-        self.maybe_fetch_more();
+        let target = index.min(self.items.len() - 1);
+        let dir = if target != self.index { slide_dir } else { 0.0 };
+        self.index = target;
+        if let Some(item) = self.items.get(self.index).cloned() {
+            self.load_video_item(&item, dir);
+        }
+    }
+
+    fn play_author_index(&mut self, index: usize, slide_dir: f32) {
+        if self.author_page.posts.is_empty() {
+            return;
+        }
+        let target = index.min(self.author_page.posts.len() - 1);
+        let dir = if self.mode == ViewMode::AuthorPlayer && target != self.author_page.index {
+            slide_dir
+        } else {
+            0.0
+        };
+        self.mode = ViewMode::AuthorPlayer;
+        self.author_page.index = target;
+        if let Some(item) = self.author_page.posts.get(target).cloned() {
+            self.load_video_item(&item, dir);
+        }
+        // Keep author's next page prefetched when nearing the end.
+        if self.author_page.has_more
+            && !self.author_page.posts_loading
+            && self.author_page.posts.len() < self.author_page.index + 4
+        {
+            self.request_more_author_posts();
+        }
+    }
+
+    fn play_collection_index(&mut self, kind: CollectionKind, index: usize, slide_dir: f32) {
+        let len = self.collection(kind).items.len();
+        if len == 0 {
+            return;
+        }
+        let target = index.min(len - 1);
+        let dir = if self.mode == ViewMode::CollectionPlayer(kind)
+            && target != self.collection(kind).index
+        {
+            slide_dir
+        } else {
+            0.0
+        };
+        self.mode = ViewMode::CollectionPlayer(kind);
+        self.collection_mut(kind).index = target;
+        if let Some(item) = self.collection(kind).items.get(target).cloned() {
+            self.load_video_item(&item, dir);
+        }
+        let list = self.collection(kind);
+        if list.has_more && !list.loading && list.items.len() < list.index + 4 {
+            self.request_more_collection(kind, false);
+        }
+    }
+
+    fn play_mix_index(&mut self, index: usize, slide_dir: f32) {
+        if self.mix_state.items.is_empty() {
+            return;
+        }
+        let target = index.min(self.mix_state.items.len() - 1);
+        let dir = if self.mode == ViewMode::MixPlayer && target != self.mix_state.index {
+            slide_dir
+        } else {
+            0.0
+        };
+        if self.mode != ViewMode::MixPlayer {
+            self.mix_state.return_mode = Some(self.mode);
+        }
+        self.mode = ViewMode::MixPlayer;
+        self.mix_state.index = target;
+        if let Some(item) = self.mix_state.items.get(target).cloned() {
+            self.load_video_item(&item, dir);
+        }
+        if self.mix_state.has_more
+            && !self.mix_state.loading
+            && self.mix_state.items.len() < self.mix_state.index + 4
+        {
+            self.request_more_mix();
+        }
+    }
+
+    fn open_mix(&mut self, mix: douyin::MixInfo) {
+        self.drawer_tab = DrawerTab::Mix;
+        self.comments.open = true;
+        if self.mix_state.mix_id != mix.id || self.mix_state.items.is_empty() {
+            self.load_mix(mix, true);
+        }
+    }
+
+    fn load_mix(&mut self, mix: douyin::MixInfo, reset: bool) {
+        if reset {
+            self.mix_state.mix_id = mix.id.clone();
+            self.mix_state.name = mix.name;
+            self.mix_state.updated = mix.updated;
+            self.mix_state.items.clear();
+            self.mix_state.seen_ids.clear();
+            self.mix_state.cursor = 0;
+            self.mix_state.has_more = false;
+            self.mix_state.error = None;
+            self.mix_state.index = 0;
+            self.mix_state.pending_advance = false;
+        }
+        self.request_more_mix();
+    }
+
+    fn request_more_mix(&mut self) {
+        if self.mix_state.loading || self.mix_state.mix_id.is_empty() {
+            return;
+        }
+        self.mix_state.loading = true;
+        self.mix_state.error = None;
+        let _ = self.fetcher.send(FetchReq::MixPosts {
+            mix_id: self.mix_state.mix_id.clone(),
+            cursor: self.mix_state.cursor,
+        });
+    }
+
+    fn return_from_mix(&mut self) {
+        let prev = self.mix_state.return_mode.take().unwrap_or(ViewMode::Feed);
+        match prev {
+            ViewMode::AuthorPlayer => {
+                let idx = self.author_page.index;
+                self.play_author_index(idx, 0.0);
+            }
+            ViewMode::CollectionPlayer(kind) => {
+                let idx = self.collection(kind).index;
+                self.play_collection_index(kind, idx, 0.0);
+            }
+            ViewMode::AuthorGrid => self.return_to_author_grid(),
+            ViewMode::CollectionGrid(kind) => self.return_to_collection_grid(kind),
+            _ => self.return_to_feed(),
+        }
+    }
+
+    /// Pre-warms the next upcoming video on the standby mpv instance (paused at
+    /// frame 0, muted, buffered in RAM) so scrolling down starts instantly.
+    fn prewarm_next(&mut self) {
+        let next_item = match self.mode {
+            ViewMode::Feed => self.items.get(self.index + 1).cloned(),
+            ViewMode::AuthorPlayer => self
+                .author_page
+                .posts
+                .get(self.author_page.index + 1)
+                .cloned(),
+            ViewMode::CollectionPlayer(kind) => {
+                let list = self.collection(kind);
+                list.items.get(list.index + 1).cloned()
+            }
+            ViewMode::MixPlayer => self.mix_state.items.get(self.mix_state.index + 1).cloned(),
+            ViewMode::AuthorGrid | ViewMode::CollectionGrid(_) => None,
+        };
+
+        match next_item {
+            Some(next) => {
+                let (next_url, _) = next.resolve_url(&self.quality_pref);
+                if self.standby.current_url() != next_url {
+                    self.standby.prewarm(&next.id, next_url);
+                }
+            }
+            None => {
+                self.standby.stop();
+            }
+        }
+    }
+
+    fn open_author_page(&mut self, sec_uid: String, name: String, avatar: String) {
+        if sec_uid.is_empty() {
+            self.show_toast("该视频未提供 UP 主主页信息");
+            return;
+        }
+        self.close_control_popovers();
+        self.page_fullscreen = false;
+        self.comments.open = false;
+
+        // Pause the currently playing video while browsing the author's profile grid.
+        if self.mode == ViewMode::Feed {
+            self.feed_paused_by_subview = !self.player.status().paused;
+        }
+        self.player.set_paused(true);
+        self.standby.stop();
+        self.mode = ViewMode::AuthorGrid;
+
+        if self.author_page.sec_uid == sec_uid {
+            return;
+        }
+
+        self.author_page = AuthorPageState {
+            sec_uid: sec_uid.clone(),
+            fallback_name: name,
+            fallback_avatar: avatar,
+            profile: None,
+            profile_loading: true,
+            profile_error: None,
+            posts: Vec::new(),
+            seen_post_ids: HashSet::new(),
+            max_cursor: 0,
+            has_more: false,
+            posts_loading: true,
+            posts_error: None,
+            index: 0,
+            pending_advance: false,
+        };
+        let _ = self.fetcher.send(FetchReq::AuthorProfile {
+            sec_uid: sec_uid.clone(),
+        });
+        let _ = self.fetcher.send(FetchReq::AuthorPosts {
+            sec_uid,
+            max_cursor: 0,
+        });
+    }
+
+    fn request_more_author_posts(&mut self) {
+        if self.author_page.posts_loading || self.author_page.sec_uid.is_empty() {
+            return;
+        }
+        self.author_page.posts_loading = true;
+        self.author_page.posts_error = None;
+        let _ = self.fetcher.send(FetchReq::AuthorPosts {
+            sec_uid: self.author_page.sec_uid.clone(),
+            max_cursor: self.author_page.max_cursor,
+        });
+    }
+
+    fn open_collection(&mut self, kind: CollectionKind) {
+        self.account_menu_open = false;
+        if self.me.is_none() {
+            self.login_modal.pending_after_login = Some(kind);
+            self.open_login_modal();
+            self.show_toast(format!("请先导入 Cookie 登录以查看{}", kind.title()));
+            return;
+        }
+        self.close_control_popovers();
+        self.page_fullscreen = false;
+        self.comments.open = false;
+
+        if self.mode == ViewMode::Feed {
+            self.feed_paused_by_subview = !self.player.status().paused;
+        }
+        self.player.set_paused(true);
+        self.standby.stop();
+        self.mode = ViewMode::CollectionGrid(kind);
+
+        if !self.collection(kind).loaded_once && !self.collection(kind).loading {
+            self.request_more_collection(kind, true);
+        }
+    }
+
+    fn request_more_collection(&mut self, kind: CollectionKind, reset: bool) {
+        let Some(sec_uid) = self.me.as_ref().map(|m| m.sec_uid.clone()) else {
+            return;
+        };
+        if reset {
+            self.collection_mut(kind).clear();
+        }
+        if self.collection(kind).loading {
+            return;
+        }
+        let cursor = self.collection(kind).cursor;
+        {
+            let list = self.collection_mut(kind);
+            list.loading = true;
+            list.error = None;
+        }
+        match kind {
+            CollectionKind::Liked => {
+                let _ = self.fetcher.send(FetchReq::LikedPosts {
+                    sec_uid,
+                    max_cursor: cursor,
+                });
+            }
+            CollectionKind::Collected => {
+                let _ = self.fetcher.send(FetchReq::CollectedPosts { cursor });
+            }
+        }
+    }
+
+    fn return_to_collection_grid(&mut self, kind: CollectionKind) {
+        self.close_control_popovers();
+        self.page_fullscreen = false;
+        self.comments.open = false;
+        self.player.set_paused(true);
+        self.standby.stop();
+        self.mode = ViewMode::CollectionGrid(kind);
+    }
+
+    fn open_login_modal(&mut self) {
+        self.account_menu_open = false;
+        self.close_control_popovers();
+        self.login_modal.open = true;
+        self.login_modal.error = None;
+    }
+
+    fn submit_login_cookie(&mut self) {
+        if self.login_modal.submitting {
+            return;
+        }
+        let raw = self.login_modal.cookie_input.trim().to_owned();
+        if raw.is_empty() {
+            self.login_modal.error = Some("请先粘贴浏览器 Cookie".into());
+            return;
+        }
+        self.login_modal.submitting = true;
+        self.login_modal.error = None;
+        let _ = self.fetcher.send(FetchReq::LoginCookie { raw });
+    }
+
+    fn logout(&mut self) {
+        self.account_menu_open = false;
+        let _ = self.fetcher.send(FetchReq::Logout);
+    }
+
+    fn return_to_author_grid(&mut self) {
+        self.close_control_popovers();
+        self.page_fullscreen = false;
+        self.comments.open = false;
+        self.player.set_paused(true);
+        self.standby.stop();
+        self.mode = ViewMode::AuthorGrid;
+    }
+
+    fn return_to_feed(&mut self) {
+        if self.mode == ViewMode::Feed {
+            return;
+        }
+        self.close_control_popovers();
+        self.page_fullscreen = false;
+        self.comments.open = false;
+        self.mode = ViewMode::Feed;
+
+        // If the player still has the current feed video loaded, just resume it;
+        // otherwise reload the feed item cleanly.
+        if let Some(item) = self.items.get(self.index).cloned() {
+            let same_video = (!item.id.is_empty() && self.player.current_id() == item.id)
+                || self.player.current_url() == item.play_url;
+            if same_video {
+                if self.feed_paused_by_subview {
+                    self.player.set_paused(false);
+                }
+                self.prewarm_next();
+            } else {
+                self.load_video_item(&item, 0.0);
+            }
+        }
+        self.feed_paused_by_subview = false;
+    }
+
+    fn toggle_comments(&mut self) {
+        if self.comments.open && self.drawer_tab == DrawerTab::Comments {
+            self.comments.open = false;
+        } else {
+            self.drawer_tab = DrawerTab::Comments;
+            self.comments.open = true;
+            if let Some(item) = self.current().cloned() {
+                if self.comments.aweme_id != item.id {
+                    self.load_comments_for(&item, true);
+                }
+            }
+        }
+    }
+
+    fn load_comments_for(&mut self, item: &douyin::FeedItem, reset: bool) {
+        if item.id.is_empty() {
+            self.comments.error = Some("当前视频缺少 ID，无法加载评论".into());
+            self.comments.loading = false;
+            return;
+        }
+        if reset {
+            self.comments.aweme_id = item.id.clone();
+            self.comments.items.clear();
+            self.comments.cursor = 0;
+            self.comments.has_more = false;
+            self.comments.total = item.comments;
+            self.comments.error = None;
+        }
+        if self.comments.loading {
+            return;
+        }
+        self.comments.loading = true;
+        self.comments.error = None;
+        let _ = self.fetcher.send(FetchReq::Comments {
+            aweme_id: item.id.clone(),
+            cursor: self.comments.cursor,
+        });
+    }
+
+    fn next(&mut self) {
+        match self.mode {
+            ViewMode::Feed => {
+                if self.items.is_empty() {
+                    self.request_more_feed(true);
+                    return;
+                }
+                if self.index + 1 < self.items.len() {
+                    self.pending_advance_on_fetch = false;
+                    self.play_feed_index(self.index + 1, 1.0);
+                } else {
+                    self.pending_advance_on_fetch = true;
+                    self.request_more_feed(true);
+                    self.show_toast("正在加载更多推荐…");
+                }
+                self.maybe_fetch_more();
+            }
+            ViewMode::AuthorPlayer => {
+                if self.author_page.index + 1 < self.author_page.posts.len() {
+                    self.author_page.pending_advance = false;
+                    self.play_author_index(self.author_page.index + 1, 1.0);
+                } else if self.author_page.has_more {
+                    self.author_page.pending_advance = true;
+                    self.request_more_author_posts();
+                    self.show_toast("正在加载 TA 的更多作品…");
+                } else {
+                    self.show_toast("已经是最后一条作品了");
+                }
+            }
+            ViewMode::CollectionPlayer(kind) => {
+                let (idx, len, has_more) = {
+                    let list = self.collection(kind);
+                    (list.index, list.items.len(), list.has_more)
+                };
+                if idx + 1 < len {
+                    self.collection_mut(kind).pending_advance = false;
+                    self.play_collection_index(kind, idx + 1, 1.0);
+                } else if has_more {
+                    self.collection_mut(kind).pending_advance = true;
+                    self.request_more_collection(kind, false);
+                    self.show_toast(format!("正在加载更多{}…", kind.title()));
+                } else {
+                    self.show_toast("已经是最后一条了");
+                }
+            }
+            ViewMode::MixPlayer => {
+                if self.mix_state.index + 1 < self.mix_state.items.len() {
+                    self.mix_state.pending_advance = false;
+                    self.play_mix_index(self.mix_state.index + 1, 1.0);
+                } else if self.mix_state.has_more {
+                    self.mix_state.pending_advance = true;
+                    self.request_more_mix();
+                    self.show_toast("正在加载合集后续分集…");
+                } else {
+                    self.show_toast("已经是合集最后一集了");
+                }
+            }
+            ViewMode::AuthorGrid | ViewMode::CollectionGrid(_) => {}
+        }
     }
 
     fn prev(&mut self) {
-        if self.index > 0 {
-            self.play_index(self.index - 1);
+        match self.mode {
+            ViewMode::Feed => {
+                if self.index == 0 {
+                    self.show_toast("已经是第一条了");
+                    return;
+                }
+                self.play_feed_index(self.index - 1, -1.0);
+            }
+            ViewMode::AuthorPlayer => {
+                if self.author_page.index == 0 {
+                    self.show_toast("已经是第一条作品了");
+                    return;
+                }
+                self.play_author_index(self.author_page.index - 1, -1.0);
+            }
+            ViewMode::CollectionPlayer(kind) => {
+                let idx = self.collection(kind).index;
+                if idx == 0 {
+                    self.show_toast("已经是第一条了");
+                    return;
+                }
+                self.play_collection_index(kind, idx - 1, -1.0);
+            }
+            ViewMode::MixPlayer => {
+                if self.mix_state.index == 0 {
+                    self.show_toast("已经是合集第一集了");
+                    return;
+                }
+                self.play_mix_index(self.mix_state.index - 1, -1.0);
+            }
+            ViewMode::AuthorGrid | ViewMode::CollectionGrid(_) => {}
         }
     }
 
-    /// Keeps a few videos buffered ahead of the cursor.
+    fn request_more_feed(&mut self, force: bool) {
+        if self.fetching {
+            return;
+        }
+        if !force {
+            if let Some(t) = self.last_fetch_err_at {
+                if t.elapsed() < Duration::from_secs(2) {
+                    return;
+                }
+            }
+        }
+        self.fetching = true;
+        let _ = self.fetcher.send(FetchReq::Feed);
+    }
+
     fn maybe_fetch_more(&mut self) {
-        if !self.fetching && self.items.len() < self.index + 4 {
-            self.fetching = true;
-            let _ = self.fetcher.send(());
+        if self.mode == ViewMode::Feed && self.items.len() < self.index + 6 {
+            self.request_more_feed(false);
         }
     }
 
-    fn pump_feed(&mut self) {
-        while let Ok(msg) = self.pages.try_recv() {
-            self.fetching = false;
+    fn pump_network(&mut self) {
+        while let Ok(msg) = self.responses.try_recv() {
             match msg {
-                FetchMsg::Page(items) => {
-                    let first = self.items.is_empty();
-                    self.items.extend(items);
-                    if first {
-                        self.play_index(0);
+                FetchMsg::SessionRestored(profile) => {
+                    let name = profile.nickname.clone();
+                    self.me = Some(profile);
+                    if !name.is_empty() {
+                        self.show_toast(format!("已自动恢复登录：{}", name));
                     }
                 }
-                FetchMsg::Err(e) => {
+                FetchMsg::LoginOk(profile) => {
+                    let name = profile.nickname.clone();
+                    self.me = Some(profile);
+                    self.login_modal.submitting = false;
+                    self.login_modal.open = false;
+                    self.login_modal.error = None;
+                    self.login_modal.cookie_input.clear();
+                    self.liked_list.clear();
+                    self.collected_list.clear();
+
+                    // If the user hit the guest pagination wall on an author's page,
+                    // immediately refresh that author's posts with logged-in pagination.
+                    if self.mode == ViewMode::AuthorGrid && !self.author_page.sec_uid.is_empty() {
+                        let sec_uid = self.author_page.sec_uid.clone();
+                        self.author_page.posts.clear();
+                        self.author_page.seen_post_ids.clear();
+                        self.author_page.max_cursor = 0;
+                        self.author_page.has_more = false;
+                        self.author_page.posts_loading = true;
+                        self.author_page.posts_error = None;
+                        let _ = self.fetcher.send(FetchReq::AuthorPosts {
+                            sec_uid,
+                            max_cursor: 0,
+                        });
+                    }
+
+                    if let Some(kind) = self.login_modal.pending_after_login.take() {
+                        self.open_collection(kind);
+                    }
+                    self.show_toast(format!("登录成功：{}", name));
+                }
+                FetchMsg::LoginErr(err) => {
+                    self.login_modal.submitting = false;
+                    self.login_modal.error = Some(err);
+                }
+                FetchMsg::LoggedOut => {
+                    self.me = None;
+                    self.liked_list.clear();
+                    self.collected_list.clear();
+                    if matches!(
+                        self.mode,
+                        ViewMode::CollectionGrid(_) | ViewMode::CollectionPlayer(_)
+                    ) {
+                        self.return_to_feed();
+                    }
+                    self.show_toast("已退出登录，切回游客模式");
+                }
+                FetchMsg::FeedPage(items) => {
+                    self.fetching = false;
+                    self.last_fetch_err_at = None;
+                    let was_empty = self.items.is_empty();
+                    let old_len = self.items.len();
+                    for item in items {
+                        if item.id.is_empty() || self.seen_ids.insert(item.id.clone()) {
+                            self.items.push(item);
+                        }
+                    }
+                    self.last_error = None;
+                    if self.mode == ViewMode::Feed {
+                        if was_empty && !self.items.is_empty() {
+                            self.play_feed_index(0, 0.0);
+                        } else if self.pending_advance_on_fetch && self.items.len() > old_len {
+                            self.pending_advance_on_fetch = false;
+                            self.play_feed_index(old_len, 1.0);
+                        } else if self.items.len() == old_len && self.pending_advance_on_fetch {
+                            self.request_more_feed(true);
+                        } else {
+                            self.prewarm_next();
+                        }
+                    }
+                }
+                FetchMsg::FeedErr(e) => {
+                    self.fetching = false;
+                    self.last_fetch_err_at = Some(Instant::now());
                     eprintln!("feed: {e}");
+                    self.pending_advance_on_fetch = false;
                     self.last_error = Some(e);
+                }
+                FetchMsg::CommentsPage { aweme_id, page } => {
+                    if aweme_id == self.comments.aweme_id {
+                        self.comments.loading = false;
+                        self.comments.error = None;
+                        self.comments.cursor = page.cursor;
+                        self.comments.has_more = page.has_more;
+                        if page.total > 0 {
+                            self.comments.total = page.total;
+                        }
+                        self.comments.items.extend(page.items);
+                    }
+                }
+                FetchMsg::CommentsErr { aweme_id, err } => {
+                    if aweme_id == self.comments.aweme_id {
+                        self.comments.loading = false;
+                        eprintln!("comments: {err}");
+                        self.comments.error = Some(err);
+                    }
+                }
+                FetchMsg::AuthorProfile { sec_uid, profile } => {
+                    if sec_uid == self.author_page.sec_uid {
+                        self.author_page.profile_loading = false;
+                        self.author_page.profile_error = None;
+                        self.author_page.profile = Some(profile);
+                    }
+                }
+                FetchMsg::AuthorProfileErr { sec_uid, err } => {
+                    if sec_uid == self.author_page.sec_uid {
+                        self.author_page.profile_loading = false;
+                        eprintln!("author profile: {err}");
+                        self.author_page.profile_error = Some(err);
+                    }
+                }
+                FetchMsg::AuthorPosts { sec_uid, page } => {
+                    if sec_uid == self.author_page.sec_uid {
+                        self.author_page.posts_loading = false;
+                        self.author_page.posts_error = None;
+                        let old_len = self.author_page.posts.len();
+                        for item in page.items {
+                            if item.id.is_empty()
+                                || self.author_page.seen_post_ids.insert(item.id.clone())
+                            {
+                                self.author_page.posts.push(item);
+                            }
+                        }
+                        self.author_page.max_cursor = page.max_cursor;
+                        self.author_page.has_more = page.has_more;
+                        if self.mode == ViewMode::AuthorPlayer {
+                            if self.author_page.pending_advance
+                                && self.author_page.posts.len() > old_len
+                            {
+                                self.author_page.pending_advance = false;
+                                self.play_author_index(old_len, 1.0);
+                            } else {
+                                self.prewarm_next();
+                            }
+                        }
+                    }
+                }
+                FetchMsg::AuthorPostsErr { sec_uid, err } => {
+                    if sec_uid == self.author_page.sec_uid {
+                        self.author_page.posts_loading = false;
+                        self.author_page.pending_advance = false;
+                        eprintln!("author posts: {err}");
+                        self.author_page.posts_error = Some(err);
+                    }
+                }
+                FetchMsg::LikedPosts { sec_uid, page } => {
+                    if self.me.as_ref().is_some_and(|m| m.sec_uid == sec_uid) {
+                        self.apply_collection_page(CollectionKind::Liked, page);
+                    }
+                }
+                FetchMsg::LikedPostsErr { sec_uid, err } => {
+                    if self.me.as_ref().is_some_and(|m| m.sec_uid == sec_uid) {
+                        self.liked_list.loading = false;
+                        self.liked_list.pending_advance = false;
+                        eprintln!("liked posts: {err}");
+                        self.liked_list.error = Some(err);
+                    }
+                }
+                FetchMsg::CollectedPosts { page } => {
+                    self.apply_collection_page(CollectionKind::Collected, page);
+                }
+                FetchMsg::CollectedPostsErr(err) => {
+                    self.collected_list.loading = false;
+                    self.collected_list.pending_advance = false;
+                    eprintln!("collected posts: {err}");
+                    self.collected_list.error = Some(err);
+                }
+                FetchMsg::MixPosts { mix_id, page } => {
+                    if mix_id == self.mix_state.mix_id {
+                        self.mix_state.loading = false;
+                        self.mix_state.error = None;
+                        let old_len = self.mix_state.items.len();
+                        for item in page.items {
+                            if item.id.is_empty()
+                                || self.mix_state.seen_ids.insert(item.id.clone())
+                            {
+                                self.mix_state.items.push(item);
+                            }
+                        }
+                        self.mix_state.cursor = page.max_cursor;
+                        self.mix_state.has_more = page.has_more;
+                        if self.mode == ViewMode::MixPlayer {
+                            if self.mix_state.pending_advance
+                                && self.mix_state.items.len() > old_len
+                            {
+                                self.mix_state.pending_advance = false;
+                                self.play_mix_index(old_len, 1.0);
+                            } else {
+                                self.prewarm_next();
+                            }
+                        }
+                    }
+                }
+                FetchMsg::MixPostsErr { mix_id, err } => {
+                    if mix_id == self.mix_state.mix_id {
+                        self.mix_state.loading = false;
+                        self.mix_state.pending_advance = false;
+                        eprintln!("mix posts: {err}");
+                        self.mix_state.error = Some(err);
+                    }
+                }
+                FetchMsg::DanmakuWindow {
+                    aweme_id,
+                    start_ms,
+                    items,
+                } => {
+                    self.danmaku_overlay.ingest_window(&aweme_id, start_ms, items);
+                }
+                FetchMsg::DanmakuErr {
+                    aweme_id,
+                    start_ms,
+                    err,
+                } => {
+                    eprintln!("danmaku ({aweme_id} @{start_ms}ms): {err}");
+                    self.danmaku_overlay.mark_window_failed(&aweme_id, start_ms);
+                }
+                FetchMsg::Emojis(map) => {
+                    self.emojis = map;
+                }
+                FetchMsg::EmojisErr(err) => {
+                    eprintln!("emojis: {err}");
                 }
             }
         }
     }
 
-    /// Pulls the newest decoded frame, if any. Updating the existing texture in
-    /// place is what keeps memory flat.
-    fn pump_video(&mut self, ctx: &egui::Context) {
-        let mut newest = None;
-        while let Ok(frame) = self.player.frames().try_recv() {
-            newest = Some(frame);
-        }
-        let Some(frame) = newest else { return };
-
-        self.aspect = frame.width as f32 / frame.height as f32;
-        let pixels = frame
-            .rgba
-            .chunks_exact(4)
-            .map(|p| egui::Color32::from_rgb(p[0], p[1], p[2]))
-            .collect();
-        let image =
-            egui::ColorImage::new([frame.width as usize, frame.height as usize], pixels);
-        match &mut self.texture {
-            Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
-            None => {
-                self.texture =
-                    Some(ctx.load_texture("video", image, egui::TextureOptions::LINEAR));
+    fn apply_collection_page(&mut self, kind: CollectionKind, page: douyin::AuthorPostsPage) {
+        let (old_len, new_len, pending_advance) = {
+            let list = self.collection_mut(kind);
+            list.loading = false;
+            list.loaded_once = true;
+            list.error = None;
+            let old_len = list.items.len();
+            for item in page.items {
+                if item.id.is_empty() || list.seen_ids.insert(item.id.clone()) {
+                    list.items.push(item);
+                }
+            }
+            list.cursor = page.max_cursor;
+            list.has_more = page.has_more;
+            (old_len, list.items.len(), list.pending_advance)
+        };
+        if self.mode == ViewMode::CollectionPlayer(kind) {
+            if pending_advance && new_len > old_len {
+                self.collection_mut(kind).pending_advance = false;
+                self.play_collection_index(kind, old_len, 1.0);
+            } else {
+                self.prewarm_next();
             }
         }
     }
 
-    fn handle_input(&mut self, ui: &egui::Ui) {
-        let (down, up, space, left, right, mute, focused, wheel) = ui.input(|i| {
+    fn pump_video(&mut self, ctx: &egui::Context) {
+        let Some(frame) = self.player.take_frame() else {
+            return;
+        };
+        if frame.load_seq != self.current_load_seq {
+            return;
+        }
+        self.aspect = frame.aspect;
+        match &mut self.texture {
+            Some(texture) => texture.set(frame.image, egui::TextureOptions::LINEAR),
+            None => {
+                let name = format!("video_{}", self.current_load_seq);
+                self.texture = Some(ctx.load_texture(name, frame.image, egui::TextureOptions::LINEAR));
+            }
+        }
+    }
+
+    fn close_control_popovers(&mut self) {
+        self.speed_open = false;
+        self.quality_open = false;
+        self.volume_open = false;
+        self.danmaku_open = false;
+    }
+
+    fn any_control_popover_open(&self) -> bool {
+        self.speed_open || self.quality_open || self.volume_open || self.danmaku_open
+    }
+
+    fn toggle_loudness_norm(&mut self) {
+        self.settings.loudness_norm = !self.settings.loudness_norm;
+        danmaku::save_settings(&self.settings);
+        let meta = self.current().and_then(|it| it.loudness);
+        self.player.set_loudness(self.settings.loudness_norm, meta);
+        self.show_toast(if self.settings.loudness_norm {
+            "音量均衡：已开启"
+        } else {
+            "音量均衡：已关闭"
+        });
+    }
+
+    fn toggle_danmaku(&mut self) {
+        self.settings.danmaku.enabled = !self.settings.danmaku.enabled;
+        danmaku::save_settings(&self.settings);
+        self.show_toast(if self.settings.danmaku.enabled {
+            "弹幕：已开启 (D)"
+        } else {
+            "弹幕：已关闭 (D)"
+        });
+    }
+
+    fn sync_danmaku_fetches(&mut self, status: mpv_player::Status) {
+        let Some(item) = self.current() else {
+            self.danmaku_overlay.clear();
+            return;
+        };
+        let aweme_id = item.id.clone();
+        let duration_ms = item.duration_ms;
+        self.danmaku_overlay.reset_for_video(&aweme_id, duration_ms);
+        let windows = self.danmaku_overlay.next_windows_to_fetch(
+            status.pos,
+            status.dur,
+            self.settings.danmaku.enabled,
+        );
+        let effective_dur_ms = if status.dur > 0.5 {
+            (status.dur * 1000.0).round() as u64
+        } else {
+            duration_ms
+        };
+        for (start_ms, end_ms) in windows {
+            let _ = self.fetcher.send(FetchReq::Danmaku {
+                aweme_id: aweme_id.clone(),
+                duration_ms: effective_dur_ms,
+                start_ms,
+                end_ms,
+            });
+        }
+    }
+
+    fn poll_downloads(&mut self) {
+        for ev in self.downloads.poll() {
+            match ev {
+                download::DownloadEvent::Done { path, quality, .. } => {
+                    let fname = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("视频.mp4");
+                    let short: String = fname.chars().take(28).collect();
+                    let suffix = if fname.chars().count() > 28 { "…" } else { "" };
+                    self.show_toast(format!(
+                        "已下载（{quality}）：{short}{suffix}（右键图标打开目录）"
+                    ));
+                }
+                download::DownloadEvent::Err { err, .. } => {
+                    self.show_toast(format!("下载失败：{err}"));
+                }
+            }
+        }
+    }
+
+    fn toggle_page_fullscreen(&mut self) {
+        if self.mode.is_grid() {
+            return;
+        }
+        self.page_fullscreen = !self.page_fullscreen;
+        if self.page_fullscreen {
+            self.comments.open = false;
+            self.close_control_popovers();
+            self.show_toast("页面全屏 · 按 Esc / Y 或移至底部退出");
+        }
+    }
+
+    fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        self.fullscreen = !self.fullscreen;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+    }
+
+    fn toggle_auto_next(&mut self) {
+        self.auto_next = !self.auto_next;
+        self.player.set_loop(!self.auto_next);
+        self.show_toast(if self.auto_next {
+            "连播：已开启"
+        } else {
+            "连播：已关闭（单条循环）"
+        });
+    }
+
+    fn set_speed(&mut self, sp: f64) {
+        self.speed = sp;
+        self.player.set_speed(sp);
+        self.show_toast(format!("倍速：{}x", format_speed(sp)));
+    }
+
+    fn set_quality(&mut self, pref: &str) {
+        self.quality_pref = pref.to_owned();
+        if let Some(item) = self.current().cloned() {
+            let (url, label) = item.resolve_url(&self.quality_pref);
+            let url = url.to_owned();
+            let label = label.to_owned();
+            if self.player.current_url() != url {
+                let st = self.player.status();
+                let start_pos = if st.pos > 0.2 { st.pos } else { 0.0 };
+                self.slide = None;
+                self.current_load_seq = self.player.load_at(
+                    &item.id,
+                    &url,
+                    start_pos,
+                    st.paused,
+                    self.muted,
+                    self.volume,
+                    self.speed,
+                    !self.auto_next,
+                    self.settings.loudness_norm,
+                    item.loudness,
+                );
+            }
+            self.prewarm_next();
+            self.show_toast(format!("清晰度：{label}"));
+        } else {
+            self.show_toast(format!("默认清晰度：{pref}"));
+        }
+    }
+
+    fn handle_input(&mut self, ctx: &egui::Context, pointer_in_comments: bool) {
+        let text_focused = ctx.egui_wants_keyboard_input();
+
+        let (
+            down,
+            up,
+            space,
+            left,
+            right,
+            mute,
+            page_full_key,
+            full_key,
+            clean_key,
+            danmaku_key,
+            esc,
+            wheel_line,
+            wheel_px,
+        ) = ctx.input(|i| {
+            let mut line_y = 0.0f32;
+            let mut px_y = 0.0f32;
+            for ev in &i.events {
+                if let egui::Event::MouseWheel { unit, delta, .. } = ev {
+                    match unit {
+                        egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
+                            line_y += delta.y;
+                        }
+                        egui::MouseWheelUnit::Point => {
+                            px_y += delta.y;
+                        }
+                    }
+                }
+            }
+            if line_y == 0.0 && px_y == 0.0 && i.smooth_scroll_delta.y != 0.0 {
+                px_y = i.smooth_scroll_delta.y;
+            }
             (
                 i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::J),
                 i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::K),
@@ -180,217 +1575,5332 @@ impl PlayerApp {
                 i.key_pressed(egui::Key::ArrowLeft),
                 i.key_pressed(egui::Key::ArrowRight),
                 i.key_pressed(egui::Key::M),
-                i.viewport().focused.unwrap_or(true),
-                i.smooth_scroll_delta.y,
+                i.key_pressed(egui::Key::Y),
+                i.key_pressed(egui::Key::F) || i.key_pressed(egui::Key::F11),
+                i.key_pressed(egui::Key::C),
+                i.key_pressed(egui::Key::D),
+                i.key_pressed(egui::Key::Escape),
+                line_y,
+                px_y,
             )
         });
 
-        // Pause while the window is in the background, resume when it returns.
-        if focused != self.focused {
-            self.focused = focused;
-            if !focused && !self.auto_paused {
-                self.player.toggle_pause();
-                self.auto_paused = true;
-            } else if focused && self.auto_paused {
-                self.player.toggle_pause();
-                self.auto_paused = false;
+        if esc {
+            if self.lightbox_url.is_some() {
+                self.lightbox_url = None;
+            } else if self.login_modal.open {
+                self.login_modal.open = false;
+                self.login_modal.pending_after_login = None;
+            } else if self.account_menu_open {
+                self.account_menu_open = false;
+            } else if self.any_control_popover_open() {
+                self.close_control_popovers();
+            } else if self.page_fullscreen {
+                self.page_fullscreen = false;
+            } else if self.comments.open {
+                self.comments.open = false;
+            } else if self.mode == ViewMode::AuthorPlayer {
+                self.return_to_author_grid();
+            } else if let ViewMode::CollectionPlayer(kind) = self.mode {
+                self.return_to_collection_grid(kind);
+            } else if self.mode == ViewMode::MixPlayer {
+                self.return_from_mix();
+            } else if self.mode.is_grid() {
+                self.return_to_feed();
+            } else if self.fullscreen {
+                self.toggle_fullscreen(ctx);
             }
         }
 
-        if down {
-            self.next();
-        }
-        if up {
-            self.prev();
-        }
-        if space {
-            self.player.toggle_pause();
-        }
-        if left {
-            self.player.seek_relative(-5.0);
-        }
-        if right {
-            self.player.seek_relative(5.0);
-        }
-        if mute {
-            self.muted = !self.muted;
-            self.player.set_muted(self.muted);
+        // Suppress player hotkeys/wheel while modal, lightbox, or grid views are active.
+        if self.lightbox_url.is_some()
+            || self.login_modal.open
+            || self.account_menu_open
+            || self.mode.is_grid()
+        {
+            return;
         }
 
-        self.scroll += wheel;
-        if self.scroll < -80.0 {
-            self.next();
-        } else if self.scroll > 80.0 {
-            self.prev();
+        if !text_focused {
+            if down {
+                self.next();
+            }
+            if up {
+                self.prev();
+            }
+            if space {
+                self.player.toggle_pause();
+            }
+            if left {
+                self.player.seek_relative(-5.0);
+            }
+            if right {
+                self.player.seek_relative(5.0);
+            }
+            if mute {
+                self.muted = !self.muted;
+                self.player.set_muted(self.muted);
+                self.show_toast(if self.muted { "已静音" } else { "已取消静音" });
+            }
+            if page_full_key {
+                self.toggle_page_fullscreen();
+            }
+            if full_key {
+                self.toggle_fullscreen(ctx);
+            }
+            if clean_key {
+                self.clear_mode = !self.clear_mode;
+                self.show_toast(if self.clear_mode { "已开启清屏" } else { "已退出清屏" });
+            }
+            if danmaku_key {
+                self.toggle_danmaku();
+            }
+        }
+
+        if !self.any_control_popover_open() && !pointer_in_comments {
+            let cooling = self
+                .last_wheel_switch
+                .is_some_and(|t| t.elapsed() < WHEEL_COOLDOWN);
+            if !cooling {
+                if wheel_line < -0.05 {
+                    self.last_wheel_switch = Some(Instant::now());
+                    self.scroll = 0.0;
+                    self.next();
+                } else if wheel_line > 0.05 {
+                    self.last_wheel_switch = Some(Instant::now());
+                    self.scroll = 0.0;
+                    self.prev();
+                } else if wheel_px != 0.0 {
+                    self.scroll += wheel_px;
+                    if self.scroll <= -40.0 {
+                        self.last_wheel_switch = Some(Instant::now());
+                        self.scroll = 0.0;
+                        self.next();
+                    } else if self.scroll >= 40.0 {
+                        self.last_wheel_switch = Some(Instant::now());
+                        self.scroll = 0.0;
+                        self.prev();
+                    }
+                }
+            } else {
+                self.scroll = 0.0;
+            }
         }
     }
+
+    fn draw_top_bar(&mut self, ui: &mut egui::Ui, bar_rect: Rect) {
+        let painter = ui.painter().clone();
+        painter.rect_filled(bar_rect, 0.0, Color32::BLACK);
+
+        // Merged borderless title bar: dragging empty space moves window,
+        // double-clicking toggles maximize. Placed first so child controls win hit-testing.
+        let drag_rect = Rect::from_min_max(
+            Pos2::new(bar_rect.left() + 6.0, bar_rect.top() + 4.0),
+            Pos2::new(bar_rect.right() - 122.0, bar_rect.bottom()),
+        );
+        let title_resp = ui.interact(
+            drag_rect,
+            ui.make_persistent_id("merged_title_drag"),
+            Sense::click_and_drag(),
+        );
+        if title_resp.drag_started_by(egui::PointerButton::Primary) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        if title_resp.double_clicked() {
+            let maximized = ui
+                .ctx()
+                .input(|i| i.viewport().maximized.unwrap_or(false));
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+        }
+
+        // Left: either back button + author title, or brand mark + title + feed counter
+        if self.mode != ViewMode::Feed {
+            let back_rect = Rect::from_min_size(
+                Pos2::new(bar_rect.left() + 16.0, bar_rect.center().y - 15.0),
+                Vec2::new(82.0, 30.0),
+            );
+            let back_resp =
+                ui.interact(back_rect, ui.make_persistent_id("top_back_btn"), Sense::click());
+            if back_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            painter.rect_filled(
+                back_rect,
+                CornerRadius::same(15),
+                if back_resp.hovered() {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 14)
+                },
+            );
+            ui_icons::draw_back(
+                &painter,
+                Pos2::new(back_rect.left() + 18.0, back_rect.center().y),
+                14.0,
+                Color32::WHITE,
+            );
+            let back_label = match self.mode {
+                ViewMode::AuthorPlayer => "TA的主页",
+                ViewMode::CollectionPlayer(CollectionKind::Liked) => "我的喜欢",
+                ViewMode::CollectionPlayer(CollectionKind::Collected) => "我的收藏",
+                ViewMode::MixPlayer => "返回上页",
+                ViewMode::AuthorGrid | ViewMode::CollectionGrid(_) | ViewMode::Feed => "返回推荐",
+            };
+            painter.text(
+                Pos2::new(back_rect.left() + 30.0, back_rect.center().y),
+                Align2::LEFT_CENTER,
+                back_label,
+                FontId::proportional(12.0),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 230),
+            );
+            if back_resp.clicked() {
+                match self.mode {
+                    ViewMode::AuthorPlayer => self.return_to_author_grid(),
+                    ViewMode::CollectionPlayer(kind) => self.return_to_collection_grid(kind),
+                    ViewMode::MixPlayer => self.return_from_mix(),
+                    _ => self.return_to_feed(),
+                }
+            }
+
+            let author_heading = match self.mode {
+                ViewMode::AuthorGrid => format!("@{} 的主页", self.author_page.display_name()),
+                ViewMode::AuthorPlayer => format!(
+                    "@{} · 第 {} 条作品",
+                    self.author_page.display_name(),
+                    self.author_page.index + 1
+                ),
+                ViewMode::CollectionGrid(kind) => kind.title().to_owned(),
+                ViewMode::CollectionPlayer(kind) => format!(
+                    "{} · 第 {} 条",
+                    kind.title(),
+                    self.collection(kind).index + 1
+                ),
+                ViewMode::MixPlayer => {
+                    let ep = self
+                        .current()
+                        .and_then(|it| it.mix.as_ref())
+                        .map(|m| m.episode)
+                        .filter(|&e| e > 0)
+                        .unwrap_or((self.mix_state.index + 1) as u32);
+                    format!("合集 · {} · 第 {} 集", self.mix_state.name, ep)
+                }
+                ViewMode::Feed => String::new(),
+            };
+            painter.text(
+                Pos2::new(back_rect.right() + 14.0, bar_rect.center().y),
+                Align2::LEFT_CENTER,
+                author_heading,
+                FontId::proportional(14.5),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 235),
+            );
+        } else {
+            let mark_rect = Rect::from_min_size(
+                Pos2::new(bar_rect.left() + 18.0, bar_rect.center().y - 14.0),
+                Vec2::splat(28.0),
+            );
+            if let Some(icon_tex) = &self.brand_icon {
+                painter.image(
+                    icon_tex.id(),
+                    mark_rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            } else {
+                ui_icons::draw_brand_mark(&painter, mark_rect);
+            }
+
+            let title_pos = Pos2::new(mark_rect.right() + 9.0, bar_rect.center().y);
+            let title_galley = painter.layout_no_wrap(
+                "MeDouyin".to_owned(),
+                FontId::proportional(15.5),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 240),
+            );
+            let title_w = title_galley.size().x;
+            painter.galley(
+                Pos2::new(title_pos.x, title_pos.y - title_galley.size().y * 0.5),
+                title_galley,
+                Color32::WHITE,
+            );
+
+            let count_text = if self.items.is_empty() {
+                if self.fetching {
+                    "加载中…".to_owned()
+                } else {
+                    "推荐流".to_owned()
+                }
+            } else {
+                format!("第 {} 条", self.index + 1)
+            };
+            let badge_galley = painter.layout_no_wrap(
+                count_text,
+                FontId::proportional(11.5),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 160),
+            );
+            let badge_rect = Rect::from_min_size(
+                Pos2::new(title_pos.x + title_w + 10.0, bar_rect.center().y - 10.5),
+                Vec2::new(badge_galley.size().x + 14.0, 21.0),
+            );
+            painter.rect_filled(
+                badge_rect,
+                CornerRadius::same(10),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+            );
+            painter.galley(
+                Pos2::new(
+                    badge_rect.center().x - badge_galley.size().x * 0.5,
+                    badge_rect.center().y - badge_galley.size().y * 0.5,
+                ),
+                badge_galley,
+                Color32::WHITE,
+            );
+        }
+
+        // Far right: Native-style window controls (Minimize / Maximize / Close)
+        let cy = bar_rect.center().y;
+        let win_btn_w = 32.0;
+        let win_btn_h = 28.0;
+        let win_gap = 4.0;
+        let close_rect = Rect::from_min_size(
+            Pos2::new(bar_rect.right() - 10.0 - win_btn_w, cy - win_btn_h * 0.5),
+            Vec2::new(win_btn_w, win_btn_h),
+        );
+        let max_rect = Rect::from_min_size(
+            Pos2::new(close_rect.left() - win_gap - win_btn_w, cy - win_btn_h * 0.5),
+            Vec2::new(win_btn_w, win_btn_h),
+        );
+        let min_rect = Rect::from_min_size(
+            Pos2::new(max_rect.left() - win_gap - win_btn_w, cy - win_btn_h * 0.5),
+            Vec2::new(win_btn_w, win_btn_h),
+        );
+
+        let is_maximized = ui
+            .ctx()
+            .input(|i| i.viewport().maximized.unwrap_or(false));
+
+        // Minimize button
+        let min_resp = ui
+            .interact(min_rect, ui.make_persistent_id("win_btn_min"), Sense::click())
+            .on_hover_text("最小化");
+        if min_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            painter.rect_filled(
+                min_rect,
+                CornerRadius::same(7),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+            );
+        }
+        ui_icons::draw_win_minimize(
+            &painter,
+            min_rect.center(),
+            12.0,
+            Color32::from_rgba_unmultiplied(255, 255, 255, if min_resp.hovered() { 245 } else { 195 }),
+        );
+        if min_resp.clicked() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+
+        // Maximize / Restore button
+        let max_resp = ui
+            .interact(max_rect, ui.make_persistent_id("win_btn_max"), Sense::click())
+            .on_hover_text(if is_maximized { "还原窗口" } else { "最大化" });
+        if max_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            painter.rect_filled(
+                max_rect,
+                CornerRadius::same(7),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+            );
+        }
+        ui_icons::draw_win_maximize(
+            &painter,
+            max_rect.center(),
+            12.0,
+            is_maximized,
+            Color32::from_rgba_unmultiplied(255, 255, 255, if max_resp.hovered() { 245 } else { 195 }),
+        );
+        if max_resp.clicked() {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+        }
+
+        // Close button
+        let close_resp = ui
+            .interact(close_rect, ui.make_persistent_id("win_btn_close"), Sense::click())
+            .on_hover_text("关闭");
+        if close_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            painter.rect_filled(
+                close_rect,
+                CornerRadius::same(7),
+                Color32::from_rgb(0xe8, 0x11, 0x23),
+            );
+        }
+        ui_icons::draw_close(
+            &painter,
+            close_rect.center(),
+            11.5,
+            Color32::from_rgba_unmultiplied(255, 255, 255, if close_resp.hovered() { 255 } else { 195 }),
+        );
+        if close_resp.clicked() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
+        // Hairline separator between account pill and window controls
+        let div_x = min_rect.left() - 10.0;
+        painter.line_segment(
+            [Pos2::new(div_x, cy - 8.0), Pos2::new(div_x, cy + 8.0)],
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 26)),
+        );
+
+        // Right: Account pill (logged-in avatar + nickname, or Cookie Login button)
+        let right_edge = div_x - 10.0;
+        if let Some(me) = self.me.clone() {
+            let display_name: String = if me.nickname.chars().count() > 10 {
+                format!("{}…", me.nickname.chars().take(10).collect::<String>())
+            } else if me.nickname.is_empty() {
+                "已登录".to_owned()
+            } else {
+                me.nickname.clone()
+            };
+            let name_galley = painter.layout_no_wrap(
+                display_name,
+                FontId::proportional(12.0),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 235),
+            );
+            let pill_w = (32.0 + name_galley.size().x + 14.0).clamp(84.0, 180.0);
+            let pill_rect = Rect::from_min_size(
+                Pos2::new(right_edge - pill_w, bar_rect.center().y - 15.0),
+                Vec2::new(pill_w, 30.0),
+            );
+            let resp = ui
+                .interact(pill_rect, ui.make_persistent_id("top_account_btn"), Sense::click())
+                .on_hover_text("账号与 Cookie 设置");
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            painter.rect_filled(
+                pill_rect,
+                CornerRadius::same(15),
+                if self.account_menu_open || resp.hovered() {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 26)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 14)
+                },
+            );
+            painter.rect_stroke(
+                pill_rect,
+                CornerRadius::same(15),
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 30)),
+                egui::StrokeKind::Inside,
+            );
+            let av_rect = Rect::from_center_size(
+                Pos2::new(pill_rect.left() + 15.0, pill_rect.center().y),
+                Vec2::splat(22.0),
+            );
+            if let Some(tex) = self.images.get(&me.avatar, 96) {
+                image_cache::paint_cover_image(
+                    &painter,
+                    av_rect,
+                    CornerRadius::same(11),
+                    tex,
+                    Color32::WHITE,
+                );
+            } else {
+                painter.circle_filled(av_rect.center(), 11.0, author_color(&me.nickname));
+                let ch = me
+                    .nickname
+                    .chars()
+                    .next()
+                    .map(|c| c.to_uppercase().to_string())
+                    .unwrap_or_else(|| "我".into());
+                painter.text(
+                    av_rect.center(),
+                    Align2::CENTER_CENTER,
+                    ch,
+                    FontId::proportional(11.0),
+                    Color32::WHITE,
+                );
+            }
+            painter.galley(
+                Pos2::new(
+                    av_rect.right() + 7.0,
+                    pill_rect.center().y - name_galley.size().y * 0.5,
+                ),
+                name_galley,
+                Color32::WHITE,
+            );
+            if resp.clicked() {
+                self.account_menu_open = !self.account_menu_open;
+            }
+        } else {
+            let login_rect = Rect::from_min_size(
+                Pos2::new(right_edge - 92.0, bar_rect.center().y - 14.0),
+                Vec2::new(92.0, 28.0),
+            );
+            let resp = ui
+                .interact(login_rect, ui.make_persistent_id("top_login_btn"), Sense::click())
+                .on_hover_text("导入浏览器 Cookie 登录，解锁全部作品翻页、我的喜欢与收藏");
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            painter.rect_filled(
+                login_rect,
+                CornerRadius::same(14),
+                if resp.hovered() {
+                    Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 58)
+                } else {
+                    Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 34)
+                },
+            );
+            painter.rect_stroke(
+                login_rect,
+                CornerRadius::same(14),
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 130)),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                login_rect.center(),
+                Align2::CENTER_CENTER,
+                "登录 · Cookie",
+                FontId::proportional(12.0),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 238),
+            );
+            if resp.clicked() {
+                self.login_modal.pending_after_login = None;
+                self.open_login_modal();
+            }
+        }
+    }
+
+    /// Floating vertical navigation capsule on the left (matching MyDouyin's dock).
+    fn draw_dock(&mut self, ui: &mut egui::Ui, area: Rect) {
+        let item_count = 7;
+        let btn_size = 38.0;
+        let gap = 6.0;
+        let pad_y = 10.0;
+        let dock_h = pad_y * 2.0 + (item_count as f32) * btn_size + ((item_count - 1) as f32) * gap;
+        let dock_rect = Rect::from_center_size(
+            Pos2::new(area.center().x, area.center().y),
+            Vec2::new(DOCK_W, dock_h.min(area.height() - 16.0)),
+        );
+
+        let painter = ui.painter().clone();
+        painter.rect_filled(dock_rect, CornerRadius::same(16), ui_icons::DOCK_BG);
+        painter.rect_stroke(
+            dock_rect,
+            CornerRadius::same(16),
+            Stroke::new(1.0, ui_icons::DOCK_BORDER),
+            egui::StrokeKind::Inside,
+        );
+
+        let mut y = dock_rect.top() + pad_y;
+        let cx = dock_rect.center().x;
+
+        let dock_btn = |ui: &mut egui::Ui,
+                        id_str: &str,
+                        y: f32,
+                        active: bool,
+                        accent: bool,
+                        tip: &str|
+         -> (Rect, egui::Response) {
+            let r = Rect::from_center_size(Pos2::new(cx, y + btn_size * 0.5), Vec2::splat(btn_size));
+            let resp = ui
+                .interact(r, ui.make_persistent_id(id_str), Sense::click())
+                .on_hover_text(tip);
+            let hovered = resp.hovered();
+            if hovered {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let bg = if active {
+                if accent {
+                    Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 42)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 32)
+                }
+            } else if hovered {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 18)
+            } else {
+                Color32::TRANSPARENT
+            };
+            if bg != Color32::TRANSPARENT {
+                ui.painter().rect_filled(r, CornerRadius::same(11), bg);
+            }
+            (r, resp)
+        };
+
+        // 1. Recommend feed
+        let in_feed = self.mode == ViewMode::Feed;
+        let (r, resp) = dock_btn(ui, "dock_feed", y, in_feed, false, "推荐流");
+        ui_icons::draw_starburst(
+            ui.painter(),
+            r.center(),
+            18.0,
+            if in_feed {
+                Color32::WHITE
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 185)
+            },
+        );
+        if resp.clicked() {
+            if !in_feed {
+                self.return_to_feed();
+            } else if !self.items.is_empty() && self.index > 0 {
+                self.play_feed_index(0, -1.0);
+                self.show_toast("回到第一条推荐");
+            }
+        }
+        y += btn_size + gap;
+
+        // 2. My Likes (我的喜欢)
+        let in_liked = matches!(
+            self.mode,
+            ViewMode::CollectionGrid(CollectionKind::Liked)
+                | ViewMode::CollectionPlayer(CollectionKind::Liked)
+        );
+        let (r, resp) = dock_btn(ui, "dock_liked", y, in_liked, true, "我的喜欢");
+        ui_icons::paint_icon(
+            ui.painter(),
+            &self.icons.heart,
+            r.center(),
+            19.0,
+            if in_liked {
+                ui_icons::ACCENT
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 195)
+            },
+            false,
+        );
+        if resp.clicked() {
+            self.open_collection(CollectionKind::Liked);
+        }
+        y += btn_size + gap;
+
+        // 3. My Collects (我的收藏)
+        let in_collected = matches!(
+            self.mode,
+            ViewMode::CollectionGrid(CollectionKind::Collected)
+                | ViewMode::CollectionPlayer(CollectionKind::Collected)
+        );
+        let (r, resp) = dock_btn(ui, "dock_collected", y, in_collected, true, "我的收藏");
+        ui_icons::paint_icon(
+            ui.painter(),
+            &self.icons.star,
+            r.center(),
+            20.0,
+            if in_collected {
+                Color32::from_rgb(0xff, 0xc8, 0x3d)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 195)
+            },
+            false,
+        );
+        if resp.clicked() {
+            self.open_collection(CollectionKind::Collected);
+        }
+        y += btn_size + gap;
+
+        // 4. Prev video
+        let (r, resp) = dock_btn(ui, "dock_prev", y, false, false, "上一条 (↑ / K / 滚轮)");
+        ui_icons::draw_chevron(
+            ui.painter(),
+            r.center(),
+            18.0,
+            true,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 195),
+        );
+        if resp.clicked() {
+            self.prev();
+        }
+        y += btn_size + gap;
+
+        // 3. Next video
+        let (r, resp) = dock_btn(ui, "dock_next", y, false, false, "下一条 (↓ / J / 滚轮)");
+        ui_icons::draw_chevron(
+            ui.painter(),
+            r.center(),
+            18.0,
+            false,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 195),
+        );
+        if resp.clicked() {
+            self.next();
+        }
+        y += btn_size + gap;
+
+        // 4. Clean screen mode
+        let (r, resp) = dock_btn(ui, "dock_clean", y, self.clear_mode, true, "清屏模式 (C)");
+        ui_icons::draw_clean_icon(
+            ui.painter(),
+            r.center(),
+            18.0,
+            self.clear_mode,
+            if self.clear_mode {
+                ui_icons::ACCENT
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 195)
+            },
+        );
+        if resp.clicked() {
+            self.clear_mode = !self.clear_mode;
+            self.show_toast(if self.clear_mode { "已开启清屏" } else { "已退出清屏" });
+        }
+        y += btn_size + gap;
+
+        // 7. Listen mode (听抖音)
+        let (r, resp) = dock_btn(ui, "dock_listen", y, self.listen_mode, true, "听抖音（仅音频）");
+        ui_icons::paint_icon(
+            ui.painter(),
+            &self.icons.headphones,
+            r.center(),
+            19.0,
+            if self.listen_mode {
+                ui_icons::ACCENT
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 195)
+            },
+            false,
+        );
+        if resp.clicked() {
+            self.listen_mode = !self.listen_mode;
+            self.show_toast(if self.listen_mode {
+                "听抖音模式：后台继续播放音频"
+            } else {
+                "已恢复视频画面"
+            });
+        }
+    }
+
+    /// Guest-mode UP 主主页 (profile header + responsive works grid).
+    fn draw_author_grid(&mut self, ui: &mut egui::Ui, area: Rect) {
+        let radius = if self.fullscreen {
+            CornerRadius::ZERO
+        } else {
+            CornerRadius::same(12)
+        };
+        let bg_painter = ui.painter().clone();
+        bg_painter.rect_filled(area, radius, Color32::from_rgb(0x0b, 0x0c, 0x10));
+        if !self.fullscreen {
+            bg_painter.rect_stroke(
+                area,
+                radius,
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        let inner_rect = area.shrink2(Vec2::new(8.0, 6.0));
+        let mut clicked_post: Option<usize> = None;
+        let mut want_more = false;
+        let mut want_retry_profile = false;
+        let mut want_login = false;
+        let logged_in = self.me.is_some();
+
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner_rect));
+        egui::ScrollArea::vertical()
+            .id_salt("author_page_scroll")
+            .auto_shrink([false, false])
+            .show(&mut child, |ui| {
+                ui.add_space(16.0);
+
+                // --- Profile Header (modeled on MyDouyin's profileHeader) ---
+                ui.horizontal_top(|ui| {
+                    ui.add_space(20.0);
+                    let (av_rect, _) = ui.allocate_exact_size(Vec2::splat(72.0), Sense::hover());
+                    let av_c = av_rect.center();
+                    let name = self.author_page.display_name().to_owned();
+                    let avatar_url = self.author_page.display_avatar().to_owned();
+                    if let Some(tex) = self.images.get(&avatar_url, 180) {
+                        image_cache::paint_cover_image(
+                            ui.painter(),
+                            av_rect,
+                            CornerRadius::same(36),
+                            tex,
+                            Color32::WHITE,
+                        );
+                    } else {
+                        ui.painter().circle_filled(av_c, 36.0, author_color(&name));
+                        let ch = name
+                            .chars()
+                            .next()
+                            .map(|c| c.to_uppercase().to_string())
+                            .unwrap_or_else(|| "抖".into());
+                        ui.painter().text(
+                            av_c,
+                            Align2::CENTER_CENTER,
+                            ch,
+                            FontId::proportional(30.0),
+                            Color32::WHITE,
+                        );
+                    }
+                    ui.painter().circle_stroke(
+                        av_c,
+                        36.0,
+                        Stroke::new(2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 180)),
+                    );
+
+                    ui.add_space(16.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 7.0;
+                        ui.label(
+                            egui::RichText::new(&name)
+                                .font(FontId::proportional(21.0))
+                                .strong()
+                                .color(Color32::WHITE),
+                        );
+
+                        if let Some(p) = &self.author_page.profile {
+                            // Counts row: 关注 / 粉丝 / 获赞 / 作品
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 18.0;
+                                for (label, num) in [
+                                    ("关注", p.following),
+                                    ("粉丝", p.followers),
+                                    ("获赞", p.liked),
+                                    ("作品", p.works),
+                                ] {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        ui.label(
+                                            egui::RichText::new(label)
+                                                .font(FontId::proportional(13.0))
+                                                .color(Color32::from_rgba_unmultiplied(
+                                                    255, 255, 255, 140,
+                                                )),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(short_count(num))
+                                                .font(FontId::proportional(15.0))
+                                                .strong()
+                                                .color(Color32::from_rgba_unmultiplied(
+                                                    255, 255, 255, 240,
+                                                )),
+                                        );
+                                    });
+                                }
+                            });
+
+                            // Handle + IP location
+                            let mut meta_parts = Vec::new();
+                            if !p.handle.is_empty() {
+                                meta_parts.push(format!("抖音号：{}", p.handle));
+                            }
+                            if !p.place.is_empty() {
+                                if p.place.starts_with("IP") {
+                                    meta_parts.push(p.place.clone());
+                                } else {
+                                    meta_parts.push(format!("IP属地：{}", p.place));
+                                }
+                            }
+                            if !meta_parts.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(meta_parts.join("    "))
+                                        .font(FontId::proportional(12.0))
+                                        .color(Color32::from_rgba_unmultiplied(255, 255, 255, 110)),
+                                );
+                            }
+
+                            // Signature
+                            if !p.signature.trim().is_empty() {
+                                let clean_sig = p
+                                    .signature
+                                    .split_whitespace()
+                                    .collect::<Vec<_>>()
+                                    .join(" ");
+                                ui.set_max_width((ui.available_width() - 28.0).max(200.0));
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(clean_sig)
+                                            .font(FontId::proportional(12.5))
+                                            .color(Color32::from_rgba_unmultiplied(
+                                                255, 255, 255, 165,
+                                            )),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        } else if self.author_page.profile_loading {
+                            ui.label(
+                                egui::RichText::new("正在加载 UP 主资料…")
+                                    .font(FontId::proportional(12.5))
+                                    .color(Color32::from_rgba_unmultiplied(255, 255, 255, 120)),
+                            );
+                        } else if let Some(err) = &self.author_page.profile_error {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(err)
+                                        .font(FontId::proportional(12.0))
+                                        .color(Color32::from_rgba_unmultiplied(255, 150, 155, 220)),
+                                );
+                                if pill_button(ui, "重试资料") {
+                                    want_retry_profile = true;
+                                }
+                            });
+                        }
+                    });
+                });
+
+                ui.add_space(16.0);
+
+                // --- Works Tab Bar ---
+                let works_total = self
+                    .author_page
+                    .profile
+                    .as_ref()
+                    .map(|p| p.works)
+                    .unwrap_or(self.author_page.posts.len() as u64);
+                let tab_label = if works_total > 0 {
+                    format!("作品 {}", short_count(works_total))
+                } else {
+                    "作品".to_owned()
+                };
+                let (tab_bar_rect, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), 34.0),
+                    Sense::hover(),
+                );
+                let tg = ui
+                    .painter()
+                    .layout_no_wrap(tab_label, FontId::proportional(14.5), Color32::WHITE);
+                let tx = tab_bar_rect.left() + 22.0;
+                let tw = tg.size().x;
+                ui.painter().galley(Pos2::new(tx, tab_bar_rect.top() + 4.0), tg, Color32::WHITE);
+                ui.painter().rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(tx + (tw - 20.0) * 0.5, tab_bar_rect.bottom() - 4.0),
+                        Vec2::new(20.0, 2.5),
+                    ),
+                    CornerRadius::same(2),
+                    ui_icons::ACCENT,
+                );
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(tab_bar_rect.left() + 18.0, tab_bar_rect.bottom()),
+                        Pos2::new(tab_bar_rect.right() - 18.0, tab_bar_rect.bottom()),
+                    ],
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
+                );
+
+                ui.add_space(14.0);
+
+                // --- Responsive Works Grid ---
+                if self.author_page.posts.is_empty() {
+                    ui.add_space(48.0);
+                    ui.vertical_centered(|ui| {
+                        if self.author_page.posts_loading {
+                            ui.label(
+                                egui::RichText::new("正在加载作品列表…")
+                                    .font(FontId::proportional(13.5))
+                                    .color(Color32::from_rgba_unmultiplied(255, 255, 255, 130)),
+                            );
+                        } else if let Some(err) = &self.author_page.posts_error {
+                            ui.label(
+                                egui::RichText::new(err)
+                                    .font(FontId::proportional(13.0))
+                                    .color(Color32::from_rgba_unmultiplied(255, 150, 155, 220)),
+                            );
+                            ui.add_space(10.0);
+                            if pill_button(ui, "重试加载作品") {
+                                want_more = true;
+                            }
+                        } else {
+                            ui.label(
+                                egui::RichText::new("暂无可播放的公开视频作品")
+                                    .font(FontId::proportional(13.5))
+                                    .color(Color32::from_rgba_unmultiplied(255, 255, 255, 120)),
+                            );
+                        }
+                    });
+                    return;
+                }
+
+                let avail_w = (ui.available_width() - 40.0).max(240.0);
+                let gap = 14.0;
+                let cols = ((avail_w + gap) / 230.0).floor().clamp(2.0, 5.0) as usize;
+                let card_w = (avail_w - gap * (cols as f32 - 1.0)) / cols as f32;
+                let thumb_h = (card_w * 0.72).clamp(130.0, 190.0);
+                let card_h = thumb_h + 62.0;
+                let total_posts = self.author_page.posts.len();
+
+                for row_start in (0..total_posts).step_by(cols) {
+                    ui.horizontal(|ui| {
+                        ui.add_space(20.0);
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for col in 0..cols {
+                            let idx = row_start + col;
+                            if idx >= total_posts {
+                                break;
+                            }
+                            let post = &self.author_page.posts[idx];
+                            let (card_rect, resp) = ui.allocate_exact_size(
+                                Vec2::new(card_w, card_h),
+                                Sense::click(),
+                            );
+                            let hovered = resp.hovered();
+                            if hovered {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+
+                            let p = ui.painter();
+                            p.rect_filled(
+                                card_rect,
+                                CornerRadius::same(10),
+                                Color32::from_rgb(0x15, 0x16, 0x1c),
+                            );
+
+                            let thumb_rect = Rect::from_min_max(
+                                card_rect.min,
+                                Pos2::new(card_rect.right(), card_rect.top() + thumb_h),
+                            );
+                            let thumb_rad = CornerRadius {
+                                nw: 10,
+                                ne: 10,
+                                sw: 0,
+                                se: 0,
+                            };
+                            let has_cover = if let Some(tex) = self.images.get(&post.cover, 480) {
+                                image_cache::paint_cover_image(
+                                    p,
+                                    thumb_rect,
+                                    thumb_rad,
+                                    tex,
+                                    Color32::WHITE,
+                                );
+                                true
+                            } else {
+                                let accent_tint = author_color(&post.id).linear_multiply(0.28);
+                                ui_icons::vertical_gradient(
+                                    p,
+                                    thumb_rect,
+                                    accent_tint,
+                                    Color32::from_rgb(0x12, 0x13, 0x19),
+                                );
+                                false
+                            };
+
+                            // Subtle top & bottom dark scrims so badges stay crisp over real covers
+                            ui_icons::vertical_gradient(
+                                p,
+                                Rect::from_min_max(
+                                    thumb_rect.min,
+                                    Pos2::new(thumb_rect.right(), thumb_rect.top() + 36.0),
+                                ),
+                                Color32::from_black_alpha(120),
+                                Color32::TRANSPARENT,
+                            );
+                            ui_icons::vertical_gradient(
+                                p,
+                                Rect::from_min_max(
+                                    Pos2::new(thumb_rect.left(), thumb_rect.bottom() - 42.0),
+                                    thumb_rect.max,
+                                ),
+                                Color32::TRANSPARENT,
+                                Color32::from_black_alpha(165),
+                            );
+
+                            // Play circle: subtle when loading, vivid on hover over real cover
+                            if hovered || !has_cover {
+                                let play_c = thumb_rect.center();
+                                p.circle_filled(
+                                    play_c,
+                                    if hovered { 21.0 } else { 17.0 },
+                                    Color32::from_black_alpha(if hovered { 155 } else { 95 }),
+                                );
+                                p.circle_stroke(
+                                    play_c,
+                                    if hovered { 21.0 } else { 17.0 },
+                                    Stroke::new(
+                                        1.2,
+                                        Color32::from_rgba_unmultiplied(
+                                            255,
+                                            255,
+                                            255,
+                                            if hovered { 175 } else { 55 },
+                                        ),
+                                    ),
+                                );
+                                ui_icons::draw_play(
+                                    p,
+                                    play_c + Vec2::new(1.5, 0.0),
+                                    if hovered { 16.0 } else { 13.0 },
+                                    Color32::WHITE,
+                                );
+                            }
+
+                            // Index badge top-left + date top-right
+                            shadow_text(
+                                p,
+                                Pos2::new(thumb_rect.left() + 9.0, thumb_rect.top() + 8.0),
+                                &format!("#{}", idx + 1),
+                                FontId::proportional(11.0),
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 220),
+                            );
+                            if let Some(d) = format_date(post.created) {
+                                p.text(
+                                    Pos2::new(thumb_rect.right() - 9.0, thumb_rect.top() + 9.0),
+                                    Align2::RIGHT_TOP,
+                                    &d,
+                                    FontId::proportional(11.0),
+                                    Color32::from_black_alpha(150),
+                                );
+                                p.text(
+                                    Pos2::new(thumb_rect.right() - 9.0, thumb_rect.top() + 8.0),
+                                    Align2::RIGHT_TOP,
+                                    d,
+                                    FontId::proportional(11.0),
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 225),
+                                );
+                            }
+
+                            // Likes & comments pill at bottom-left of cover
+                            let stats_txt = format!(
+                                "赞 {}  ·  评 {}",
+                                short_count(post.likes),
+                                short_count(post.comments)
+                            );
+                            p.text(
+                                Pos2::new(thumb_rect.left() + 9.0, thumb_rect.bottom() - 7.0),
+                                Align2::LEFT_BOTTOM,
+                                &stats_txt,
+                                FontId::proportional(11.5),
+                                Color32::from_black_alpha(160),
+                            );
+                            p.text(
+                                Pos2::new(thumb_rect.left() + 9.0, thumb_rect.bottom() - 8.0),
+                                Align2::LEFT_BOTTOM,
+                                stats_txt,
+                                FontId::proportional(11.5),
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 235),
+                            );
+
+                            // 2-line video title below cover
+                            let title_text = if post.desc.trim().is_empty() {
+                                "（无标题视频）".to_owned()
+                            } else {
+                                post.desc.replace(['\r', '\n'], " ")
+                            };
+                            let mut job = egui::text::LayoutJob::single_section(
+                                title_text,
+                                egui::TextFormat::simple(
+                                    FontId::proportional(12.5),
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 232),
+                                ),
+                            );
+                            job.wrap = egui::text::TextWrapping {
+                                max_width: (card_w - 20.0).max(60.0),
+                                max_rows: 2,
+                                break_anywhere: true,
+                                overflow_character: Some('…'),
+                            };
+                            let galley = p.layout_job(job);
+                            p.galley(
+                                Pos2::new(card_rect.left() + 10.0, thumb_rect.bottom() + 9.0),
+                                galley,
+                                Color32::WHITE,
+                            );
+
+                            p.rect_stroke(
+                                card_rect,
+                                CornerRadius::same(10),
+                                Stroke::new(
+                                    1.0,
+                                    if hovered {
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 110)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 20)
+                                    },
+                                ),
+                                egui::StrokeKind::Inside,
+                            );
+
+                            if resp.clicked() {
+                                clicked_post = Some(idx);
+                            }
+                        }
+                    });
+                    ui.add_space(gap);
+                }
+
+                // Footer: load more / loading / end
+                ui.add_space(6.0);
+                ui.vertical_centered(|ui| {
+                    if self.author_page.posts_loading {
+                        ui.label(
+                            egui::RichText::new("正在加载更多作品…")
+                                .font(FontId::proportional(12.5))
+                                .color(Color32::from_rgba_unmultiplied(255, 255, 255, 130)),
+                        );
+                    } else if let Some(err) = &self.author_page.posts_error {
+                        ui.label(
+                            egui::RichText::new(err)
+                                .font(FontId::proportional(12.0))
+                                .color(Color32::from_rgba_unmultiplied(255, 150, 155, 210)),
+                        );
+                        ui.add_space(6.0);
+                        if pill_button(ui, "重试") {
+                            want_more = true;
+                        }
+                    } else if self.author_page.has_more {
+                        if pill_button(ui, "加载更多作品") {
+                            want_more = true;
+                        }
+                    } else {
+                        if !logged_in && works_total > self.author_page.posts.len() as u64 {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "— 游客模式仅展示近期 {} 个作品（共 {} 个，继续翻页需登录） —",
+                                    self.author_page.posts.len(),
+                                    short_count(works_total)
+                                ))
+                                .font(FontId::proportional(12.0))
+                                .color(Color32::from_rgba_unmultiplied(255, 255, 255, 115)),
+                            );
+                            ui.add_space(8.0);
+                            if pill_button(ui, "导入 Cookie 登录看全部") {
+                                want_login = true;
+                            }
+                        } else {
+                            let msg = if works_total > self.author_page.posts.len() as u64 {
+                                format!(
+                                    "— 已加载全部可展示作品（{} / {}） —",
+                                    self.author_page.posts.len(),
+                                    short_count(works_total)
+                                )
+                            } else {
+                                "— 已显示全部作品 —".to_owned()
+                            };
+                            ui.label(
+                                egui::RichText::new(msg)
+                                    .font(FontId::proportional(12.0))
+                                    .color(Color32::from_rgba_unmultiplied(255, 255, 255, 100)),
+                            );
+                        }
+                    }
+                });
+                ui.add_space(24.0);
+            });
+
+        if let Some(idx) = clicked_post {
+            self.play_author_index(idx, 0.0);
+        } else if want_more {
+            self.request_more_author_posts();
+        } else if want_login {
+            self.login_modal.pending_after_login = None;
+            self.open_login_modal();
+        } else if want_retry_profile && !self.author_page.sec_uid.is_empty() {
+            self.author_page.profile_loading = true;
+            self.author_page.profile_error = None;
+            let _ = self.fetcher.send(FetchReq::AuthorProfile {
+                sec_uid: self.author_page.sec_uid.clone(),
+            });
+        }
+    }
+
+    /// Logged-in user's Likes ("我的喜欢") & Collects ("我的收藏") cover-card grid.
+    fn draw_collection_grid(&mut self, ui: &mut egui::Ui, area: Rect, kind: CollectionKind) {
+        let radius = if self.fullscreen {
+            CornerRadius::ZERO
+        } else {
+            CornerRadius::same(12)
+        };
+        let bg_painter = ui.painter().clone();
+        bg_painter.rect_filled(area, radius, Color32::from_rgb(0x0b, 0x0c, 0x10));
+        if !self.fullscreen {
+            bg_painter.rect_stroke(
+                area,
+                radius,
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        let inner_rect = area.shrink2(Vec2::new(8.0, 6.0));
+        let mut clicked_item: Option<usize> = None;
+        let mut switch_kind: Option<CollectionKind> = None;
+        let mut want_more = false;
+        let mut want_refresh = false;
+        let mut want_relogin = false;
+
+        let me_name = self
+            .me
+            .as_ref()
+            .map(|m| m.nickname.clone())
+            .unwrap_or_default();
+        let me_avatar = self
+            .me
+            .as_ref()
+            .map(|m| m.avatar.clone())
+            .unwrap_or_default();
+        let me_favoriting = self.me.as_ref().map(|m| m.favoriting_count).unwrap_or(0);
+
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner_rect));
+        egui::ScrollArea::vertical()
+            .id_salt(match kind {
+                CollectionKind::Liked => "collection_liked_scroll",
+                CollectionKind::Collected => "collection_collected_scroll",
+            })
+            .auto_shrink([false, false])
+            .show(&mut child, |ui| {
+                ui.add_space(16.0);
+
+                // --- Compact Account + Tab Header ---
+                ui.horizontal(|ui| {
+                    ui.add_space(20.0);
+                    let (av_rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+                    if let Some(tex) = self.images.get(&me_avatar, 128) {
+                        image_cache::paint_cover_image(
+                            ui.painter(),
+                            av_rect,
+                            CornerRadius::same(22),
+                            tex,
+                            Color32::WHITE,
+                        );
+                    } else {
+                        ui.painter().circle_filled(av_rect.center(), 22.0, author_color(&me_name));
+                        let ch = me_name
+                            .chars()
+                            .next()
+                            .map(|c| c.to_uppercase().to_string())
+                            .unwrap_or_else(|| "我".into());
+                        ui.painter().text(
+                            av_rect.center(),
+                            Align2::CENTER_CENTER,
+                            ch,
+                            FontId::proportional(18.0),
+                            Color32::WHITE,
+                        );
+                    }
+                    ui.add_space(10.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.label(
+                            egui::RichText::new(&me_name)
+                                .font(FontId::proportional(17.0))
+                                .strong()
+                                .color(Color32::WHITE),
+                        );
+                        let sub = match kind {
+                            CollectionKind::Liked => {
+                                if me_favoriting > 0 {
+                                    format!("共喜欢 {} 个作品", short_count(me_favoriting))
+                                } else {
+                                    format!("已加载 {} 个喜欢", self.liked_list.items.len())
+                                }
+                            }
+                            CollectionKind::Collected => {
+                                format!("已加载 {} 个收藏", self.collected_list.items.len())
+                            }
+                        };
+                        ui.label(
+                            egui::RichText::new(sub)
+                                .font(FontId::proportional(12.0))
+                                .color(Color32::from_rgba_unmultiplied(255, 255, 255, 130)),
+                        );
+                    });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(20.0);
+                        if pill_button(ui, "刷新") {
+                            want_refresh = true;
+                        }
+                    });
+                });
+
+                ui.add_space(14.0);
+
+                // --- Tab Bar: 我的喜欢 | 我的收藏 ---
+                let (tab_bar_rect, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), 36.0),
+                    Sense::hover(),
+                );
+                let mut tx = tab_bar_rect.left() + 22.0;
+                for (tab_kind, label) in [
+                    (
+                        CollectionKind::Liked,
+                        if me_favoriting > 0 {
+                            format!("我的喜欢 {}", short_count(me_favoriting))
+                        } else {
+                            "我的喜欢".to_owned()
+                        },
+                    ),
+                    (CollectionKind::Collected, "我的收藏".to_owned()),
+                ] {
+                    let active = tab_kind == kind;
+                    let col = if active {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 135)
+                    };
+                    let g = ui
+                        .painter()
+                        .layout_no_wrap(label, FontId::proportional(14.5), col);
+                    let tab_rect = Rect::from_min_size(
+                        Pos2::new(tx - 6.0, tab_bar_rect.top()),
+                        Vec2::new(g.size().x + 12.0, 32.0),
+                    );
+                    let resp = ui.interact(
+                        tab_rect,
+                        ui.make_persistent_id(match tab_kind {
+                            CollectionKind::Liked => "col_tab_liked",
+                            CollectionKind::Collected => "col_tab_collected",
+                        }),
+                        Sense::click(),
+                    );
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    ui.painter()
+                        .galley(Pos2::new(tx, tab_bar_rect.top() + 5.0), g, col);
+                    if active {
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(
+                                Pos2::new(
+                                    tab_rect.center().x - 12.0,
+                                    tab_bar_rect.bottom() - 4.0,
+                                ),
+                                Vec2::new(24.0, 2.5),
+                            ),
+                            CornerRadius::same(2),
+                            ui_icons::ACCENT,
+                        );
+                    }
+                    if resp.clicked() && !active {
+                        switch_kind = Some(tab_kind);
+                    }
+                    tx = tab_rect.right() + 18.0;
+                }
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(tab_bar_rect.left() + 18.0, tab_bar_rect.bottom()),
+                        Pos2::new(tab_bar_rect.right() - 18.0, tab_bar_rect.bottom()),
+                    ],
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
+                );
+
+                ui.add_space(14.0);
+
+                // --- Grid Body ---
+                let (is_empty, loading, err_opt, total_items, has_more) = {
+                    let list = self.collection(kind);
+                    (
+                        list.items.is_empty(),
+                        list.loading,
+                        list.error.clone(),
+                        list.items.len(),
+                        list.has_more,
+                    )
+                };
+
+                if is_empty {
+                    ui.add_space(56.0);
+                    ui.vertical_centered(|ui| {
+                        if loading {
+                            ui.label(
+                                egui::RichText::new(format!("正在加载{}…", kind.title()))
+                                    .font(FontId::proportional(13.5))
+                                    .color(Color32::from_rgba_unmultiplied(255, 255, 255, 135)),
+                            );
+                        } else if let Some(err) = err_opt {
+                            ui.label(
+                                egui::RichText::new(err)
+                                    .font(FontId::proportional(13.0))
+                                    .color(Color32::from_rgba_unmultiplied(255, 150, 155, 225)),
+                            );
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space((ui.available_width() - 220.0).max(0.0) * 0.5);
+                                if pill_button(ui, "重试") {
+                                    want_refresh = true;
+                                }
+                                ui.add_space(8.0);
+                                if pill_button(ui, "更新 Cookie") {
+                                    want_relogin = true;
+                                }
+                            });
+                        } else {
+                            ui.label(
+                                egui::RichText::new(format!("{}列表为空", kind.title()))
+                                    .font(FontId::proportional(13.5))
+                                    .color(Color32::from_rgba_unmultiplied(255, 255, 255, 120)),
+                            );
+                        }
+                    });
+                    return;
+                }
+
+                let avail_w = (ui.available_width() - 40.0).max(240.0);
+                let gap = 14.0;
+                let cols = ((avail_w + gap) / 230.0).floor().clamp(2.0, 5.0) as usize;
+                let card_w = (avail_w - gap * (cols as f32 - 1.0)) / cols as f32;
+                let thumb_h = (card_w * 0.72).clamp(130.0, 190.0);
+                let card_h = thumb_h + 76.0;
+
+                for row_start in (0..total_items).step_by(cols) {
+                    ui.horizontal(|ui| {
+                        ui.add_space(20.0);
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for col in 0..cols {
+                            let idx = row_start + col;
+                            if idx >= total_items {
+                                break;
+                            }
+                            let post = &self.collection(kind).items[idx];
+                            let cover_url = post.cover.clone();
+                            let post_id = post.id.clone();
+                            let post_desc = post.desc.clone();
+                            let post_author = post.author.clone();
+                            let post_created = post.created;
+                            let post_likes = post.likes;
+                            let post_comments = post.comments;
+
+                            let (card_rect, resp) = ui.allocate_exact_size(
+                                Vec2::new(card_w, card_h),
+                                Sense::click(),
+                            );
+                            let hovered = resp.hovered();
+                            if hovered {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+
+                            let p = ui.painter();
+                            p.rect_filled(
+                                card_rect,
+                                CornerRadius::same(10),
+                                Color32::from_rgb(0x15, 0x16, 0x1c),
+                            );
+
+                            let thumb_rect = Rect::from_min_max(
+                                card_rect.min,
+                                Pos2::new(card_rect.right(), card_rect.top() + thumb_h),
+                            );
+                            let thumb_rad = CornerRadius {
+                                nw: 10,
+                                ne: 10,
+                                sw: 0,
+                                se: 0,
+                            };
+                            let has_cover = if let Some(tex) = self.images.get(&cover_url, 480) {
+                                image_cache::paint_cover_image(
+                                    p,
+                                    thumb_rect,
+                                    thumb_rad,
+                                    tex,
+                                    Color32::WHITE,
+                                );
+                                true
+                            } else {
+                                let accent_tint = author_color(&post_id).linear_multiply(0.28);
+                                ui_icons::vertical_gradient(
+                                    p,
+                                    thumb_rect,
+                                    accent_tint,
+                                    Color32::from_rgb(0x12, 0x13, 0x19),
+                                );
+                                false
+                            };
+
+                            ui_icons::vertical_gradient(
+                                p,
+                                Rect::from_min_max(
+                                    thumb_rect.min,
+                                    Pos2::new(thumb_rect.right(), thumb_rect.top() + 36.0),
+                                ),
+                                Color32::from_black_alpha(120),
+                                Color32::TRANSPARENT,
+                            );
+                            ui_icons::vertical_gradient(
+                                p,
+                                Rect::from_min_max(
+                                    Pos2::new(thumb_rect.left(), thumb_rect.bottom() - 42.0),
+                                    thumb_rect.max,
+                                ),
+                                Color32::TRANSPARENT,
+                                Color32::from_black_alpha(165),
+                            );
+
+                            if hovered || !has_cover {
+                                let play_c = thumb_rect.center();
+                                p.circle_filled(
+                                    play_c,
+                                    if hovered { 21.0 } else { 17.0 },
+                                    Color32::from_black_alpha(if hovered { 155 } else { 95 }),
+                                );
+                                p.circle_stroke(
+                                    play_c,
+                                    if hovered { 21.0 } else { 17.0 },
+                                    Stroke::new(
+                                        1.2,
+                                        Color32::from_rgba_unmultiplied(
+                                            255,
+                                            255,
+                                            255,
+                                            if hovered { 175 } else { 55 },
+                                        ),
+                                    ),
+                                );
+                                ui_icons::draw_play(
+                                    p,
+                                    play_c + Vec2::new(1.5, 0.0),
+                                    if hovered { 16.0 } else { 13.0 },
+                                    Color32::WHITE,
+                                );
+                            }
+
+                            shadow_text(
+                                p,
+                                Pos2::new(thumb_rect.left() + 9.0, thumb_rect.top() + 8.0),
+                                &format!("#{}", idx + 1),
+                                FontId::proportional(11.0),
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 220),
+                            );
+                            if let Some(d) = format_date(post_created) {
+                                p.text(
+                                    Pos2::new(thumb_rect.right() - 9.0, thumb_rect.top() + 9.0),
+                                    Align2::RIGHT_TOP,
+                                    &d,
+                                    FontId::proportional(11.0),
+                                    Color32::from_black_alpha(150),
+                                );
+                                p.text(
+                                    Pos2::new(thumb_rect.right() - 9.0, thumb_rect.top() + 8.0),
+                                    Align2::RIGHT_TOP,
+                                    d,
+                                    FontId::proportional(11.0),
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 225),
+                                );
+                            }
+
+                            let stats_txt = format!(
+                                "赞 {}  ·  评 {}",
+                                short_count(post_likes),
+                                short_count(post_comments)
+                            );
+                            p.text(
+                                Pos2::new(thumb_rect.left() + 9.0, thumb_rect.bottom() - 7.0),
+                                Align2::LEFT_BOTTOM,
+                                &stats_txt,
+                                FontId::proportional(11.5),
+                                Color32::from_black_alpha(160),
+                            );
+                            p.text(
+                                Pos2::new(thumb_rect.left() + 9.0, thumb_rect.bottom() - 8.0),
+                                Align2::LEFT_BOTTOM,
+                                stats_txt,
+                                FontId::proportional(11.5),
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 235),
+                            );
+
+                            // 2-line video title
+                            let title_text = if post_desc.trim().is_empty() {
+                                "（无标题视频）".to_owned()
+                            } else {
+                                post_desc.replace(['\r', '\n'], " ")
+                            };
+                            let mut job = egui::text::LayoutJob::single_section(
+                                title_text,
+                                egui::TextFormat::simple(
+                                    FontId::proportional(12.5),
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 232),
+                                ),
+                            );
+                            job.wrap = egui::text::TextWrapping {
+                                max_width: (card_w - 20.0).max(60.0),
+                                max_rows: 2,
+                                break_anywhere: true,
+                                overflow_character: Some('…'),
+                            };
+                            let galley = p.layout_job(job);
+                            p.galley(
+                                Pos2::new(card_rect.left() + 10.0, thumb_rect.bottom() + 8.0),
+                                galley,
+                                Color32::WHITE,
+                            );
+
+                            // Author line at card bottom
+                            let author_label = if post_author.is_empty() {
+                                "@抖音作者".to_owned()
+                            } else {
+                                format!("@{post_author}")
+                            };
+                            let mut ajob = egui::text::LayoutJob::single_section(
+                                author_label,
+                                egui::TextFormat::simple(
+                                    FontId::proportional(11.0),
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 125),
+                                ),
+                            );
+                            ajob.wrap = egui::text::TextWrapping {
+                                max_width: (card_w - 20.0).max(60.0),
+                                max_rows: 1,
+                                break_anywhere: true,
+                                overflow_character: Some('…'),
+                            };
+                            let ag = p.layout_job(ajob);
+                            p.galley(
+                                Pos2::new(card_rect.left() + 10.0, card_rect.bottom() - 20.0),
+                                ag,
+                                Color32::WHITE,
+                            );
+
+                            p.rect_stroke(
+                                card_rect,
+                                CornerRadius::same(10),
+                                Stroke::new(
+                                    1.0,
+                                    if hovered {
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 110)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 20)
+                                    },
+                                ),
+                                egui::StrokeKind::Inside,
+                            );
+
+                            if resp.clicked() {
+                                clicked_item = Some(idx);
+                            }
+                        }
+                    });
+                    ui.add_space(gap);
+                }
+
+                // Footer
+                ui.add_space(6.0);
+                ui.vertical_centered(|ui| {
+                    if loading {
+                        ui.label(
+                            egui::RichText::new("正在加载更多…")
+                                .font(FontId::proportional(12.5))
+                                .color(Color32::from_rgba_unmultiplied(255, 255, 255, 130)),
+                        );
+                    } else if let Some(err) = err_opt {
+                        ui.label(
+                            egui::RichText::new(err)
+                                .font(FontId::proportional(12.0))
+                                .color(Color32::from_rgba_unmultiplied(255, 150, 155, 210)),
+                        );
+                        ui.add_space(6.0);
+                        if pill_button(ui, "重试") {
+                            want_more = true;
+                        }
+                    } else if has_more {
+                        if pill_button(ui, "加载更多") {
+                            want_more = true;
+                        }
+                    } else {
+                        ui.label(
+                            egui::RichText::new(format!("— 已显示全部{} —", kind.title()))
+                                .font(FontId::proportional(12.0))
+                                .color(Color32::from_rgba_unmultiplied(255, 255, 255, 100)),
+                        );
+                    }
+                });
+                ui.add_space(24.0);
+            });
+
+        if let Some(idx) = clicked_item {
+            self.play_collection_index(kind, idx, 0.0);
+        } else if let Some(next_kind) = switch_kind {
+            self.open_collection(next_kind);
+        } else if want_refresh {
+            self.request_more_collection(kind, true);
+        } else if want_more {
+            self.request_more_collection(kind, false);
+        } else if want_relogin {
+            self.login_modal.pending_after_login = Some(kind);
+            self.open_login_modal();
+        }
+    }
+
+    fn draw_account_popover(
+        &mut self,
+        ctx: &egui::Context,
+        id: egui::Id,
+        right_x: f32,
+        top_y: f32,
+    ) {
+        if !self.account_menu_open {
+            return;
+        }
+        let Some(me) = self.me.clone() else {
+            self.account_menu_open = false;
+            return;
+        };
+
+        let mut close_menu = false;
+        let mut go_collection: Option<CollectionKind> = None;
+        let mut go_self_works = false;
+        let mut open_cookie_modal = false;
+        let mut do_logout = false;
+
+        let panel_w = 248.0;
+        let area_resp = egui::Area::new(id)
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::new((right_x - panel_w).max(12.0), top_y))
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(ui_icons::POPOVER_BG)
+                    .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 26)))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(panel_w - 24.0);
+
+                        // User summary header
+                        ui.horizontal(|ui| {
+                            let (av_rect, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
+                            if let Some(tex) = self.images.get(&me.avatar, 128) {
+                                image_cache::paint_cover_image(
+                                    ui.painter(),
+                                    av_rect,
+                                    CornerRadius::same(19),
+                                    tex,
+                                    Color32::WHITE,
+                                );
+                            } else {
+                                ui.painter().circle_filled(av_rect.center(), 19.0, author_color(&me.nickname));
+                            }
+                            ui.add_space(6.0);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.label(
+                                    egui::RichText::new(&me.nickname)
+                                        .font(FontId::proportional(14.0))
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                );
+                                let sub = if !me.handle.is_empty() {
+                                    format!("抖音号：{}", me.handle)
+                                } else {
+                                    format!("粉丝 {} · 喜欢 {}", short_count(me.followers), short_count(me.favoriting_count))
+                                };
+                                ui.label(
+                                    egui::RichText::new(sub)
+                                        .font(FontId::proportional(11.0))
+                                        .color(Color32::from_rgba_unmultiplied(255, 255, 255, 130)),
+                                );
+                            });
+                        });
+
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+
+                        let menu_item = |ui: &mut egui::Ui, label: &str, danger: bool| -> bool {
+                            let (r, resp) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), 32.0),
+                                Sense::click(),
+                            );
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                ui.painter().rect_filled(
+                                    r,
+                                    CornerRadius::same(8),
+                                    if danger {
+                                        Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 36)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 20)
+                                    },
+                                );
+                            }
+                            ui.painter().text(
+                                Pos2::new(r.left() + 10.0, r.center().y),
+                                Align2::LEFT_CENTER,
+                                label,
+                                FontId::proportional(13.0),
+                                if danger {
+                                    Color32::from_rgb(0xff, 0x6b, 0x81)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 232)
+                                },
+                            );
+                            resp.clicked()
+                        };
+
+                        if menu_item(ui, "我的喜欢", false) {
+                            go_collection = Some(CollectionKind::Liked);
+                            close_menu = true;
+                        }
+                        if menu_item(ui, "我的收藏", false) {
+                            go_collection = Some(CollectionKind::Collected);
+                            close_menu = true;
+                        }
+                        if menu_item(ui, "我的作品主页", false) {
+                            go_self_works = true;
+                            close_menu = true;
+                        }
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        if menu_item(ui, "更新 Cookie", false) {
+                            open_cookie_modal = true;
+                            close_menu = true;
+                        }
+                        if menu_item(ui, "退出登录（切回游客）", true) {
+                            do_logout = true;
+                            close_menu = true;
+                        }
+                    });
+            });
+
+        // Close if clicked outside the popover
+        if ctx.input(|i| i.pointer.any_pressed()) {
+            if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                if !area_resp.response.rect.contains(pos) && pos.y > TOP_BAR_H {
+                    close_menu = true;
+                }
+            }
+        }
+
+        if close_menu {
+            self.account_menu_open = false;
+        }
+        if let Some(kind) = go_collection {
+            self.open_collection(kind);
+        } else if go_self_works {
+            self.open_author_page(me.sec_uid, me.nickname, me.avatar);
+        } else if open_cookie_modal {
+            self.login_modal.pending_after_login = None;
+            self.open_login_modal();
+        } else if do_logout {
+            self.logout();
+        }
+    }
+
+    fn draw_login_modal(
+        &mut self,
+        ctx: &egui::Context,
+        backdrop_id: egui::Id,
+        card_id: egui::Id,
+    ) {
+        if !self.login_modal.open {
+            return;
+        }
+
+        let screen = ctx.content_rect();
+        // Dark backdrop catching clicks outside the modal
+        egui::Area::new(backdrop_id)
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(175));
+                if resp.clicked() && !self.login_modal.submitting {
+                    self.login_modal.open = false;
+                    self.login_modal.pending_after_login = None;
+                }
+            });
+
+        let mut want_close = false;
+        let mut want_submit = false;
+        let mut want_clear = false;
+        let mut want_paste_btn = false;
+
+        let modal_w = (screen.width() - 48.0).clamp(340.0, 540.0);
+        egui::Area::new(card_id)
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(0x18, 0x19, 0x20))
+                    .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 32)))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(egui::Margin::same(20))
+                    .show(ui, |ui| {
+                        ui.set_width(modal_w - 40.0);
+
+                        // Header row
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(if self.me.is_some() {
+                                    "更新登录 Cookie"
+                                } else {
+                                    "导入浏览器 Cookie 登录"
+                                })
+                                .font(FontId::proportional(17.0))
+                                .strong()
+                                .color(Color32::WHITE),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let (r, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    ui.painter().rect_filled(
+                                        r,
+                                        CornerRadius::same(8),
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+                                    );
+                                }
+                                ui_icons::draw_close(
+                                    ui.painter(),
+                                    r.center(),
+                                    13.0,
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 200),
+                                );
+                                if resp.clicked() && !self.login_modal.submitting {
+                                    want_close = true;
+                                }
+                            });
+                        });
+
+                        ui.add_space(10.0);
+
+                        // Concise 3-step guide
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 10))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(egui::Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                for line in [
+                                    "1. 在 Chrome / Edge 打开 www.douyin.com 并登录账号",
+                                    "2. 按 F12 → 网络 (Network) → 刷新页面 → 点开任意 www.douyin.com 请求",
+                                    "3. 复制请求标头里整段 cookie 值粘贴到下方（也支持 Cookie-Editor JSON）",
+                                ] {
+                                    ui.label(
+                                        egui::RichText::new(line)
+                                            .font(FontId::proportional(12.0))
+                                            .color(Color32::from_rgba_unmultiplied(255, 255, 255, 185)),
+                                    );
+                                }
+                            });
+
+                        ui.add_space(12.0);
+
+                        // Multiline scrollable Cookie box
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgb(0x0d, 0x0e, 0x13))
+                            .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 36)))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(egui::Margin::same(8))
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("cookie_input_scroll")
+                                    .max_height(130.0)
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::TextEdit::multiline(&mut self.login_modal.cookie_input)
+                                                .id(ui.make_persistent_id("cookie_text_edit"))
+                                                .frame(egui::Frame::NONE)
+                                                .desired_rows(5)
+                                                .desired_width(f32::INFINITY)
+                                                .font(FontId::monospace(11.5))
+                                                .hint_text("在此粘贴 Cookie（如：ttwid=...; sessionid=...; UIFID=...）")
+                                                .text_color(Color32::from_rgba_unmultiplied(255, 255, 255, 230)),
+                                        );
+                                    });
+                            });
+
+                        if let Some(err) = &self.login_modal.error {
+                            ui.add_space(8.0);
+                            ui.label(
+                                egui::RichText::new(err)
+                                    .font(FontId::proportional(12.0))
+                                    .color(Color32::from_rgb(0xff, 0x7b, 0x89)),
+                            );
+                        }
+
+                        ui.add_space(12.0);
+
+                        // Action buttons
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("仅保存在本机，不上传第三方")
+                                    .font(FontId::proportional(11.0))
+                                    .color(Color32::from_rgba_unmultiplied(255, 255, 255, 105)),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                // Primary submit button
+                                let submit_label = if self.login_modal.submitting {
+                                    "验证中…"
+                                } else {
+                                    "验证并登录"
+                                };
+                                let g = ui.painter().layout_no_wrap(
+                                    submit_label.to_owned(),
+                                    FontId::proportional(12.5),
+                                    Color32::WHITE,
+                                );
+                                let (r, resp) = ui.allocate_exact_size(
+                                    Vec2::new(g.size().x + 26.0, 30.0),
+                                    Sense::click(),
+                                );
+                                if resp.hovered() && !self.login_modal.submitting {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                let bg = if self.login_modal.submitting {
+                                    ui_icons::ACCENT.linear_multiply(0.55)
+                                } else if resp.hovered() {
+                                    Color32::from_rgb(0xff, 0x42, 0x67)
+                                } else {
+                                    ui_icons::ACCENT
+                                };
+                                ui.painter().rect_filled(r, CornerRadius::same(15), bg);
+                                ui.painter().galley(
+                                    Pos2::new(
+                                        r.center().x - g.size().x * 0.5,
+                                        r.center().y - g.size().y * 0.5,
+                                    ),
+                                    g,
+                                    Color32::WHITE,
+                                );
+                                if resp.clicked() && !self.login_modal.submitting {
+                                    want_submit = true;
+                                }
+
+                                ui.add_space(8.0);
+                                if pill_button(ui, "从剪贴板粘贴") {
+                                    want_paste_btn = true;
+                                }
+                                ui.add_space(4.0);
+                                if !self.login_modal.cookie_input.is_empty() && pill_button(ui, "清空") {
+                                    want_clear = true;
+                                }
+                                ui.add_space(4.0);
+                                if pill_button(ui, "取消") && !self.login_modal.submitting {
+                                    want_close = true;
+                                }
+                            });
+                        });
+                    });
+            });
+
+        if want_close {
+            self.login_modal.open = false;
+            self.login_modal.pending_after_login = None;
+        } else if want_paste_btn {
+            match read_windows_clipboard() {
+                Some(text) if !text.trim().is_empty() => {
+                    self.login_modal.cookie_input = text;
+                    self.login_modal.error = None;
+                }
+                _ => {
+                    self.login_modal.error = Some("剪贴板为空或不包含文本".into());
+                }
+            }
+        } else if want_clear {
+            self.login_modal.cookie_input.clear();
+            self.login_modal.error = None;
+        } else if want_submit {
+            self.submit_login_cookie();
+        }
+    }
+
+    fn draw_stage(&mut self, ui: &mut egui::Ui, stage: Rect, status: mpv_player::Status) {
+        let edge_to_edge = self.fullscreen || self.page_fullscreen;
+        let radius = if edge_to_edge {
+            CornerRadius::ZERO
+        } else {
+            CornerRadius::same(12)
+        };
+
+        let bg_painter = ui.painter().clone();
+        bg_painter.rect_filled(stage, radius, Color32::BLACK);
+
+        let painter = bg_painter.with_clip_rect(stage);
+
+        let pointer_at_bottom = ui.ctx().input(|i| {
+            i.pointer
+                .hover_pos()
+                .is_some_and(|p| stage.contains(p) && p.y >= stage.bottom() - 56.0)
+        });
+        let show_controls = !self.page_fullscreen
+            || pointer_at_bottom
+            || self.dragging_progress
+            || self.any_control_popover_open();
+        let show_overlays = !self.page_fullscreen && !self.clear_mode;
+
+        let controls_h = if show_controls { 62.0 } else { 0.0 };
+        let video_hit = Rect::from_min_max(
+            stage.min,
+            Pos2::new(stage.right(), (stage.bottom() - controls_h).max(stage.top())),
+        );
+
+        let slide_state = if let Some(anim) = &self.slide {
+            let p = (anim.started.elapsed().as_secs_f32() / SLIDE_DURATION).clamp(0.0, 1.0);
+            if p >= 1.0 {
+                None
+            } else {
+                let eased = 1.0 - (1.0 - p).powi(3);
+                Some((anim.dir, eased))
+            }
+        } else {
+            None
+        };
+        if slide_state.is_none() && self.slide.is_some() {
+            self.slide = None;
+        }
+
+        let incoming_offset_y = slide_state
+            .map(|(dir, eased)| dir * stage.height() * (1.0 - eased))
+            .unwrap_or(0.0);
+
+        // 1) Outgoing sliding frame
+        if let (Some((dir, eased)), Some(anim)) = (slide_state, &self.slide) {
+            let y_out = -dir * stage.height() * eased;
+            let out_rect = stage.translate(Vec2::new(0.0, y_out));
+            if let Some(tex) = &anim.outgoing_tex {
+                let placed = fit_contain(out_rect, anim.outgoing_aspect);
+                let alpha = (255.0 * (1.0 - 0.45 * eased)).clamp(0.0, 255.0) as u8;
+                painter.image(
+                    tex.id(),
+                    placed,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::from_white_alpha(alpha),
+                );
+            }
+        }
+
+        // 2) Incoming / current video
+        let in_rect = stage.translate(Vec2::new(0.0, incoming_offset_y));
+        if self.listen_mode {
+            ui_icons::vertical_gradient(
+                &painter,
+                in_rect,
+                Color32::from_rgb(0x16, 0x18, 0x24),
+                Color32::from_rgb(0x09, 0x0a, 0x0f),
+            );
+            if let Some(cover_url) = self.current().map(|it| it.cover.clone()) {
+                if let Some(tex) = self.images.get(&cover_url, 640) {
+                    let placed = fit_contain(in_rect, tex.aspect_ratio());
+                    painter.image(
+                        tex.id(),
+                        placed,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::from_white_alpha(80),
+                    );
+                }
+            }
+            let c = in_rect.center() - Vec2::new(0.0, 24.0);
+            painter.circle_filled(c, 48.0, Color32::from_rgba_unmultiplied(255, 255, 255, 14));
+            painter.circle_stroke(
+                c,
+                48.0,
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 32)),
+            );
+            ui_icons::paint_icon(&painter, &self.icons.headphones, c, 44.0, Color32::WHITE, false);
+            painter.text(
+                c + Vec2::new(0.0, 70.0),
+                Align2::CENTER_CENTER,
+                "听抖音中",
+                FontId::proportional(16.0),
+                Color32::WHITE,
+            );
+            if let Some(item) = self.current() {
+                painter.text(
+                    c + Vec2::new(0.0, 96.0),
+                    Align2::CENTER_CENTER,
+                    format!("@{}", item.author),
+                    FontId::proportional(13.0),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 150),
+                );
+            }
+        } else if let Some(texture) = &self.texture {
+            let placed = fit_contain(in_rect, self.aspect);
+            painter.image(
+                texture.id(),
+                placed,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        } else {
+            let loading_msg = if let Some(err) = &self.last_error {
+                format!("加载失败：{err}")
+            } else if let Some(item) = self.current() {
+                format!("正在载入 @{} …", item.author)
+            } else {
+                "正在载入推荐视频…".to_owned()
+            };
+            painter.text(
+                in_rect.center(),
+                Align2::CENTER_CENTER,
+                loading_msg,
+                FontId::proportional(14.0),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 150),
+            );
+        }
+
+        if show_overlays || show_controls {
+            let scrim_h = if show_overlays { 195.0 } else { 84.0 };
+            let scrim_rect = Rect::from_min_max(
+                Pos2::new(stage.left(), (stage.bottom() - scrim_h).max(stage.top())),
+                stage.max,
+            );
+            ui_icons::vertical_gradient(
+                &painter,
+                scrim_rect,
+                Color32::TRANSPARENT,
+                Color32::from_black_alpha(190),
+            );
+        }
+
+        // 3) Scrolling danmaku overlay (rendered above video, below popovers/controls)
+        if !self.listen_mode {
+            self.sync_danmaku_fetches(status);
+            if slide_state.is_none() {
+                self.danmaku_overlay.paint(
+                    ui.ctx(),
+                    &painter,
+                    stage,
+                    status.pos,
+                    status.paused,
+                    self.speed,
+                    &self.settings.danmaku,
+                );
+            }
+        }
+
+        let video_resp =
+            ui.interact(video_hit, ui.make_persistent_id("stage_video_hit"), Sense::click());
+
+        // Center pause indicator
+        if status.paused && self.current().is_some() && slide_state.is_none() {
+            let c = stage.center();
+            painter.circle_filled(c, 34.0, Color32::from_black_alpha(120));
+            painter.circle_stroke(
+                c,
+                34.0,
+                Stroke::new(1.2, Color32::from_rgba_unmultiplied(255, 255, 255, 55)),
+            );
+            ui_icons::draw_play(
+                &painter,
+                c + Vec2::new(2.0, 0.0),
+                28.0,
+                Color32::from_white_alpha(235),
+            );
+        }
+
+        // Caption & Right Rail (hidden in clean mode & page_fullscreen)
+        let mut overlay_clicked = false;
+        let mut open_author_req: Option<(String, String, String)> = None;
+        let mut open_mix_req: Option<douyin::MixInfo> = None;
+        if show_overlays {
+            if let Some(item) = self.current().cloned() {
+                let caption_shift = slide_state
+                    .map(|(dir, eased)| dir * 18.0 * (1.0 - eased))
+                    .unwrap_or(0.0);
+                let (cap_author, cap_mix) = self.draw_caption(
+                    ui,
+                    &painter,
+                    stage.translate(Vec2::new(0.0, caption_shift)),
+                    &item,
+                );
+                if cap_author {
+                    overlay_clicked = true;
+                    open_author_req = Some((
+                        item.author_sec_uid.clone(),
+                        item.author.clone(),
+                        item.avatar.clone(),
+                    ));
+                }
+                if let Some(m) = cap_mix {
+                    overlay_clicked = true;
+                    open_mix_req = Some(m);
+                }
+                let (rail_clicked, rail_author) =
+                    self.draw_right_rail(ui, &painter, stage, &item);
+                if rail_clicked {
+                    overlay_clicked = true;
+                }
+                if rail_author {
+                    open_author_req = Some((
+                        item.author_sec_uid.clone(),
+                        item.author.clone(),
+                        item.avatar.clone(),
+                    ));
+                }
+            }
+        }
+
+        // Bottom controls & draggable progress bar
+        let (speed_anchor, quality_anchor, vol_anchor, danmaku_anchor) = if show_controls {
+            self.draw_controls(ui, &painter, stage, status)
+        } else {
+            (None, None, None, None)
+        };
+
+        if let Some((sec_uid, name, avatar)) = open_author_req {
+            self.open_author_page(sec_uid, name, avatar);
+        } else if let Some(mix) = open_mix_req {
+            self.open_mix(mix);
+        } else if video_resp.clicked() && !overlay_clicked {
+            if self.any_control_popover_open() {
+                self.close_control_popovers();
+            } else {
+                self.player.toggle_pause();
+            }
+        }
+
+        if self.speed_open {
+            if let Some(anchor) = speed_anchor {
+                let id = ui.make_persistent_id("speed_popover");
+                self.draw_speed_popover(ui.ctx(), id, anchor);
+            }
+        }
+        if self.quality_open {
+            if let Some(anchor) = quality_anchor {
+                let id = ui.make_persistent_id("quality_popover");
+                self.draw_quality_popover(ui.ctx(), id, anchor);
+            }
+        }
+        if self.volume_open {
+            if let Some(anchor) = vol_anchor {
+                let id = ui.make_persistent_id("volume_popover");
+                self.draw_volume_popover(ui.ctx(), id, anchor);
+            }
+        }
+        if self.danmaku_open {
+            if let Some(anchor) = danmaku_anchor {
+                let id = ui.make_persistent_id("danmaku_popover");
+                self.draw_danmaku_popover(ui.ctx(), id, anchor);
+            }
+        }
+
+        if let Some(err) = &self.last_error {
+            let banner = Rect::from_min_size(
+                Pos2::new(stage.left() + 16.0, stage.top() + 14.0),
+                Vec2::new((stage.width() - 32.0).min(460.0), 28.0),
+            );
+            painter.rect_filled(
+                banner,
+                CornerRadius::same(8),
+                Color32::from_rgba_unmultiplied(180, 35, 55, 210),
+            );
+            painter.text(
+                Pos2::new(banner.left() + 10.0, banner.center().y),
+                Align2::LEFT_CENTER,
+                err,
+                FontId::proportional(12.0),
+                Color32::WHITE,
+            );
+        }
+
+        if let Some(toast) = &self.toast {
+            if Instant::now() < toast.until {
+                let g = painter.layout_no_wrap(
+                    toast.text.clone(),
+                    FontId::proportional(13.0),
+                    Color32::WHITE,
+                );
+                let pill = Rect::from_center_size(
+                    Pos2::new(stage.center().x, stage.top() + 34.0),
+                    Vec2::new(g.size().x + 28.0, 32.0),
+                );
+                painter.rect_filled(pill, CornerRadius::same(16), Color32::from_black_alpha(190));
+                painter.rect_stroke(
+                    pill,
+                    CornerRadius::same(16),
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 34)),
+                    egui::StrokeKind::Inside,
+                );
+                painter.galley(
+                    Pos2::new(
+                        pill.center().x - g.size().x * 0.5,
+                        pill.center().y - g.size().y * 0.5,
+                    ),
+                    g,
+                    Color32::WHITE,
+                );
+            } else {
+                self.toast = None;
+            }
+        }
+
+        if !edge_to_edge {
+            bg_painter.rect_stroke(
+                stage,
+                radius,
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+
+    /// Returns `(author_clicked, clicked_mix)`.
+    fn draw_caption(
+        &self,
+        ui: &mut egui::Ui,
+        painter: &egui::Painter,
+        stage: Rect,
+        item: &douyin::FeedItem,
+    ) -> (bool, Option<douyin::MixInfo>) {
+        let left = stage.left() + 20.0;
+        let max_w = (stage.width() - 120.0).max(160.0);
+        let controls_top = stage.bottom() - 62.0;
+
+        let mix_bar_h = if item.mix.is_some() { 34.0 } else { 0.0 };
+
+        let clean_desc = item.desc.replace(['\r', '\n'], " ");
+        let wrap = egui::text::TextWrapping {
+            max_width: max_w,
+            max_rows: 2,
+            break_anywhere: true,
+            overflow_character: Some('…'),
+        };
+        let mut shadow_job = egui::text::LayoutJob::single_section(
+            clean_desc.clone(),
+            egui::TextFormat::simple(FontId::proportional(14.0), Color32::from_black_alpha(155)),
+        );
+        shadow_job.wrap = wrap.clone();
+        let mut desc_job = egui::text::LayoutJob::single_section(
+            clean_desc,
+            egui::TextFormat::simple(
+                FontId::proportional(14.0),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 232),
+            ),
+        );
+        desc_job.wrap = wrap;
+
+        let shadow_galley = painter.layout_job(shadow_job);
+        let desc_galley = painter.layout_job(desc_job);
+        let desc_block_h = desc_galley.size().y;
+
+        let desc_top = controls_top - 10.0 - mix_bar_h - desc_block_h;
+        let author_y = desc_top - 26.0;
+
+        let author_name = if item.author.trim().is_empty() {
+            "抖音用户"
+        } else {
+            item.author.as_str()
+        };
+        let author_text = format!("@{author_name}");
+        let author_font = FontId::proportional(16.5);
+        let author_galley =
+            painter.layout_no_wrap(author_text.clone(), author_font.clone(), Color32::WHITE);
+        let author_size = author_galley.size();
+        let author_rect = Rect::from_min_size(Pos2::new(left, author_y), author_size);
+        let author_resp = ui
+            .interact(author_rect, ui.make_persistent_id("caption_author"), Sense::click())
+            .on_hover_text("进入 UP 主主页");
+        if author_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        shadow_text(painter, Pos2::new(left, author_y), &author_text, author_font, Color32::WHITE);
+        if author_resp.hovered() {
+            painter.line_segment(
+                [
+                    Pos2::new(author_rect.left(), author_rect.bottom()),
+                    Pos2::new(author_rect.right(), author_rect.bottom()),
+                ],
+                Stroke::new(1.2, Color32::from_rgba_unmultiplied(255, 255, 255, 220)),
+            );
+        }
+
+        if let Some(date_str) = format_date(item.created) {
+            shadow_text(
+                painter,
+                Pos2::new(left + author_size.x + 8.0, author_y + 3.0),
+                &format!("· {date_str}"),
+                FontId::proportional(12.5),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 165),
+            );
+        }
+
+        painter.galley(
+            Pos2::new(left, desc_top + 1.2),
+            shadow_galley,
+            Color32::from_black_alpha(155),
+        );
+        painter.galley(
+            Pos2::new(left, desc_top),
+            desc_galley,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 232),
+        );
+
+        let mut clicked_mix = None;
+        if let Some(mix) = &item.mix {
+            let mut pill_txt = if mix.name.is_empty() {
+                "合集".to_owned()
+            } else {
+                format!("合集 · {}", mix.name)
+            };
+            if mix.episode > 0 {
+                pill_txt.push_str(&format!(" · 第{}集", mix.episode));
+            }
+            if mix.updated > 0 {
+                pill_txt.push_str(&format!("（共{}集）", mix.updated));
+            }
+            pill_txt.push_str(" ›");
+
+            let mut mjob = egui::text::LayoutJob::single_section(
+                pill_txt,
+                egui::TextFormat::simple(
+                    FontId::proportional(12.0),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 238),
+                ),
+            );
+            mjob.wrap = egui::text::TextWrapping {
+                max_width: (max_w - 24.0).max(120.0),
+                max_rows: 1,
+                break_anywhere: true,
+                overflow_character: Some('…'),
+            };
+            let mg = painter.layout_job(mjob);
+            let pill_w = (mg.size().x + 22.0).min(max_w);
+            let pill_rect = Rect::from_min_size(
+                Pos2::new(left, controls_top - 36.0),
+                Vec2::new(pill_w, 26.0),
+            );
+            let mix_resp = ui
+                .interact(pill_rect, ui.make_persistent_id("caption_mix_pill"), Sense::click())
+                .on_hover_text("打开合集选集列表");
+            if mix_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            painter.rect_filled(
+                pill_rect,
+                CornerRadius::same(8),
+                if mix_resp.hovered() {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 52)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 32)
+                },
+            );
+            painter.rect_stroke(
+                pill_rect,
+                CornerRadius::same(8),
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
+                egui::StrokeKind::Inside,
+            );
+            painter.galley(
+                Pos2::new(
+                    pill_rect.left() + 11.0,
+                    pill_rect.center().y - mg.size().y * 0.5,
+                ),
+                mg,
+                Color32::WHITE,
+            );
+            if mix_resp.clicked() {
+                clicked_mix = Some(mix.clone());
+            }
+        }
+
+        (author_resp.clicked(), clicked_mix)
+    }
+
+    /// Right rail: clickable author avatar, (read-only like & collect status when logged in),
+    /// comments, share, 听抖音.
+    /// Returns `(any_clicked, open_author_clicked)`.
+    fn draw_right_rail(
+        &mut self,
+        ui: &mut egui::Ui,
+        painter: &egui::Painter,
+        stage: Rect,
+        item: &douyin::FeedItem,
+    ) -> (bool, bool) {
+        let logged_in = self.me.is_some();
+        let compact = stage.height() < 560.0;
+        let icon_sz: f32 = if compact {
+            23.0
+        } else if logged_in {
+            26.0
+        } else {
+            28.0
+        };
+        let avatar_sz: f32 = if compact {
+            36.0
+        } else if logged_in {
+            42.0
+        } else {
+            44.0
+        };
+        let step_y: f32 = if logged_in {
+            if compact { 46.0 } else { 54.0 }
+        } else if compact {
+            52.0
+        } else {
+            62.0
+        };
+        let cx = stage.right() - 42.0;
+
+        let bottom_center_y = stage.bottom() - 92.0;
+        let mut any_clicked = false;
+
+        let mut rail_slot_ex = |idx_from_bottom: usize,
+                                id_str: &str,
+                                count_text: &str,
+                                count_color: Color32,
+                                tip: &str,
+                                draw_fn: &dyn Fn(&egui::Painter, Pos2)|
+         -> (bool, bool) {
+            let cy = bottom_center_y - (idx_from_bottom as f32) * step_y;
+            let hit = Rect::from_center_size(Pos2::new(cx, cy + 5.0), Vec2::new(56.0, step_y - 4.0));
+            let resp = ui
+                .interact(hit, ui.make_persistent_id(id_str), Sense::click())
+                .on_hover_text(tip);
+            let hovered = resp.hovered();
+            if hovered {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                painter.circle_filled(
+                    Pos2::new(cx, cy),
+                    icon_sz * 0.72,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 34),
+                );
+            }
+            draw_fn(painter, Pos2::new(cx, cy));
+            if !count_text.is_empty() {
+                shadow_text_centered(
+                    painter,
+                    Pos2::new(cx, cy + icon_sz * 0.54 + 4.0),
+                    count_text,
+                    FontId::proportional(if compact { 11.0 } else { 12.0 }),
+                    count_color,
+                );
+            }
+            let left = resp.clicked();
+            let right = resp.secondary_clicked();
+            if left || right {
+                any_clicked = true;
+            }
+            (left, right)
+        };
+
+        let ic_download = self.icons.download.clone();
+        let ic_headphones = self.icons.headphones.clone();
+        let ic_share = self.icons.share.clone();
+        let ic_comment = self.icons.comment.clone();
+        let ic_star = self.icons.star.clone();
+        let ic_heart = self.icons.heart.clone();
+        let default_txt_col = Color32::from_rgba_unmultiplied(255, 255, 255, 238);
+
+        // 0 (bottom): Download to local Downloads folder
+        let dl_key = if !item.id.is_empty() {
+            item.id.as_str()
+        } else {
+            item.play_url.as_str()
+        };
+        let dl_prog = self.downloads.active_progress(dl_key);
+        let dl_saved = self.downloads.is_saved(dl_key);
+        let dl_cyan = Color32::from_rgb(0x45, 0xd9, 0xe8);
+        let (dl_label, dl_col, dl_txt_col, dl_tip) = if let Some(p) = dl_prog {
+            let txt = if p.total > 0 {
+                let pct = ((p.received.saturating_mul(100)) / p.total).min(99);
+                format!("{pct}%")
+            } else if p.received >= 1024 * 1024 {
+                format!("{:.1}M", p.received as f64 / (1024.0 * 1024.0))
+            } else {
+                "下载中".to_owned()
+            };
+            (txt, dl_cyan, dl_cyan, "正在下载到本地「下载」文件夹（右键打开目录）")
+        } else if dl_saved {
+            (
+                "已下载".to_owned(),
+                dl_cyan,
+                dl_cyan,
+                "已保存到「下载」文件夹（左键重新下载，右键定位文件）",
+            )
+        } else {
+            (
+                "下载".to_owned(),
+                Color32::WHITE,
+                default_txt_col,
+                "下载无水印视频到「下载」文件夹（右键打开目录）",
+            )
+        };
+        let (dl_left, dl_right) =
+            rail_slot_ex(0, "rail_download", &dl_label, dl_txt_col, dl_tip, &|p, c| {
+                ui_icons::paint_icon(p, &ic_download, c, icon_sz * 1.0, dl_col, true);
+            });
+        if dl_left {
+            let ctx = ui.ctx().clone();
+            match self.downloads.start(item, &self.quality_pref, ctx) {
+                Ok(q) => self.show_toast(format!("开始下载（{q}）到「下载」文件夹…")),
+                Err(msg) => self.show_toast(msg),
+            }
+        } else if dl_right {
+            let saved = self.downloads.saved_path(dl_key);
+            download::open_in_explorer(saved);
+        }
+
+        // 1: 听抖音
+        let listen_col = if self.listen_mode {
+            ui_icons::ACCENT
+        } else {
+            Color32::WHITE
+        };
+        if rail_slot_ex(
+            1,
+            "rail_listen",
+            "听抖音",
+            default_txt_col,
+            "切换听抖音（仅音频）",
+            &|p, c| {
+                ui_icons::paint_icon(p, &ic_headphones, c, icon_sz * 1.02, listen_col, true);
+            },
+        )
+        .0
+        {
+            self.listen_mode = !self.listen_mode;
+            self.show_toast(if self.listen_mode {
+                "听抖音模式：仅播放音频"
+            } else {
+                "已恢复视频画面"
+            });
+        }
+
+        // 2: Share
+        let share_txt = short_count(item.shares);
+        if rail_slot_ex(
+            2,
+            "rail_share",
+            &share_txt,
+            default_txt_col,
+            "复制视频链接",
+            &|p, c| {
+                ui_icons::paint_icon(p, &ic_share, c, icon_sz * 1.04, Color32::WHITE, true);
+            },
+        )
+        .0
+        {
+            let link = if !item.id.is_empty() {
+                format!("https://www.douyin.com/video/{}", item.id)
+            } else {
+                item.play_url.clone()
+            };
+            ui.ctx().copy_text(link);
+            self.show_toast("已复制视频链接");
+        }
+
+        // 3: Comments
+        let comment_txt = short_count(item.comments);
+        let comment_col = if self.comments.open && self.drawer_tab == DrawerTab::Comments {
+            ui_icons::ACCENT
+        } else {
+            Color32::WHITE
+        };
+        if rail_slot_ex(
+            3,
+            "rail_comment",
+            &comment_txt,
+            default_txt_col,
+            "打开/收起评论区",
+            &|p, c| {
+                ui_icons::paint_icon(p, &ic_comment, c, icon_sz * 1.06, comment_col, true);
+            },
+        )
+        .0
+        {
+            self.toggle_comments();
+        }
+
+        // 4 & 5 (when logged in): Read-only Collect & Like status indicators (no write requests)
+        let avatar_slot = if logged_in {
+            let collect_txt = short_count(item.collects);
+            let collect_col = if item.saved {
+                Color32::from_rgb(0xff, 0xc8, 0x3d)
+            } else {
+                Color32::WHITE
+            };
+            let collect_tip = if item.saved {
+                "已收藏（仅查看状态，不发写请求）"
+            } else {
+                "未收藏（仅查看状态，不发写请求）"
+            };
+            if rail_slot_ex(
+                4,
+                "rail_collect_ro",
+                &collect_txt,
+                default_txt_col,
+                collect_tip,
+                &|p, c| {
+                    ui_icons::paint_icon(p, &ic_star, c, icon_sz * 1.08, collect_col, true);
+                },
+            )
+            .0
+            {
+                self.show_toast(if item.saved {
+                    "已收藏（Cookie 模式仅展示状态，不发写请求）"
+                } else {
+                    "未收藏（Cookie 模式仅展示状态，不发写请求）"
+                });
+            }
+
+            let like_txt = short_count(item.likes);
+            let like_col = if item.liked {
+                ui_icons::ACCENT
+            } else {
+                Color32::WHITE
+            };
+            let like_tip = if item.liked {
+                "已喜欢（仅查看状态，不发写请求）"
+            } else {
+                "未喜欢（仅查看状态，不发写请求）"
+            };
+            if rail_slot_ex(
+                5,
+                "rail_like_ro",
+                &like_txt,
+                default_txt_col,
+                like_tip,
+                &|p, c| {
+                    ui_icons::paint_icon(p, &ic_heart, c, icon_sz * 1.06, like_col, true);
+                },
+            )
+            .0
+            {
+                self.show_toast(if item.liked {
+                    "已喜欢（Cookie 模式仅展示状态，不发写请求）"
+                } else {
+                    "未喜欢（Cookie 模式仅展示状态，不发写请求）"
+                });
+            }
+            6.0
+        } else {
+            4.0
+        };
+
+        // Top: Clickable author circular avatar -> opens UP 主主页
+        let avatar_cy = bottom_center_y - avatar_slot * step_y - 4.0;
+        let avatar_c = Pos2::new(cx, avatar_cy);
+        let avatar_r = avatar_sz * 0.5;
+        let avatar_hit = Rect::from_center_size(avatar_c, Vec2::splat(avatar_sz + 8.0));
+        let avatar_resp = ui
+            .interact(avatar_hit, ui.make_persistent_id("rail_avatar"), Sense::click())
+            .on_hover_text(format!("进入 @{} 的主页", item.author));
+        if avatar_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+
+        let draw_r = if avatar_resp.hovered() {
+            avatar_r + 1.5
+        } else {
+            avatar_r
+        };
+        painter.circle_filled(
+            avatar_c + Vec2::new(0.0, 2.0),
+            draw_r + 1.0,
+            Color32::from_black_alpha(95),
+        );
+        let av_draw_rect = Rect::from_center_size(avatar_c, Vec2::splat(draw_r * 2.0));
+        if let Some(tex) = self.images.get(&item.avatar, 160) {
+            image_cache::paint_cover_image(
+                painter,
+                av_draw_rect,
+                CornerRadius::same(draw_r.ceil() as u8),
+                tex,
+                Color32::WHITE,
+            );
+        } else {
+            painter.circle_filled(avatar_c, draw_r, author_color(&item.author));
+            let initial = item
+                .author
+                .chars()
+                .next()
+                .map(|ch| ch.to_uppercase().to_string())
+                .unwrap_or_else(|| "抖".to_owned());
+            painter.text(
+                avatar_c,
+                Align2::CENTER_CENTER,
+                initial,
+                FontId::proportional(avatar_sz * 0.44),
+                Color32::WHITE,
+            );
+        }
+        painter.circle_stroke(
+            avatar_c,
+            draw_r,
+            Stroke::new(
+                2.0,
+                if avatar_resp.hovered() {
+                    ui_icons::ACCENT
+                } else {
+                    Color32::WHITE
+                },
+            ),
+        );
+
+        let author_clicked = avatar_resp.clicked();
+        if author_clicked {
+            any_clicked = true;
+        }
+        (any_clicked, author_clicked)
+    }
+
+    fn draw_comments_panel(&mut self, ui: &mut egui::Ui, panel_rect: Rect) {
+        let radius = CornerRadius::same(12);
+        let painter = ui.painter().clone();
+        painter.rect_filled(panel_rect, radius, ui_icons::PANEL_BG);
+        painter.rect_stroke(
+            panel_rect,
+            radius,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
+            egui::StrokeKind::Inside,
+        );
+
+        let clipped = painter.with_clip_rect(panel_rect);
+
+        let header_h = 46.0;
+        let header_rect = Rect::from_min_max(
+            panel_rect.min,
+            Pos2::new(panel_rect.right(), panel_rect.top() + header_h),
+        );
+
+        let cur_mix = self.current().and_then(|it| it.mix.clone());
+        let has_mix_tab = cur_mix.is_some()
+            || (self.mode == ViewMode::MixPlayer && !self.mix_state.mix_id.is_empty());
+
+        let comments_title = if self.comments.total > 0 {
+            format!("评论 {}", short_count(self.comments.total))
+        } else {
+            "评论".to_owned()
+        };
+
+        let mut tx = header_rect.left() + 16.0;
+        let mut switch_tab: Option<DrawerTab> = None;
+
+        // Tab 1: 评论
+        {
+            let active = self.drawer_tab == DrawerTab::Comments || !has_mix_tab;
+            let col = if active {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 242)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 130)
+            };
+            let g = clipped.layout_no_wrap(comments_title, FontId::proportional(14.0), col);
+            let gw = g.size().x;
+            let gh = g.size().y;
+            let tab_rect = Rect::from_min_size(
+                Pos2::new(tx - 4.0, header_rect.top() + 4.0),
+                Vec2::new(gw + 8.0, header_h - 8.0),
+            );
+            let resp = ui.interact(tab_rect, ui.make_persistent_id("drawer_tab_comments"), Sense::click());
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            clipped.galley(Pos2::new(tx, header_rect.center().y - gh * 0.5 - 1.0), g, col);
+            if active {
+                let bar_w = 18.0;
+                clipped.rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(tx + (gw - bar_w) * 0.5, header_rect.bottom() - 6.0),
+                        Vec2::new(bar_w, 2.5),
+                    ),
+                    CornerRadius::same(2),
+                    ui_icons::ACCENT,
+                );
+            }
+            if resp.clicked() && !active {
+                switch_tab = Some(DrawerTab::Comments);
+            }
+            tx += gw + 22.0;
+        }
+
+        // Tab 2: 合集 (shown when the video belongs to a mix)
+        if has_mix_tab {
+            let active = self.drawer_tab == DrawerTab::Mix;
+            let col = if active {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 242)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 130)
+            };
+            let g = clipped.layout_no_wrap("合集".to_owned(), FontId::proportional(14.0), col);
+            let gw = g.size().x;
+            let gh = g.size().y;
+            let tab_rect = Rect::from_min_size(
+                Pos2::new(tx - 4.0, header_rect.top() + 4.0),
+                Vec2::new(gw + 8.0, header_h - 8.0),
+            );
+            let resp = ui.interact(tab_rect, ui.make_persistent_id("drawer_tab_mix"), Sense::click());
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            clipped.galley(Pos2::new(tx, header_rect.center().y - gh * 0.5 - 1.0), g, col);
+            if active {
+                let bar_w = 18.0;
+                clipped.rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(tx + (gw - bar_w) * 0.5, header_rect.bottom() - 6.0),
+                        Vec2::new(bar_w, 2.5),
+                    ),
+                    CornerRadius::same(2),
+                    ui_icons::ACCENT,
+                );
+            }
+            if resp.clicked() && !active {
+                switch_tab = Some(DrawerTab::Mix);
+            }
+        }
+
+        if let Some(tab) = switch_tab {
+            self.drawer_tab = tab;
+            match tab {
+                DrawerTab::Comments => {
+                    if let Some(item) = self.current().cloned() {
+                        if self.comments.aweme_id != item.id {
+                            self.load_comments_for(&item, true);
+                        }
+                    }
+                }
+                DrawerTab::Mix => {
+                    if let Some(m) = cur_mix.clone() {
+                        if self.mix_state.mix_id != m.id || self.mix_state.items.is_empty() {
+                            self.load_mix(m, true);
+                        }
+                    }
+                }
+            }
+        }
+
+        clipped.line_segment(
+            [
+                Pos2::new(panel_rect.left(), header_rect.bottom()),
+                Pos2::new(panel_rect.right(), header_rect.bottom()),
+            ],
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 16)),
+        );
+
+        let close_r = Rect::from_center_size(
+            Pos2::new(header_rect.right() - 22.0, header_rect.center().y),
+            Vec2::splat(28.0),
+        );
+        let close_resp = ui
+            .interact(close_r, ui.make_persistent_id("comments_close"), Sense::click())
+            .on_hover_text("关闭侧栏 (Esc)");
+        if close_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            clipped.rect_filled(
+                close_r,
+                CornerRadius::same(8),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+            );
+        }
+        ui_icons::draw_close(
+            &clipped,
+            close_r.center(),
+            13.0,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 185),
+        );
+        if close_resp.clicked() {
+            self.comments.open = false;
+        }
+
+        let body_rect = Rect::from_min_max(
+            Pos2::new(panel_rect.left() + 4.0, header_rect.bottom() + 2.0),
+            Pos2::new(panel_rect.right() - 4.0, panel_rect.bottom() - 6.0),
+        );
+        if body_rect.width() < 120.0 || body_rect.height() < 40.0 {
+            return;
+        }
+
+        if self.drawer_tab == DrawerTab::Mix && has_mix_tab {
+            self.draw_mix_drawer_body(ui, body_rect);
+            return;
+        }
+
+        let mut want_load_more = false;
+        let mut want_retry = false;
+
+        let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body_rect));
+        egui::ScrollArea::vertical()
+            .id_salt("guest_comments_scroll")
+            .auto_shrink([false, false])
+            .show(&mut body_ui, |ui| {
+                ui.add_space(6.0);
+
+                if self.comments.items.is_empty() {
+                    ui.add_space(48.0);
+                    ui.vertical_centered(|ui| {
+                        if self.comments.loading {
+                            ui.label(
+                                egui::RichText::new("正在加载评论…")
+                                    .font(FontId::proportional(13.0))
+                                    .color(Color32::from_rgba_unmultiplied(255, 255, 255, 130)),
+                            );
+                        } else if let Some(err) = &self.comments.error {
+                            ui.label(
+                                egui::RichText::new(err)
+                                    .font(FontId::proportional(12.5))
+                                    .color(Color32::from_rgba_unmultiplied(255, 150, 155, 220)),
+                            );
+                            ui.add_space(10.0);
+                            if pill_button(ui, "重试") {
+                                want_retry = true;
+                            }
+                        } else {
+                            ui.label(
+                                egui::RichText::new("还没有评论")
+                                    .font(FontId::proportional(13.0))
+                                    .color(Color32::from_rgba_unmultiplied(255, 255, 255, 120)),
+                            );
+                        }
+                    });
+                    return;
+                }
+
+                let mut clicked_pic: Option<String> = None;
+                let inner_w = (ui.available_width() - 24.0).max(120.0);
+                for cm in &self.comments.items {
+                    ui.horizontal_top(|ui| {
+                        ui.add_space(10.0);
+                        let (av_rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                        let av_c = av_rect.center();
+                        if let Some(tex) = self.images.get(&cm.avatar, 96) {
+                            image_cache::paint_cover_image(
+                                ui.painter(),
+                                av_rect,
+                                CornerRadius::same(15),
+                                tex,
+                                Color32::WHITE,
+                            );
+                        } else {
+                            ui.painter().circle_filled(av_c, 15.0, author_color(&cm.author));
+                            let ch = cm
+                                .author
+                                .chars()
+                                .next()
+                                .map(|c| c.to_uppercase().to_string())
+                                .unwrap_or_else(|| "友".into());
+                            ui.painter().text(
+                                av_c,
+                                Align2::CENTER_CENTER,
+                                ch,
+                                FontId::proportional(13.0),
+                                Color32::WHITE,
+                            );
+                        }
+
+                        ui.add_space(4.0);
+                        let body_w = (inner_w - 42.0).max(80.0);
+                        ui.vertical(|ui| {
+                            ui.set_max_width(body_w);
+                            ui.spacing_mut().item_spacing.y = 4.0;
+
+                            ui.label(
+                                egui::RichText::new(&cm.author)
+                                    .font(FontId::proportional(12.0))
+                                    .color(Color32::from_rgba_unmultiplied(255, 255, 255, 145)),
+                            );
+
+                            if !cm.text.trim().is_empty() {
+                                draw_comment_rich_text(
+                                    ui,
+                                    &cm.text,
+                                    body_w,
+                                    &self.emojis,
+                                    &mut self.images,
+                                );
+                            }
+
+                            if !cm.pics.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::splat(6.0);
+                                    let single_pic = cm.pics.len() == 1;
+                                    for pic in &cm.pics {
+                                        let tex = self.images.get(&pic.thumb, 320);
+                                        let box_size = if pic.is_sticker {
+                                            if let Some(t) = tex {
+                                                let ts = t.resolution_vec2();
+                                                let max_side = 104.0;
+                                                let scale = (max_side / ts.x.max(1.0))
+                                                    .min(max_side / ts.y.max(1.0))
+                                                    .min(1.0);
+                                                Vec2::new(
+                                                    (ts.x * scale).clamp(48.0, max_side),
+                                                    (ts.y * scale).clamp(48.0, max_side),
+                                                )
+                                            } else {
+                                                Vec2::splat(88.0)
+                                            }
+                                        } else if single_pic {
+                                            if let Some(t) = tex {
+                                                let ts = t.resolution_vec2();
+                                                let max_w = (body_w * 0.72).clamp(64.0, 168.0);
+                                                let max_h = 168.0;
+                                                let scale = (max_w / ts.x.max(1.0))
+                                                    .min(max_h / ts.y.max(1.0));
+                                                Vec2::new(
+                                                    (ts.x * scale).clamp(48.0, max_w),
+                                                    (ts.y * scale).clamp(48.0, max_h),
+                                                )
+                                            } else {
+                                                Vec2::new(112.0, 112.0)
+                                            }
+                                        } else {
+                                            Vec2::splat(92.0)
+                                        };
+
+                                        let (pr, presp) =
+                                            ui.allocate_exact_size(box_size, Sense::click());
+                                        let rad = CornerRadius::same(8);
+                                        if presp.hovered() {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if let Some(t) = tex {
+                                            if pic.is_sticker {
+                                                ui.painter().rect_filled(
+                                                    pr,
+                                                    rad,
+                                                    Color32::from_rgba_unmultiplied(
+                                                        255, 255, 255, 8,
+                                                    ),
+                                                );
+                                                image_cache::paint_contain_image(
+                                                    ui.painter(),
+                                                    pr.shrink(2.0),
+                                                    CornerRadius::same(6),
+                                                    t,
+                                                    Color32::WHITE,
+                                                );
+                                            } else {
+                                                image_cache::paint_cover_image(
+                                                    ui.painter(),
+                                                    pr,
+                                                    rad,
+                                                    t,
+                                                    Color32::WHITE,
+                                                );
+                                            }
+                                        } else {
+                                            ui.painter().rect_filled(
+                                                pr,
+                                                rad,
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+                                            );
+                                            ui.painter().text(
+                                                pr.center(),
+                                                Align2::CENTER_CENTER,
+                                                if pic.is_sticker { "表情包" } else { "图片" },
+                                                FontId::proportional(11.0),
+                                                Color32::from_rgba_unmultiplied(
+                                                    255, 255, 255, 95,
+                                                ),
+                                            );
+                                        }
+                                        if presp.hovered() {
+                                            ui.painter().rect_stroke(
+                                                pr,
+                                                rad,
+                                                Stroke::new(
+                                                    1.0,
+                                                    Color32::from_rgba_unmultiplied(
+                                                        255, 255, 255, 120,
+                                                    ),
+                                                ),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                        }
+                                        if presp.on_hover_text("点击查看大图").clicked() {
+                                            clicked_pic = Some(pic.origin.clone());
+                                        }
+                                    }
+                                });
+                            }
+
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let mut meta = format_date(cm.created).unwrap_or_default();
+                                if !cm.place.is_empty() {
+                                    if !meta.is_empty() {
+                                        meta.push_str(" · ");
+                                    }
+                                    meta.push_str(&cm.place);
+                                }
+                                if !meta.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(meta)
+                                            .font(FontId::proportional(11.5))
+                                            .color(Color32::from_rgba_unmultiplied(
+                                                255, 255, 255, 105,
+                                            )),
+                                    );
+                                }
+
+                                if cm.likes > 0 {
+                                    let (hr, _) =
+                                        ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+                                    ui_icons::paint_icon(
+                                        ui.painter(),
+                                        &self.icons.heart,
+                                        hr.center(),
+                                        12.5,
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 130),
+                                        false,
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(short_count(cm.likes))
+                                            .font(FontId::proportional(11.5))
+                                            .color(Color32::from_rgba_unmultiplied(
+                                                255, 255, 255, 120,
+                                            )),
+                                    );
+                                }
+
+                                if cm.replies > 0 {
+                                    ui.label(
+                                        egui::RichText::new(format!("{} 条回复", cm.replies))
+                                            .font(FontId::proportional(11.5))
+                                            .color(Color32::from_rgba_unmultiplied(
+                                                255, 255, 255, 110,
+                                            )),
+                                    );
+                                }
+                            });
+                        });
+                    });
+                    ui.add_space(12.0);
+                }
+
+                ui.vertical_centered(|ui| {
+                    ui.add_space(4.0);
+                    if self.comments.loading {
+                        ui.label(
+                            egui::RichText::new("正在加载更多…")
+                                .font(FontId::proportional(12.0))
+                                .color(Color32::from_rgba_unmultiplied(255, 255, 255, 120)),
+                        );
+                    } else if let Some(err) = &self.comments.error {
+                        ui.label(
+                            egui::RichText::new(err)
+                                .font(FontId::proportional(12.0))
+                                .color(Color32::from_rgba_unmultiplied(255, 150, 155, 210)),
+                        );
+                        ui.add_space(6.0);
+                        if pill_button(ui, "重试") {
+                            want_retry = true;
+                        }
+                    } else if self.comments.has_more {
+                        if pill_button(ui, "加载更多评论") {
+                            want_load_more = true;
+                        }
+                    } else {
+                        let end_label = if self.me.is_some() {
+                            "— 已经到底了 —"
+                        } else {
+                            "— 已经到底了（游客模式） —"
+                        };
+                        ui.label(
+                            egui::RichText::new(end_label)
+                                .font(FontId::proportional(11.5))
+                                .color(Color32::from_rgba_unmultiplied(255, 255, 255, 85)),
+                        );
+                    }
+                    ui.add_space(16.0);
+                });
+                if let Some(url) = clicked_pic {
+                    self.lightbox_url = Some(url);
+                }
+            });
+
+        if want_load_more {
+            if let Some(item) = self.current().cloned() {
+                self.load_comments_for(&item, false);
+            }
+        } else if want_retry {
+            if let Some(item) = self.current().cloned() {
+                let reset = self.comments.items.is_empty();
+                self.load_comments_for(&item, reset);
+            }
+        }
+    }
+
+    fn draw_mix_drawer_body(&mut self, ui: &mut egui::Ui, body_rect: Rect) {
+        let current_id = self.current().map(|it| it.id.clone()).unwrap_or_default();
+        let mix_name = self.mix_state.name.clone();
+        let mix_updated = self.mix_state.updated;
+        let total = self.mix_state.items.len();
+        let loading = self.mix_state.loading;
+        let has_more = self.mix_state.has_more;
+        let err_opt = self.mix_state.error.clone();
+
+        let mut clicked_ep: Option<usize> = None;
+        let mut want_more = false;
+
+        let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body_rect));
+        egui::ScrollArea::vertical()
+            .id_salt("mix_episodes_scroll")
+            .auto_shrink([false, false])
+            .show(&mut body_ui, |ui| {
+                ui.add_space(8.0);
+
+                // Mix title header
+                ui.horizontal(|ui| {
+                    ui.add_space(12.0);
+                    ui.vertical(|ui| {
+                        ui.set_max_width((ui.available_width() - 20.0).max(120.0));
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        let heading = if mix_name.is_empty() {
+                            "合集选集".to_owned()
+                        } else {
+                            format!("合集 · {mix_name}")
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(heading)
+                                    .font(FontId::proportional(14.5))
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .wrap(),
+                        );
+                        let sub = if mix_updated > 0 {
+                            format!("更新至第 {mix_updated} 集 · 已加载 {total} 集")
+                        } else if total > 0 {
+                            format!("已加载 {total} 集")
+                        } else {
+                            "点击任意分集连续播放".to_owned()
+                        };
+                        ui.label(
+                            egui::RichText::new(sub)
+                                .font(FontId::proportional(11.5))
+                                .color(Color32::from_rgba_unmultiplied(255, 255, 255, 125)),
+                        );
+                    });
+                });
+
+                ui.add_space(10.0);
+
+                if total == 0 {
+                    ui.add_space(40.0);
+                    ui.vertical_centered(|ui| {
+                        if loading {
+                            ui.label(
+                                egui::RichText::new("正在加载合集分集…")
+                                    .font(FontId::proportional(13.0))
+                                    .color(Color32::from_rgba_unmultiplied(255, 255, 255, 130)),
+                            );
+                        } else if let Some(err) = err_opt {
+                            ui.label(
+                                egui::RichText::new(err)
+                                    .font(FontId::proportional(12.5))
+                                    .color(Color32::from_rgba_unmultiplied(255, 150, 155, 220)),
+                            );
+                            ui.add_space(10.0);
+                            if pill_button(ui, "重试") {
+                                want_more = true;
+                            }
+                        } else {
+                            ui.label(
+                                egui::RichText::new("合集内暂无可播放视频")
+                                    .font(FontId::proportional(13.0))
+                                    .color(Color32::from_rgba_unmultiplied(255, 255, 255, 120)),
+                            );
+                        }
+                    });
+                    return;
+                }
+
+                let row_w = (ui.available_width() - 16.0).max(160.0);
+                for idx in 0..total {
+                    let ep = &self.mix_state.items[idx];
+                    let ep_id = ep.id.clone();
+                    let ep_cover = ep.cover.clone();
+                    let ep_desc = ep.desc.clone();
+                    let ep_likes = ep.likes;
+                    let ep_num = ep
+                        .mix
+                        .as_ref()
+                        .map(|m| m.episode)
+                        .filter(|&e| e > 0)
+                        .unwrap_or((idx + 1) as u32);
+                    let is_playing = !current_id.is_empty() && ep_id == current_id;
+
+                    ui.horizontal(|ui| {
+                        ui.add_space(8.0);
+                        let (row_rect, resp) =
+                            ui.allocate_exact_size(Vec2::new(row_w, 66.0), Sense::click());
+                        let hovered = resp.hovered();
+                        if hovered {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+
+                        let p = ui.painter();
+                        let bg = if is_playing {
+                            Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 34)
+                        } else if hovered {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 18)
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        if bg != Color32::TRANSPARENT {
+                            p.rect_filled(row_rect, CornerRadius::same(9), bg);
+                        }
+                        if is_playing {
+                            p.rect_stroke(
+                                row_rect,
+                                CornerRadius::same(9),
+                                Stroke::new(1.0, Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 110)),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+
+                        let thumb_rect = Rect::from_min_size(
+                            Pos2::new(row_rect.left() + 6.0, row_rect.top() + 7.0),
+                            Vec2::new(78.0, 52.0),
+                        );
+                        if let Some(tex) = self.images.get(&ep_cover, 240) {
+                            image_cache::paint_cover_image(
+                                p,
+                                thumb_rect,
+                                CornerRadius::same(6),
+                                tex,
+                                Color32::WHITE,
+                            );
+                        } else {
+                            p.rect_filled(
+                                thumb_rect,
+                                CornerRadius::same(6),
+                                author_color(&ep_id).linear_multiply(0.32),
+                            );
+                        }
+
+                        // Episode badge bottom-left of thumb
+                        let badge_rect = Rect::from_min_size(
+                            Pos2::new(thumb_rect.left() + 4.0, thumb_rect.bottom() - 17.0),
+                            Vec2::new(38.0, 14.0),
+                        );
+                        p.rect_filled(badge_rect, CornerRadius::same(4), Color32::from_black_alpha(165));
+                        p.text(
+                            badge_rect.center(),
+                            Align2::CENTER_CENTER,
+                            format!("第{ep_num}集"),
+                            FontId::proportional(9.5),
+                            Color32::WHITE,
+                        );
+
+                        let text_left = thumb_rect.right() + 9.0;
+                        let text_w = (row_rect.right() - text_left - 8.0).max(60.0);
+                        let title_txt = if ep_desc.trim().is_empty() {
+                            format!("第 {ep_num} 集")
+                        } else {
+                            ep_desc.replace(['\r', '\n'], " ")
+                        };
+                        let mut job = egui::text::LayoutJob::single_section(
+                            title_txt,
+                            egui::TextFormat::simple(
+                                FontId::proportional(12.0),
+                                if is_playing {
+                                    Color32::WHITE
+                                } else {
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 224)
+                                },
+                            ),
+                        );
+                        job.wrap = egui::text::TextWrapping {
+                            max_width: text_w,
+                            max_rows: 2,
+                            break_anywhere: true,
+                            overflow_character: Some('…'),
+                        };
+                        let g = p.layout_job(job);
+                        p.galley(Pos2::new(text_left, row_rect.top() + 8.0), g, Color32::WHITE);
+
+                        let meta = if is_playing {
+                            format!("播放中  ·  赞 {}", short_count(ep_likes))
+                        } else {
+                            format!("第 {ep_num} 集  ·  赞 {}", short_count(ep_likes))
+                        };
+                        p.text(
+                            Pos2::new(text_left, row_rect.bottom() - 10.0),
+                            Align2::LEFT_BOTTOM,
+                            meta,
+                            FontId::proportional(10.5),
+                            if is_playing {
+                                ui_icons::ACCENT
+                            } else {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 118)
+                            },
+                        );
+
+                        if resp.clicked() {
+                            clicked_ep = Some(idx);
+                        }
+                    });
+                    ui.add_space(3.0);
+                }
+
+                // Footer
+                ui.add_space(8.0);
+                ui.vertical_centered(|ui| {
+                    if loading {
+                        ui.label(
+                            egui::RichText::new("正在加载更多分集…")
+                                .font(FontId::proportional(12.0))
+                                .color(Color32::from_rgba_unmultiplied(255, 255, 255, 125)),
+                        );
+                    } else if let Some(err) = err_opt {
+                        ui.label(
+                            egui::RichText::new(err)
+                                .font(FontId::proportional(11.5))
+                                .color(Color32::from_rgba_unmultiplied(255, 150, 155, 210)),
+                        );
+                        ui.add_space(6.0);
+                        if pill_button(ui, "重试") {
+                            want_more = true;
+                        }
+                    } else if has_more {
+                        if pill_button(ui, "加载更多分集") {
+                            want_more = true;
+                        }
+                    } else {
+                        ui.label(
+                            egui::RichText::new("— 已显示全部分集 —")
+                                .font(FontId::proportional(11.5))
+                                .color(Color32::from_rgba_unmultiplied(255, 255, 255, 95)),
+                        );
+                    }
+                });
+                ui.add_space(16.0);
+            });
+
+        if let Some(idx) = clicked_ep {
+            self.play_mix_index(idx, 0.0);
+        } else if want_more {
+            self.request_more_mix();
+        }
+    }
+
+    fn draw_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        painter: &egui::Painter,
+        stage: Rect,
+        status: mpv_player::Status,
+    ) -> (Option<Rect>, Option<Rect>, Option<Rect>, Option<Rect>) {
+        let prog_rect = Rect::from_min_max(
+            Pos2::new(stage.left() + 14.0, stage.bottom() - 62.0),
+            Pos2::new(stage.right() - 14.0, stage.bottom() - 44.0),
+        );
+        let prog_resp = ui.interact(
+            prog_rect,
+            ui.make_persistent_id("progress_bar"),
+            Sense::click_and_drag(),
+        );
+        let hovered = prog_resp.hovered();
+        if hovered || self.dragging_progress {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+
+        let frac_from_x = |x: f32| -> f32 {
+            if prog_rect.width() <= 0.0 {
+                0.0
+            } else {
+                ((x - prog_rect.left()) / prog_rect.width()).clamp(0.0, 1.0)
+            }
+        };
+
+        if status.dur > 0.0 {
+            if prog_resp.drag_started() {
+                self.dragging_progress = true;
+                if let Some(p) = prog_resp.interact_pointer_pos() {
+                    self.drag_ratio = frac_from_x(p.x);
+                }
+            } else if prog_resp.dragged() && self.dragging_progress {
+                if let Some(p) = prog_resp.interact_pointer_pos() {
+                    self.drag_ratio = frac_from_x(p.x);
+                }
+            } else if prog_resp.drag_stopped() && self.dragging_progress {
+                self.dragging_progress = false;
+                self.player.seek_absolute(status.dur * self.drag_ratio as f64);
+            } else if prog_resp.clicked() {
+                if let Some(p) = prog_resp.interact_pointer_pos() {
+                    let r = frac_from_x(p.x);
+                    self.player.seek_absolute(status.dur * r as f64);
+                }
+            }
+        }
+
+        let live_ratio = if status.dur > 0.0 {
+            (status.pos / status.dur).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let shown_ratio = if self.dragging_progress {
+            self.drag_ratio
+        } else {
+            live_ratio
+        };
+
+        let hot = hovered || self.dragging_progress;
+        let track_h = if hot { 5.0 } else { 3.0 };
+        let track_rect = Rect::from_min_max(
+            Pos2::new(prog_rect.left(), prog_rect.center().y - track_h * 0.5),
+            Pos2::new(prog_rect.right(), prog_rect.center().y + track_h * 0.5),
+        );
+        let track_rad = CornerRadius::same((track_h * 0.5).ceil() as u8);
+
+        painter.rect_filled(
+            track_rect.expand(1.0),
+            CornerRadius::same(track_rad.nw + 1),
+            Color32::from_black_alpha(70),
+        );
+        painter.rect_filled(
+            track_rect,
+            track_rad,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 76),
+        );
+
+        let hover_ratio = prog_resp.hover_pos().map(|p| frac_from_x(p.x));
+        if let Some(hr) = hover_ratio {
+            if !self.dragging_progress && hr > shown_ratio {
+                let pre = Rect::from_min_max(
+                    track_rect.min,
+                    Pos2::new(track_rect.left() + track_rect.width() * hr, track_rect.bottom()),
+                );
+                painter.rect_filled(
+                    pre,
+                    track_rad,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 128),
+                );
+            }
+        }
+
+        let filled_w = track_rect.width() * shown_ratio;
+        if filled_w > 0.5 {
+            let filled = Rect::from_min_max(
+                track_rect.min,
+                Pos2::new(track_rect.left() + filled_w, track_rect.bottom()),
+            );
+            painter.rect_filled(filled, track_rad, Color32::WHITE);
+        }
+
+        if hot {
+            let knob_x = track_rect.left() + filled_w;
+            painter.circle_filled(Pos2::new(knob_x, track_rect.center().y), 6.5, Color32::WHITE);
+
+            if status.dur > 0.0 {
+                let tip_r = if self.dragging_progress {
+                    self.drag_ratio
+                } else {
+                    hover_ratio.unwrap_or(shown_ratio)
+                };
+                let tip_secs = status.dur * tip_r as f64;
+                let min_tip_x = track_rect.left() + 28.0;
+                let max_tip_x = (track_rect.right() - 28.0).max(min_tip_x);
+                let tip_x = (track_rect.left() + track_rect.width() * tip_r)
+                    .clamp(min_tip_x, max_tip_x);
+                let tip_rect = Rect::from_center_size(
+                    Pos2::new(tip_x, prog_rect.top() - 12.0),
+                    Vec2::new(54.0, 22.0),
+                );
+                painter.rect_filled(tip_rect, CornerRadius::same(6), Color32::from_black_alpha(190));
+                painter.text(
+                    tip_rect.center(),
+                    Align2::CENTER_CENTER,
+                    format_clock(tip_secs),
+                    FontId::proportional(11.5),
+                    Color32::WHITE,
+                );
+            }
+        }
+
+        let row_rect = Rect::from_min_max(
+            Pos2::new(stage.left() + 10.0, stage.bottom() - 44.0),
+            Pos2::new(stage.right() - 10.0, stage.bottom()),
+        );
+
+        let mut speed_anchor = None;
+        let mut quality_anchor = None;
+        let mut vol_anchor = None;
+        let mut danmaku_anchor = None;
+
+        let mut row_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(row_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        row_ui.spacing_mut().item_spacing.x = 6.0;
+
+        let (play_r, play_resp) = row_ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+        if play_resp.hovered() {
+            row_ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            row_ui.painter().rect_filled(
+                play_r,
+                CornerRadius::same(8),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+            );
+        }
+        if status.paused {
+            ui_icons::draw_play(
+                row_ui.painter(),
+                play_r.center() + Vec2::new(1.0, 0.0),
+                15.0,
+                Color32::WHITE,
+            );
+        } else {
+            ui_icons::draw_pause(row_ui.painter(), play_r.center(), 15.0, Color32::WHITE);
+        }
+        if play_resp.clicked() {
+            self.player.toggle_pause();
+        }
+
+        let shown_secs = if self.dragging_progress && status.dur > 0.0 {
+            status.dur * self.drag_ratio as f64
+        } else {
+            status.pos
+        };
+        row_ui.label(
+            egui::RichText::new(format!(
+                "{} / {}",
+                format_clock(shown_secs),
+                format_clock(status.dur)
+            ))
+            .font(FontId::proportional(12.5))
+            .color(Color32::from_rgba_unmultiplied(255, 255, 255, 224)),
+        );
+
+        row_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+
+            // OS Fullscreen
+            let (full_r, full_resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+            if full_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                ui.painter().rect_filled(
+                    full_r,
+                    CornerRadius::same(8),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+                );
+            }
+            ui_icons::draw_fullscreen(
+                ui.painter(),
+                full_r.center(),
+                16.0,
+                self.fullscreen,
+                Color32::WHITE,
+            );
+            if full_resp
+                .on_hover_text(if self.fullscreen { "退出全屏 (F)" } else { "全屏 (F)" })
+                .clicked()
+            {
+                let ctx = ui.ctx().clone();
+                self.toggle_fullscreen(&ctx);
+            }
+
+            // Page Fullscreen
+            let (pf_r, pf_resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+            if pf_resp.hovered() || self.page_fullscreen {
+                if pf_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                ui.painter().rect_filled(
+                    pf_r,
+                    CornerRadius::same(8),
+                    if self.page_fullscreen {
+                        Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 42)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+                    },
+                );
+            }
+            ui_icons::draw_page_fullscreen(
+                ui.painter(),
+                pf_r.center(),
+                16.5,
+                self.page_fullscreen,
+                if self.page_fullscreen {
+                    ui_icons::ACCENT
+                } else {
+                    Color32::WHITE
+                },
+            );
+            if pf_resp
+                .on_hover_text(if self.page_fullscreen {
+                    "退出页面全屏 (Esc / Y)"
+                } else {
+                    "页面全屏（仅显示视频，Y）"
+                })
+                .clicked()
+            {
+                self.toggle_page_fullscreen();
+            }
+
+            // Volume
+            let (vol_r, vol_resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+            vol_anchor = Some(vol_r);
+            if vol_resp.hovered() || self.volume_open {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                ui.painter().rect_filled(
+                    vol_r,
+                    CornerRadius::same(8),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+                );
+            }
+            ui_icons::draw_volume(
+                ui.painter(),
+                vol_r.center(),
+                17.0,
+                self.muted || self.volume <= 0.1,
+                Color32::WHITE,
+            );
+            let vol_hint = if self.settings.loudness_norm {
+                "音量（右键静音 · 音量均衡已开）"
+            } else {
+                "音量（右键静音）"
+            };
+            let vol_resp = vol_resp.on_hover_text(vol_hint);
+            if vol_resp.clicked() {
+                let next = !self.volume_open;
+                self.close_control_popovers();
+                self.volume_open = next;
+            }
+            if vol_resp.secondary_clicked() {
+                self.muted = !self.muted;
+                self.player.set_muted(self.muted);
+            }
+
+            // Quality selector (智能 / 4K / 2K / 1080P / 720P / 540P)
+            let q_label = self
+                .current()
+                .map(|it| it.resolve_url(&self.quality_pref).1.to_owned())
+                .unwrap_or_else(|| self.quality_pref.clone());
+            let q_active = self.quality_pref != "智能";
+            let q_w = if q_label.len() >= 5 { 56.0 } else { 46.0 };
+            let (q_r, q_resp) = ui.allocate_exact_size(Vec2::new(q_w, 28.0), Sense::click());
+            quality_anchor = Some(q_r);
+            if q_resp.hovered() || self.quality_open {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                ui.painter().rect_filled(
+                    q_r,
+                    CornerRadius::same(8),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+                );
+            }
+            ui.painter().text(
+                q_r.center(),
+                Align2::CENTER_CENTER,
+                &q_label,
+                FontId::proportional(12.5),
+                if q_active {
+                    ui_icons::ACCENT
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 215)
+                },
+            );
+            let q_resp = q_resp.on_hover_text("切换清晰度");
+            if q_resp.clicked() {
+                let next = !self.quality_open;
+                self.close_control_popovers();
+                self.quality_open = next;
+            }
+
+            // Speed
+            let sp_label = if (self.speed - 1.0).abs() < 0.01 {
+                "倍速".to_owned()
+            } else {
+                format!("{}x", format_speed(self.speed))
+            };
+            let sp_active = (self.speed - 1.0).abs() >= 0.01;
+            let (sp_r, sp_resp) = ui.allocate_exact_size(Vec2::new(48.0, 28.0), Sense::click());
+            speed_anchor = Some(sp_r);
+            if sp_resp.hovered() || self.speed_open {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                ui.painter().rect_filled(
+                    sp_r,
+                    CornerRadius::same(8),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+                );
+            }
+            ui.painter().text(
+                sp_r.center(),
+                Align2::CENTER_CENTER,
+                sp_label,
+                FontId::proportional(12.5),
+                if sp_active {
+                    ui_icons::ACCENT
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 215)
+                },
+            );
+            if sp_resp.clicked() {
+                let next = !self.speed_open;
+                self.close_control_popovers();
+                self.speed_open = next;
+            }
+
+            // Danmaku settings trigger (sliders icon) + toggle chip
+            let (dm_cfg_r, dm_cfg_resp) = ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::click());
+            danmaku_anchor = Some(dm_cfg_r);
+            if dm_cfg_resp.hovered() || self.danmaku_open {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                ui.painter().rect_filled(
+                    dm_cfg_r,
+                    CornerRadius::same(8),
+                    if self.danmaku_open {
+                        Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 42)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+                    },
+                );
+            }
+            ui_icons::draw_sliders(
+                ui.painter(),
+                dm_cfg_r.center(),
+                15.0,
+                if self.danmaku_open {
+                    ui_icons::ACCENT
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 215)
+                },
+            );
+            if dm_cfg_resp.on_hover_text("弹幕设置").clicked() {
+                let next = !self.danmaku_open;
+                self.close_control_popovers();
+                self.danmaku_open = next;
+            }
+
+            if stage.width() >= 520.0 {
+                let mut dm_on = self.settings.danmaku.enabled;
+                if ui_icons::toggle_chip(ui, "弹幕", &mut dm_on) {
+                    self.toggle_danmaku();
+                }
+            }
+
+            if stage.width() >= 640.0 {
+                let mut clear = self.clear_mode;
+                if ui_icons::toggle_chip(ui, "清屏", &mut clear) {
+                    self.clear_mode = clear;
+                }
+                let mut auto = self.auto_next;
+                if ui_icons::toggle_chip(ui, "连播", &mut auto) {
+                    self.toggle_auto_next();
+                }
+            }
+        });
+
+        (speed_anchor, quality_anchor, vol_anchor, danmaku_anchor)
+    }
+
+    fn draw_quality_popover(&mut self, ctx: &egui::Context, id: egui::Id, anchor: Rect) {
+        let mut options: Vec<(String, String)> = Vec::new();
+        if let Some(item) = self.current() {
+            for q in &item.qualities {
+                let size_hint = if q.size >= 1024 * 1024 {
+                    format!("{:.1}M", q.size as f64 / (1024.0 * 1024.0))
+                } else if q.size >= 1024 {
+                    format!("{}K", q.size / 1024)
+                } else {
+                    String::new()
+                };
+                options.push((q.name.clone(), size_hint));
+            }
+        }
+        options.push(("智能".to_owned(), "默认".to_owned()));
+
+        let menu_w = 116.0;
+        let menu_h = (options.len() as f32) * 30.0 + 12.0;
+        let pos = Pos2::new(
+            (anchor.center().x - menu_w * 0.5).max(8.0),
+            (anchor.top() - menu_h - 10.0).max(8.0),
+        );
+        let active_label = self
+            .current()
+            .map(|it| it.resolve_url(&self.quality_pref).1.to_owned())
+            .unwrap_or_else(|| self.quality_pref.clone());
+
+        let mut picked: Option<String> = None;
+        egui::Area::new(id)
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(ui_icons::POPOVER_BG)
+                    .stroke(Stroke::new(1.0, ui_icons::POPOVER_BORDER))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(5))
+                    .show(ui, |ui| {
+                        ui.set_min_width(menu_w - 10.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            for (name, hint) in &options {
+                                let on = (name == "智能" && self.quality_pref == "智能")
+                                    || (name != "智能" && active_label == *name && self.quality_pref != "智能");
+                                let (r, resp) = ui.allocate_exact_size(
+                                    Vec2::new(menu_w - 10.0, 28.0),
+                                    Sense::click(),
+                                );
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    ui.painter().rect_filled(
+                                        r,
+                                        CornerRadius::same(7),
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+                                    );
+                                }
+                                ui.painter().text(
+                                    Pos2::new(r.left() + 10.0, r.center().y),
+                                    Align2::LEFT_CENTER,
+                                    name,
+                                    FontId::proportional(12.5),
+                                    if on { ui_icons::ACCENT } else { Color32::WHITE },
+                                );
+                                if !hint.is_empty() {
+                                    ui.painter().text(
+                                        Pos2::new(r.right() - 8.0, r.center().y),
+                                        Align2::RIGHT_CENTER,
+                                        hint,
+                                        FontId::proportional(10.5),
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 110),
+                                    );
+                                }
+                                if resp.clicked() {
+                                    picked = Some(name.clone());
+                                }
+                            }
+                        });
+                    });
+            });
+
+        if let Some(pref) = picked {
+            self.quality_open = false;
+            self.set_quality(&pref);
+        }
+    }
+
+    fn draw_speed_popover(&mut self, ctx: &egui::Context, id: egui::Id, anchor: Rect) {
+        let menu_w = 84.0;
+        let menu_h = (SPEEDS.len() as f32) * 30.0 + 12.0;
+        let pos = Pos2::new(
+            (anchor.center().x - menu_w * 0.5).max(8.0),
+            (anchor.top() - menu_h - 10.0).max(8.0),
+        );
+
+        egui::Area::new(id)
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(ui_icons::POPOVER_BG)
+                    .stroke(Stroke::new(1.0, ui_icons::POPOVER_BORDER))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(5))
+                    .show(ui, |ui| {
+                        ui.set_min_width(menu_w - 10.0);
+                        ui.vertical_centered_justified(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            for &sp in SPEEDS {
+                                let on = (self.speed - sp).abs() < 0.01;
+                                let label = format!("{}x", format_speed(sp));
+                                let (r, resp) = ui.allocate_exact_size(
+                                    Vec2::new(menu_w - 10.0, 28.0),
+                                    Sense::click(),
+                                );
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    ui.painter().rect_filled(
+                                        r,
+                                        CornerRadius::same(7),
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+                                    );
+                                }
+                                ui.painter().text(
+                                    r.center(),
+                                    Align2::CENTER_CENTER,
+                                    label,
+                                    FontId::proportional(13.0),
+                                    if on { ui_icons::ACCENT } else { Color32::WHITE },
+                                );
+                                if resp.clicked() {
+                                    self.set_speed(sp);
+                                    self.speed_open = false;
+                                }
+                            }
+                        });
+                    });
+            });
+    }
+
+    fn draw_volume_popover(&mut self, ctx: &egui::Context, id: egui::Id, anchor: Rect) {
+        let menu_w = 112.0;
+        let menu_h = 224.0;
+        let max_x = (ctx.content_rect().right() - menu_w - 8.0).max(8.0);
+        let pos = Pos2::new(
+            (anchor.center().x - menu_w * 0.5).clamp(8.0, max_x),
+            (anchor.top() - menu_h - 10.0).max(8.0),
+        );
+        let loudness_meta = self.current().and_then(|it| it.loudness);
+        let mut toggle_norm = false;
+
+        egui::Area::new(id)
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(ui_icons::POPOVER_BG)
+                    .stroke(Stroke::new(1.0, ui_icons::POPOVER_BORDER))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(8, 8))
+                    .show(ui, |ui| {
+                        ui.set_min_width(menu_w - 16.0);
+                        ui.vertical_centered(|ui| {
+                            let shown_vol =
+                                if self.muted { 0 } else { self.volume.round() as i32 };
+                            ui.label(
+                                egui::RichText::new(format!("{shown_vol}%"))
+                                    .font(FontId::proportional(12.0))
+                                    .color(Color32::from_rgba_unmultiplied(255, 255, 255, 230)),
+                            );
+
+                            let (sl_rect, sl_resp) = ui.allocate_exact_size(
+                                Vec2::new(28.0, 96.0),
+                                Sense::click_and_drag(),
+                            );
+                            if sl_resp.hovered() || sl_resp.dragged() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            let top_y = sl_rect.top() + 8.0;
+                            let bot_y = sl_rect.bottom() - 8.0;
+                            if sl_resp.clicked() || sl_resp.dragged() {
+                                if let Some(p) = sl_resp.interact_pointer_pos() {
+                                    let frac = ((bot_y - p.y) / (bot_y - top_y)).clamp(0.0, 1.0);
+                                    self.volume = (frac as f64) * 100.0;
+                                    self.muted = self.volume <= 0.5;
+                                    self.player.set_muted(self.muted);
+                                    self.player.set_volume(self.volume);
+                                }
+                            }
+                            let frac = if self.muted {
+                                0.0
+                            } else {
+                                (self.volume / 100.0) as f32
+                            };
+                            let knob_y = bot_y - (bot_y - top_y) * frac;
+                            let cx = sl_rect.center().x;
+
+                            let track_bg = Rect::from_min_max(
+                                Pos2::new(cx - 2.0, top_y),
+                                Pos2::new(cx + 2.0, bot_y),
+                            );
+                            ui.painter().rect_filled(
+                                track_bg,
+                                CornerRadius::same(2),
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 50),
+                            );
+                            let track_fg = Rect::from_min_max(
+                                Pos2::new(cx - 2.0, knob_y),
+                                Pos2::new(cx + 2.0, bot_y),
+                            );
+                            ui.painter()
+                                .rect_filled(track_fg, CornerRadius::same(2), ui_icons::ACCENT);
+                            ui.painter()
+                                .circle_filled(Pos2::new(cx, knob_y), 6.5, Color32::WHITE);
+
+                            let (m_rect, m_resp) =
+                                ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+                            if m_resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                ui.painter().rect_filled(
+                                    m_rect,
+                                    CornerRadius::same(7),
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+                                );
+                            }
+                            ui_icons::draw_volume(
+                                ui.painter(),
+                                m_rect.center(),
+                                14.0,
+                                self.muted,
+                                Color32::WHITE,
+                            );
+                            if m_resp.on_hover_text("静音切换 (M)").clicked() {
+                                if self.volume < 1.0 && self.muted {
+                                    self.volume = 50.0;
+                                    self.player.set_volume(self.volume);
+                                }
+                                self.muted = !self.muted;
+                                self.player.set_muted(self.muted);
+                            }
+
+                            ui.add_space(4.0);
+                            let (sep_r, _) =
+                                ui.allocate_exact_size(Vec2::new(menu_w - 22.0, 1.0), Sense::hover());
+                            ui.painter().rect_filled(
+                                sep_r,
+                                CornerRadius::ZERO,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+                            );
+                            ui.add_space(4.0);
+
+                            // Loudness normalization toggle pill
+                            let mut norm = self.settings.loudness_norm;
+                            if ui_icons::toggle_chip(ui, "音量均衡", &mut norm) {
+                                toggle_norm = true;
+                            }
+                            let norm_hint = if !self.settings.loudness_norm {
+                                "原声直出".to_owned()
+                            } else if let Some(m) = loudness_meta {
+                                let db = mpv_player::compute_loudness_gain_db(m);
+                                format!("{:.1}LUFS ({:+.1}dB)", m.lufs, db)
+                            } else {
+                                "动态均衡中".to_owned()
+                            };
+                            ui.label(
+                                egui::RichText::new(norm_hint)
+                                    .font(FontId::proportional(10.0))
+                                    .color(Color32::from_rgba_unmultiplied(255, 255, 255, 118)),
+                            );
+                        });
+                    });
+            });
+
+        if toggle_norm {
+            self.toggle_loudness_norm();
+        }
+    }
+
+    fn draw_danmaku_popover(&mut self, ctx: &egui::Context, id: egui::Id, anchor: Rect) {
+        let menu_w = 258.0;
+        let menu_h = 266.0;
+        let max_x = (ctx.content_rect().right() - menu_w - 8.0).max(8.0);
+        let pos = Pos2::new(
+            (anchor.center().x - menu_w * 0.5).clamp(8.0, max_x),
+            (anchor.top() - menu_h - 10.0).max(8.0),
+        );
+        let loaded_count = self.danmaku_overlay.loaded_count();
+        let mut changed = false;
+
+        egui::Area::new(id)
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(ui_icons::POPOVER_BG)
+                    .stroke(Stroke::new(1.0, ui_icons::POPOVER_BORDER))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(menu_w - 24.0);
+                        ui.spacing_mut().item_spacing.y = 8.0;
+
+                        // Header row: title + loaded count + reset button
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("弹幕设置")
+                                    .font(FontId::proportional(13.5))
+                                    .color(Color32::WHITE),
+                            );
+                            if loaded_count > 0 {
+                                ui.label(
+                                    egui::RichText::new(format!("· {loaded_count} 条"))
+                                        .font(FontId::proportional(11.0))
+                                        .color(Color32::from_rgba_unmultiplied(255, 255, 255, 120)),
+                                );
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let (rr, rresp) =
+                                    ui.allocate_exact_size(Vec2::new(38.0, 22.0), Sense::click());
+                                if rresp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    ui.painter().rect_filled(
+                                        rr,
+                                        CornerRadius::same(6),
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+                                    );
+                                }
+                                ui.painter().text(
+                                    rr.center(),
+                                    Align2::CENTER_CENTER,
+                                    "重置",
+                                    FontId::proportional(11.5),
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 175),
+                                );
+                                if rresp.clicked() {
+                                    self.settings.danmaku = danmaku::DanmakuSettings::default();
+                                    changed = true;
+                                }
+                            });
+                        });
+
+                        // Toggles row: 显示弹幕 & 合并刷屏
+                        ui.horizontal(|ui| {
+                            if ui_icons::toggle_chip(
+                                ui,
+                                "显示弹幕",
+                                &mut self.settings.danmaku.enabled,
+                            ) {
+                                changed = true;
+                            }
+                            ui.add_space(6.0);
+                            if ui_icons::toggle_chip(
+                                ui,
+                                "合并刷屏",
+                                &mut self.settings.danmaku.dedup,
+                            ) {
+                                changed = true;
+                            }
+                        });
+
+                        // Area selector: 1/4 / 半屏 / 3/4 / 全屏
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            ui.label(
+                                egui::RichText::new("显示区域")
+                                    .font(FontId::proportional(11.5))
+                                    .color(Color32::from_rgba_unmultiplied(255, 255, 255, 165)),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                const AREAS: [(&str, f32); 4] = [
+                                    ("1/4屏", 0.25),
+                                    ("半屏", 0.50),
+                                    ("3/4屏", 0.75),
+                                    ("全屏", 1.0),
+                                ];
+                                let chip_w = (menu_w - 24.0 - 15.0) / 4.0;
+                                for (label, val) in AREAS {
+                                    let active = (self.settings.danmaku.area_ratio - val).abs() < 0.05;
+                                    let (r, resp) = ui.allocate_exact_size(
+                                        Vec2::new(chip_w, 25.0),
+                                        Sense::click(),
+                                    );
+                                    if resp.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    let bg = if active {
+                                        Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 58)
+                                    } else if resp.hovered() {
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 12)
+                                    };
+                                    ui.painter().rect_filled(r, CornerRadius::same(7), bg);
+                                    if active {
+                                        ui.painter().rect_stroke(
+                                            r,
+                                            CornerRadius::same(7),
+                                            Stroke::new(1.0, ui_icons::ACCENT),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                    }
+                                    ui.painter().text(
+                                        r.center(),
+                                        Align2::CENTER_CENTER,
+                                        label,
+                                        FontId::proportional(11.5),
+                                        if active {
+                                            Color32::WHITE
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 185)
+                                        },
+                                    );
+                                    if resp.clicked() {
+                                        self.settings.danmaku.area_ratio = val;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        });
+
+                        // Sliders: opacity, font_size, speed
+                        let slider_w = menu_w - 24.0;
+                        if draw_compact_slider(
+                            ui,
+                            "不透明度",
+                            &format!("{}%", (self.settings.danmaku.opacity * 100.0).round() as i32),
+                            &mut self.settings.danmaku.opacity,
+                            0.25..=1.0,
+                            slider_w,
+                        ) {
+                            changed = true;
+                        }
+                        if draw_compact_slider(
+                            ui,
+                            "字号大小",
+                            &format!("{}px", self.settings.danmaku.font_size.round() as i32),
+                            &mut self.settings.danmaku.font_size,
+                            14.0..=28.0,
+                            slider_w,
+                        ) {
+                            changed = true;
+                        }
+                        if draw_compact_slider(
+                            ui,
+                            "滚动速度",
+                            &format!("{:.1}x", self.settings.danmaku.speed),
+                            &mut self.settings.danmaku.speed,
+                            0.6..=1.8,
+                            slider_w,
+                        ) {
+                            changed = true;
+                        }
+                    });
+            });
+
+        if changed {
+            self.settings.danmaku.clamp();
+            danmaku::save_settings(&self.settings);
+        }
+    }
+
+    fn draw_image_lightbox(&mut self, ctx: &egui::Context, id: egui::Id) {
+        let Some(url) = self.lightbox_url.clone() else {
+            return;
+        };
+        let screen = ctx.content_rect();
+        let mut close = false;
+
+        egui::Area::new(id)
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (bg_rect, bg_resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(bg_rect, CornerRadius::ZERO, Color32::from_black_alpha(215));
+
+                let pad = 52.0;
+                let max_box = Rect::from_min_max(
+                    Pos2::new(bg_rect.left() + pad, bg_rect.top() + pad),
+                    Pos2::new(bg_rect.right() - pad, bg_rect.bottom() - pad),
+                );
+                if let Some(tex) = self.images.get(&url, 1280) {
+                    image_cache::paint_contain_image(
+                        ui.painter(),
+                        max_box,
+                        CornerRadius::same(10),
+                        tex,
+                        Color32::WHITE,
+                    );
+                } else {
+                    ui.painter().text(
+                        bg_rect.center(),
+                        Align2::CENTER_CENTER,
+                        "正在加载原图…",
+                        FontId::proportional(14.0),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 190),
+                    );
+                }
+
+                // Close button (top-right)
+                let close_rect = Rect::from_center_size(
+                    Pos2::new(bg_rect.right() - 28.0, bg_rect.top() + 28.0),
+                    Vec2::splat(34.0),
+                );
+                let close_resp = ui.interact(
+                    close_rect,
+                    ui.make_persistent_id("lightbox_close_btn"),
+                    Sense::click(),
+                );
+                if close_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                ui.painter().circle_filled(
+                    close_rect.center(),
+                    17.0,
+                    Color32::from_rgba_unmultiplied(
+                        255,
+                        255,
+                        255,
+                        if close_resp.hovered() { 48 } else { 26 },
+                    ),
+                );
+                ui_icons::draw_close(ui.painter(), close_rect.center(), 13.0, Color32::WHITE);
+
+                ui.painter().text(
+                    Pos2::new(bg_rect.center().x, bg_rect.bottom() - 22.0),
+                    Align2::CENTER_CENTER,
+                    "点击任意处或按 Esc 关闭",
+                    FontId::proportional(12.0),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 130),
+                );
+
+                if close_resp.clicked() || bg_resp.clicked() {
+                    close = true;
+                }
+            });
+
+        if close {
+            self.lightbox_url = None;
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RichToken<'a> {
+    Text(&'a str),
+    Emoji { name: &'a str, url: &'a str },
+}
+
+fn split_emoji_tokens<'a>(
+    text: &'a str,
+    emojis: &'a HashMap<String, String>,
+) -> Vec<RichToken<'a>> {
+    if emojis.is_empty() || !text.contains('[') {
+        return vec![RichToken::Text(text)];
+    }
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            let mut end = None;
+            let mut char_count = 0usize;
+            for (off, ch) in text[i + 1..].char_indices() {
+                if ch == ']' {
+                    if char_count >= 1 && char_count <= 10 {
+                        end = Some(i + 1 + off);
+                    }
+                    break;
+                }
+                if ch == '[' || ch == '\n' || ch == '\r' || char_count >= 10 {
+                    break;
+                }
+                char_count += 1;
+            }
+            if let Some(close_idx) = end {
+                let candidate = &text[i..=close_idx];
+                if let Some(url) = emojis.get(candidate) {
+                    if i > seg_start {
+                        out.push(RichToken::Text(&text[seg_start..i]));
+                    }
+                    out.push(RichToken::Emoji {
+                        name: candidate,
+                        url: url.as_str(),
+                    });
+                    i = close_idx + 1;
+                    seg_start = i;
+                    continue;
+                }
+            }
+        }
+        let ch_len = text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        i += ch_len;
+    }
+
+    if seg_start < text.len() {
+        out.push(RichToken::Text(&text[seg_start..]));
+    }
+    out
+}
+
+fn draw_comment_rich_text(
+    ui: &mut egui::Ui,
+    text: &str,
+    max_w: f32,
+    emojis: &HashMap<String, String>,
+    images: &mut image_cache::ImageCache,
+) {
+    let font = FontId::proportional(13.5);
+    let fg = Color32::from_rgba_unmultiplied(255, 255, 255, 236);
+
+    let tokens = split_emoji_tokens(text, emojis);
+    let has_emoji = tokens
+        .iter()
+        .any(|t| matches!(t, RichToken::Emoji { .. }));
+    if !has_emoji {
+        ui.add(
+            egui::Label::new(egui::RichText::new(text).font(font).color(fg)).wrap(),
+        );
+        return;
+    }
+
+    enum PlacedRun<'a> {
+        Text { line: usize, x: f32, s: String },
+        Emoji { line: usize, x: f32, name: &'a str, url: &'a str },
+    }
+
+    let line_h = 20.5f32;
+    let emoji_size = 18.0f32;
+    let emoji_advance = emoji_size + 2.0;
+    let painter = ui.painter();
+    let mut char_w_cache: HashMap<char, f32> = HashMap::new();
+    let mut measure_char = |ch: char| -> f32 {
+        *char_w_cache.entry(ch).or_insert_with(|| {
+            let mut buf = [0u8; 4];
+            let s = ch.encode_utf8(&mut buf);
+            painter
+                .layout_no_wrap(s.to_owned(), font.clone(), fg)
+                .size()
+                .x
+        })
+    };
+
+    let mut runs: Vec<PlacedRun<'_>> = Vec::new();
+    let mut line = 0usize;
+    let mut cur_x = 0.0f32;
+
+    for tok in tokens {
+        match tok {
+            RichToken::Text(s) => {
+                let mut seg = String::new();
+                let mut seg_x = cur_x;
+                for ch in s.chars() {
+                    if ch == '\r' {
+                        continue;
+                    }
+                    if ch == '\n' {
+                        if !seg.is_empty() {
+                            runs.push(PlacedRun::Text {
+                                line,
+                                x: seg_x,
+                                s: std::mem::take(&mut seg),
+                            });
+                        }
+                        line += 1;
+                        cur_x = 0.0;
+                        seg_x = 0.0;
+                        continue;
+                    }
+                    let cw = measure_char(ch);
+                    if cur_x > 0.0 && cur_x + cw > max_w {
+                        if !seg.is_empty() {
+                            runs.push(PlacedRun::Text {
+                                line,
+                                x: seg_x,
+                                s: std::mem::take(&mut seg),
+                            });
+                        }
+                        line += 1;
+                        cur_x = 0.0;
+                        seg_x = 0.0;
+                    }
+                    if seg.is_empty() {
+                        seg_x = cur_x;
+                    }
+                    seg.push(ch);
+                    cur_x += cw;
+                }
+                if !seg.is_empty() {
+                    runs.push(PlacedRun::Text {
+                        line,
+                        x: seg_x,
+                        s: seg,
+                    });
+                }
+            }
+            RichToken::Emoji { name, url } => {
+                if cur_x > 0.0 && cur_x + emoji_advance > max_w {
+                    line += 1;
+                    cur_x = 0.0;
+                }
+                runs.push(PlacedRun::Emoji {
+                    line,
+                    x: cur_x,
+                    name,
+                    url,
+                });
+                cur_x += emoji_advance;
+            }
+        }
+    }
+
+    let total_h = ((line + 1) as f32) * line_h;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(max_w, total_h), Sense::hover());
+    let p = ui.painter();
+
+    for run in runs {
+        match run {
+            PlacedRun::Text { line, x, s } => {
+                let y = rect.top() + (line as f32) * line_h + line_h * 0.5;
+                p.text(
+                    Pos2::new(rect.left() + x, y),
+                    Align2::LEFT_CENTER,
+                    s,
+                    font.clone(),
+                    fg,
+                );
+            }
+            PlacedRun::Emoji { line, x, name, url } => {
+                let cy = rect.top() + (line as f32) * line_h + line_h * 0.5;
+                let er = Rect::from_center_size(
+                    Pos2::new(rect.left() + x + emoji_size * 0.5 + 1.0, cy),
+                    Vec2::splat(emoji_size),
+                );
+                if let Some(tex) = images.get(url, 96) {
+                    image_cache::paint_contain_image(
+                        p,
+                        er,
+                        CornerRadius::ZERO,
+                        tex,
+                        Color32::WHITE,
+                    );
+                } else {
+                    p.circle_filled(
+                        er.center(),
+                        emoji_size * 0.34,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+                    );
+                    let _ = name;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod emoji_tests {
+    use super::*;
+
+    #[test]
+    fn split_inline_emojis() {
+        let mut map = HashMap::new();
+        map.insert("[微笑]".into(), "https://e/smile.png".into());
+        map.insert("[赞]".into(), "https://e/like.png".into());
+
+        let tokens = split_emoji_tokens("真不错[微笑][未知][赞]！", &map);
+        assert_eq!(
+            tokens,
+            vec![
+                RichToken::Text("真不错"),
+                RichToken::Emoji {
+                    name: "[微笑]",
+                    url: "https://e/smile.png",
+                },
+                RichToken::Text("[未知]"),
+                RichToken::Emoji {
+                    name: "[赞]",
+                    url: "https://e/like.png",
+                },
+                RichToken::Text("！"),
+            ]
+        );
+    }
+}
+
+fn draw_compact_slider(
+    ui: &mut egui::Ui,
+    label: &str,
+    value_text: &str,
+    val: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    width: f32,
+) -> bool {
+    let mut changed = false;
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(label)
+                    .font(FontId::proportional(11.5))
+                    .color(Color32::from_rgba_unmultiplied(255, 255, 255, 165)),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(value_text)
+                        .font(FontId::proportional(11.5))
+                        .color(Color32::from_rgba_unmultiplied(255, 255, 255, 225)),
+                );
+            });
+        });
+
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 18.0), Sense::click_and_drag());
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let lo = *range.start();
+        let hi = *range.end();
+        let pad = 6.0;
+        let left = rect.left() + pad;
+        let right = (rect.right() - pad).max(left + 1.0);
+        if resp.clicked() || resp.dragged() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let t = ((p.x - left) / (right - left)).clamp(0.0, 1.0);
+                let next = lo + t * (hi - lo);
+                if (next - *val).abs() > 1e-4 {
+                    *val = next;
+                    changed = true;
+                }
+            }
+        }
+        let t = ((*val - lo) / (hi - lo)).clamp(0.0, 1.0);
+        let cy = rect.center().y;
+        let knob_x = left + t * (right - left);
+
+        ui.painter().rect_filled(
+            Rect::from_min_max(Pos2::new(left, cy - 2.0), Pos2::new(right, cy + 2.0)),
+            CornerRadius::same(2),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 46),
+        );
+        ui.painter().rect_filled(
+            Rect::from_min_max(Pos2::new(left, cy - 2.0), Pos2::new(knob_x, cy + 2.0)),
+            CornerRadius::same(2),
+            ui_icons::ACCENT,
+        );
+        ui.painter()
+            .circle_filled(Pos2::new(knob_x, cy), 5.5, Color32::WHITE);
+    });
+    changed
 }
 
 impl eframe::App for PlayerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.pump_feed();
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_frame).as_secs_f32().clamp(0.001, 0.05);
+        self.last_frame = now;
+
+        let want_drawer = self.comments.open && !self.mode.is_grid() && !self.page_fullscreen;
+        let target_anim = if want_drawer { 1.0 } else { 0.0 };
+        let step = dt / 0.18;
+        if self.comments.open_anim < target_anim {
+            self.comments.open_anim = (self.comments.open_anim + step).min(1.0);
+        } else if self.comments.open_anim > target_anim {
+            self.comments.open_anim = (self.comments.open_anim - step).max(0.0);
+        }
+
+        self.pump_network();
+        self.poll_downloads();
+        self.images.pump(&ctx);
         self.maybe_fetch_more();
-        self.pump_video(&ctx);
-        self.handle_input(ui);
-        ctx.request_repaint_after(Duration::from_millis(8));
-
-        let rect = ui.max_rect();
-        let painter = ui.painter().clone();
-        painter.rect_filled(rect, 0.0, egui::Color32::BLACK);
-
-        // Video, letterboxed inside the window.
-        if let Some(texture) = &self.texture {
-            let mut size = egui::vec2(rect.height() * self.aspect, rect.height());
-            if size.x > rect.width() {
-                size = egui::vec2(rect.width(), rect.width() / self.aspect);
-            }
-            let placed = egui::Rect::from_center_size(rect.center(), size);
-            ui.put(placed, egui::Image::new(texture).fit_to_exact_size(size).maintain_aspect_ratio(true));
+        if !self.mode.is_grid() {
+            self.pump_video(&ctx);
         }
 
         let status = self.player.status();
-        let bottom = rect.bottom() - 14.0;
 
-        // Author and caption, with a shadow so it reads over bright frames.
-        if let Some(item) = self.current() {
-            let x = rect.left() + 14.0;
-            shadow_text(
-                &painter,
-                egui::pos2(x, bottom - 46.0),
-                &format!("@{}", item.author),
-                egui::FontId::proportional(15.0),
-                egui::Color32::WHITE,
-            );
-            let mut y = bottom - 24.0;
-            for line in wrap(&item.desc, 26).into_iter().take(2) {
-                shadow_text(
-                    &painter,
-                    egui::pos2(x, y),
-                    &line,
-                    egui::FontId::proportional(13.0),
-                    egui::Color32::from_gray(235),
-                );
-                y += 17.0;
-            }
-
-            // Right rail: the counts Douyin shows, minus the ones needing login.
-            let rx = rect.right() - 26.0;
-            for (i, (label, value)) in [
-                ("赞", item.likes),
-                ("评", item.comments),
-                ("转", item.shares),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let y = bottom - 60.0 - (i as f32) * 34.0;
-                shadow_text(
-                    &painter,
-                    egui::pos2(rx, y),
-                    &short_count(value),
-                    egui::FontId::proportional(14.0),
-                    egui::Color32::WHITE,
-                );
-                shadow_text(
-                    &painter,
-                    egui::pos2(rx, y + 15.0),
-                    label,
-                    egui::FontId::proportional(11.0),
-                    egui::Color32::from_gray(210),
-                );
-            }
+        if !self.mode.is_grid()
+            && self.auto_next
+            && status.eof_reached
+            && status.load_seq == self.current_load_seq
+            && self.eof_handled_seq != self.current_load_seq
+        {
+            self.eof_handled_seq = self.current_load_seq;
+            self.next();
         }
 
-        // Position in the feed, top-left.
-        shadow_text(
-            &painter,
-            egui::pos2(rect.left() + 14.0, rect.top() + 10.0),
-            &format!("{}/{}", self.index + 1, self.items.len()),
-            egui::FontId::proportional(11.0),
-            egui::Color32::from_gray(200),
+        let full_rect = ui.max_rect();
+        ui.painter().rect_filled(full_rect, 0.0, Color32::BLACK);
+
+        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        if !self.fullscreen && !is_maximized && !self.dragging_progress {
+            handle_window_resize(&ctx, full_rect);
+        }
+
+        let edge_to_edge = self.fullscreen || self.page_fullscreen;
+
+        let eased_drawer = 1.0 - (1.0 - self.comments.open_anim).powi(3);
+        let full_panel_w = (full_rect.width() * 0.28).clamp(290.0, 360.0);
+        let drawer_w = if !self.mode.is_grid()
+            && !self.page_fullscreen
+            && eased_drawer > 0.005
+            && full_rect.width() >= 680.0
+        {
+            full_panel_w * eased_drawer
+        } else {
+            0.0
+        };
+        let drawer_gap = if drawer_w > 1.0 { 12.0 * eased_drawer } else { 0.0 };
+
+        let content_top = if edge_to_edge {
+            full_rect.top()
+        } else {
+            full_rect.top() + TOP_BAR_H
+        };
+        let right_margin = if edge_to_edge { 0.0 } else { 14.0 };
+        let bottom_margin = if edge_to_edge { 0.0 } else { 14.0 };
+
+        let comments_rect = if drawer_w > 1.0 {
+            Some(Rect::from_min_max(
+                Pos2::new(
+                    full_rect.right() - right_margin - drawer_w,
+                    content_top + if edge_to_edge { 8.0 } else { 2.0 },
+                ),
+                Pos2::new(
+                    full_rect.right() - right_margin,
+                    full_rect.bottom() - bottom_margin - if edge_to_edge { 8.0 } else { 0.0 },
+                ),
+            ))
+        } else {
+            None
+        };
+
+        let pointer_in_comments = comments_rect.is_some_and(|r| {
+            ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| r.contains(p)))
+        });
+
+        self.handle_input(&ctx, pointer_in_comments);
+        if !self.mode.is_grid() && self.texture.is_none() {
+            self.pump_video(&ctx);
+        }
+
+        let animating = self.slide.is_some()
+            || (self.comments.open_anim - target_anim).abs() > 0.001
+            || self.dragging_progress;
+        if animating {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+
+        if !edge_to_edge {
+            let top_rect = Rect::from_min_max(
+                full_rect.min,
+                Pos2::new(full_rect.right(), full_rect.top() + TOP_BAR_H),
+            );
+            self.draw_top_bar(ui, top_rect);
+        }
+
+        let show_dock = !edge_to_edge && full_rect.width() >= 580.0;
+        let stage_left = if show_dock {
+            let dock_area = Rect::from_min_max(
+                Pos2::new(full_rect.left() + 14.0, content_top),
+                Pos2::new(full_rect.left() + 14.0 + DOCK_W, full_rect.bottom() - 12.0),
+            );
+            self.draw_dock(ui, dock_area);
+            dock_area.right() + 14.0
+        } else if edge_to_edge {
+            full_rect.left()
+        } else {
+            full_rect.left() + 12.0
+        };
+
+        let stage_right = full_rect.right() - right_margin - drawer_w - drawer_gap;
+        let stage_rect = Rect::from_min_max(
+            Pos2::new(
+                stage_left,
+                content_top + if edge_to_edge { 0.0 } else { 2.0 },
+            ),
+            Pos2::new(stage_right.max(stage_left + 120.0), full_rect.bottom() - bottom_margin),
         );
-        if self.muted {
-            shadow_text(
-                &painter,
-                egui::pos2(rect.right() - 40.0, rect.top() + 10.0),
-                "静音",
-                egui::FontId::proportional(11.0),
-                egui::Color32::from_gray(200),
-            );
+
+        match self.mode {
+            ViewMode::AuthorGrid => {
+                self.draw_author_grid(ui, stage_rect);
+            }
+            ViewMode::CollectionGrid(kind) => {
+                self.draw_collection_grid(ui, stage_rect, kind);
+            }
+            ViewMode::Feed
+            | ViewMode::AuthorPlayer
+            | ViewMode::CollectionPlayer(_)
+            | ViewMode::MixPlayer => {
+                let ppp = ctx.pixels_per_point();
+                let vw = (stage_rect.width() * ppp).round().max(320.0) as u32;
+                let vh = (stage_rect.height() * ppp).round().max(240.0) as u32;
+                self.player.set_viewport_size(vw, vh);
+                self.standby.set_viewport_size(vw, vh);
+                self.draw_stage(ui, stage_rect, status);
+
+                if let Some(cr) = comments_rect {
+                    self.draw_comments_panel(ui, cr);
+                }
+            }
         }
 
-        // Progress bar and a pause glyph.
-        let bar = egui::Rect::from_min_max(
-            egui::pos2(rect.left(), bottom + 8.0),
-            egui::pos2(rect.right(), bottom + 10.0),
+        if !edge_to_edge {
+            self.draw_account_popover(
+                &ctx,
+                ui.make_persistent_id("account_menu_popover"),
+                full_rect.right() - 134.0,
+                full_rect.top() + TOP_BAR_H + 4.0,
+            );
+        }
+        self.draw_login_modal(
+            &ctx,
+            ui.make_persistent_id("login_modal_backdrop"),
+            ui.make_persistent_id("login_modal_card"),
         );
-        painter.rect_filled(bar, 0.0, egui::Color32::from_gray(70));
-        if status.dur > 0.0 {
-            let ratio = (status.pos / status.dur).clamp(0.0, 1.0) as f32;
-            let filled = egui::Rect::from_min_max(
-                bar.min,
-                egui::pos2(bar.left() + bar.width() * ratio, bar.bottom()),
-            );
-            painter.rect_filled(filled, 0.0, egui::Color32::from_gray(230));
-        }
-        if status.paused {
-            painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "▶",
-                egui::FontId::proportional(42.0),
-                egui::Color32::from_white_alpha(170),
-            );
-        }
+        self.draw_image_lightbox(&ctx, ui.make_persistent_id("comment_image_lightbox"));
 
-        if let Some(err) = &self.last_error {
-            shadow_text(
-                &painter,
-                egui::pos2(rect.left() + 14.0, rect.top() + 30.0),
-                err,
-                egui::FontId::proportional(11.0),
-                egui::Color32::from_rgb(255, 140, 140),
+        // Subtle outer border for borderless window when unmaximized
+        if !self.fullscreen && !is_maximized {
+            ui.painter().rect_stroke(
+                full_rect,
+                CornerRadius::ZERO,
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+                egui::StrokeKind::Inside,
             );
         }
     }
 }
 
-fn shadow_text(
-    painter: &egui::Painter,
-    pos: egui::Pos2,
-    text: &str,
-    font: egui::FontId,
-    color: egui::Color32,
-) {
-    painter.text(
-        pos + egui::vec2(1.0, 1.0),
-        egui::Align2::LEFT_TOP,
-        text,
-        font.clone(),
-        egui::Color32::from_black_alpha(160),
-    );
-    painter.text(pos, egui::Align2::LEFT_TOP, text, font, color);
+#[cfg(windows)]
+fn read_windows_clipboard() -> Option<String> {
+    use std::ffi::c_void;
+    const CF_UNICODETEXT: u32 = 13;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenClipboard(hwnd: *mut c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn GetClipboardData(format: u32) -> *mut c_void;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalLock(hmem: *mut c_void) -> *const u16;
+        fn GlobalUnlock(hmem: *mut c_void) -> i32;
+    }
+
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let handle = GetClipboardData(CF_UNICODETEXT);
+        let result = if !handle.is_null() {
+            let ptr = GlobalLock(handle);
+            let s = if !ptr.is_null() {
+                let mut len = 0usize;
+                while *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr, len);
+                let out = String::from_utf16_lossy(slice);
+                GlobalUnlock(handle);
+                Some(out)
+            } else {
+                None
+            };
+            s
+        } else {
+            None
+        };
+        CloseClipboard();
+        result
+    }
 }
 
-/// Splits by character count; good enough for a two-line caption.
-fn wrap(text: &str, per_line: usize) -> Vec<String> {
-    let chars: Vec<char> = text.chars().collect();
-    chars
-        .chunks(per_line)
-        .map(|c| c.iter().collect::<String>())
-        .collect()
+#[cfg(not(windows))]
+fn read_windows_clipboard() -> Option<String> {
+    None
+}
+
+fn fit_contain(bounds: Rect, aspect: f32) -> Rect {
+    let mut size = Vec2::new(bounds.height() * aspect, bounds.height());
+    if size.x > bounds.width() {
+        size = Vec2::new(bounds.width(), bounds.width() / aspect);
+    }
+    Rect::from_center_size(bounds.center(), size)
+}
+
+fn pill_button(ui: &mut egui::Ui, label: &str) -> bool {
+    let font = FontId::proportional(12.5);
+    let g = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, Color32::WHITE);
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(g.size().x + 24.0, 28.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same(14),
+        if resp.hovered() {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 34)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 18)
+        },
+    );
+    ui.painter().galley(
+        Pos2::new(
+            rect.center().x - g.size().x * 0.5,
+            rect.center().y - g.size().y * 0.5,
+        ),
+        g,
+        Color32::WHITE,
+    );
+    resp.clicked()
+}
+
+fn shadow_text(
+    painter: &egui::Painter,
+    pos: Pos2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) {
+    painter.text(
+        pos + Vec2::new(0.0, 1.2),
+        Align2::LEFT_TOP,
+        text,
+        font.clone(),
+        Color32::from_black_alpha(155),
+    );
+    painter.text(pos, Align2::LEFT_TOP, text, font, color);
+}
+
+fn shadow_text_centered(
+    painter: &egui::Painter,
+    pos: Pos2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) {
+    painter.text(
+        pos + Vec2::new(0.0, 1.2),
+        Align2::CENTER_TOP,
+        text,
+        font.clone(),
+        Color32::from_black_alpha(155),
+    );
+    painter.text(pos, Align2::CENTER_TOP, text, font, color);
 }
 
 fn short_count(n: u64) -> String {
-    if n >= 10_000 {
+    if n >= 100_000_000 {
+        format!("{:.1}亿", n as f64 / 100_000_000.0)
+    } else if n >= 10_000 {
         format!("{:.1}万", n as f64 / 10_000.0)
     } else {
         n.to_string()
     }
 }
 
-/// egui ships no CJK glyphs; borrow the system's Microsoft YaHei.
+fn format_clock(secs: f64) -> String {
+    let total = secs.max(0.0).floor() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h:02}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+fn format_speed(sp: f64) -> String {
+    if (sp - sp.round()).abs() < 0.001 {
+        format!("{:.0}", sp)
+    } else if ((sp * 10.0) - (sp * 10.0).round()).abs() < 0.001 {
+        format!("{:.1}", sp)
+    } else {
+        format!("{:.2}", sp)
+    }
+}
+
+fn format_date(ts: i64) -> Option<String> {
+    if ts <= 0 {
+        return None;
+    }
+    let days = (ts + 8 * 3600).div_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+
+    let now_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let diff = (now_ts - ts).max(0);
+    if diff < 3600 {
+        Some(format!("{}分钟前", (diff / 60).max(1)))
+    } else if diff < 86_400 {
+        Some(format!("{}小时前", diff / 3600))
+    } else if diff < 86_400 * 7 {
+        Some(format!("{}天前", diff / 86_400))
+    } else {
+        let now_days = (now_ts + 8 * 3600).div_euclid(86_400);
+        let now_y = 1970 + now_days / 365;
+        if y == now_y {
+            Some(format!("{m}月{d}日"))
+        } else {
+            Some(format!("{y}年{m}月{d}日"))
+        }
+    }
+}
+
+fn author_color(name: &str) -> Color32 {
+    const PALETTE: &[Color32] = &[
+        Color32::from_rgb(0xe8, 0x48, 0x6b),
+        Color32::from_rgb(0x4a, 0x7c, 0xf6),
+        Color32::from_rgb(0x2d, 0xa8, 0x82),
+        Color32::from_rgb(0xe0, 0x82, 0x3d),
+        Color32::from_rgb(0x8b, 0x5c, 0xf6),
+        Color32::from_rgb(0x28, 0x9c, 0xc7),
+    ];
+    let hash = name
+        .bytes()
+        .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+    PALETTE[hash % PALETTE.len()]
+}
+
 fn install_chinese_font(ctx: &egui::Context) {
     let candidates = [
         "C:/Windows/Fonts/msyh.ttc",
@@ -408,22 +6918,139 @@ fn install_chinese_font(ctx: &egui::Context) {
         Arc::new(egui::FontData::from_owned(bytes)),
     );
     for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-        fonts.families.entry(family).or_default().push("cjk".to_owned());
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .insert(0, "cjk".to_owned());
     }
     ctx.set_fonts(fonts);
 }
 
+fn handle_window_resize(ctx: &egui::Context, rect: Rect) {
+    let (pos, pressed) = ctx.input(|i| {
+        (
+            i.pointer.hover_pos(),
+            i.pointer.button_pressed(egui::PointerButton::Primary),
+        )
+    });
+    let Some(p) = pos else {
+        return;
+    };
+    let edge = 5.0;
+    let left = p.x <= rect.left() + edge;
+    let right = p.x >= rect.right() - edge;
+    let top = p.y <= rect.top() + edge;
+    let bottom = p.y >= rect.bottom() - edge;
+
+    let (dir, cursor) = match (left, right, top, bottom) {
+        (true, _, true, _) => (
+            egui::ResizeDirection::NorthWest,
+            egui::CursorIcon::ResizeNwSe,
+        ),
+        (_, true, true, _) => (
+            egui::ResizeDirection::NorthEast,
+            egui::CursorIcon::ResizeNeSw,
+        ),
+        (true, _, _, true) => (
+            egui::ResizeDirection::SouthWest,
+            egui::CursorIcon::ResizeNeSw,
+        ),
+        (_, true, _, true) => (
+            egui::ResizeDirection::SouthEast,
+            egui::CursorIcon::ResizeNwSe,
+        ),
+        (true, _, _, _) => (
+            egui::ResizeDirection::West,
+            egui::CursorIcon::ResizeHorizontal,
+        ),
+        (_, true, _, _) => (
+            egui::ResizeDirection::East,
+            egui::CursorIcon::ResizeHorizontal,
+        ),
+        (_, _, true, _) => (
+            egui::ResizeDirection::North,
+            egui::CursorIcon::ResizeVertical,
+        ),
+        (_, _, _, true) => (
+            egui::ResizeDirection::South,
+            egui::CursorIcon::ResizeVertical,
+        ),
+        _ => return,
+    };
+
+    ctx.set_cursor_icon(cursor);
+    if pressed {
+        ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+    }
+}
+
+fn load_app_icon() -> Option<egui::IconData> {
+    let img = image::load_from_memory(APP_ICON_PNG).ok()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}
+
+fn load_brand_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let img = image::load_from_memory(APP_ICON_PNG).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &img);
+    Some(ctx.load_texture("medouyin_brand_icon", color, egui::TextureOptions::LINEAR))
+}
+
+fn install_crash_logger() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let log_path = std::env::var("APPDATA")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|a| std::path::PathBuf::from(a).join("douyin-egui").join("crash.log"))
+            .unwrap_or_else(|| std::path::PathBuf::from("medouyin-crash.log"));
+        if let Some(parent) = log_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let bt = std::backtrace::Backtrace::force_capture();
+        let entry = format!(
+            "=== MeDouyin Panic ({:?}) ===\n{}\nBacktrace:\n{}\n\n",
+            std::time::SystemTime::now(),
+            info,
+            bt
+        );
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            use std::io::Write;
+            let _ = f.write_all(entry.as_bytes());
+            let _ = f.flush();
+        }
+        default_hook(info);
+    }));
+}
+
 fn main() -> eframe::Result<()> {
+    install_crash_logger();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1180.0, 760.0])
+        .with_min_inner_size([520.0, 380.0])
+        .with_decorations(false)
+        .with_resizable(true)
+        .with_title("MeDouyin");
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([405.0, 720.0])
-            .with_min_inner_size([240.0, 320.0])
-            .with_title("douyin-gpui"),
+        viewport,
         ..Default::default()
     };
 
     eframe::run_native(
-        "douyin-gpui",
+        "MeDouyin",
         options,
         Box::new(|cc| Ok(Box::new(PlayerApp::new(cc)))),
     )

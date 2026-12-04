@@ -1,0 +1,409 @@
+//! Background video downloader targeting the user's Windows Downloads folder.
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+
+use crate::douyin::{FeedItem, UA};
+
+#[derive(Clone, Copy, Debug)]
+pub struct DownloadProgress {
+    pub received: u64,
+    pub total: u64,
+}
+
+pub enum DownloadEvent {
+    Done {
+        path: PathBuf,
+        quality: String,
+    },
+    Err {
+        err: String,
+    },
+}
+
+enum WorkerMsg {
+    Progress { id: String, received: u64, total: u64 },
+    Done { id: String, path: PathBuf, quality: String },
+    Err { id: String, err: String },
+}
+
+pub struct DownloadManager {
+    tx: Sender<WorkerMsg>,
+    rx: Receiver<WorkerMsg>,
+    active: HashMap<String, DownloadProgress>,
+    saved_by_id: HashMap<String, PathBuf>,
+    last_saved: Option<PathBuf>,
+}
+
+impl Default for DownloadManager {
+    fn default() -> Self {
+        let (tx, rx) = channel();
+        Self {
+            tx,
+            rx,
+            active: HashMap::new(),
+            saved_by_id: HashMap::new(),
+            last_saved: None,
+        }
+    }
+}
+
+impl DownloadManager {
+    pub fn active_progress(&self, id: &str) -> Option<DownloadProgress> {
+        self.active.get(id).copied()
+    }
+
+    pub fn is_saved(&self, id: &str) -> bool {
+        self.saved_by_id.contains_key(id)
+    }
+
+    pub fn saved_path(&self, id: &str) -> Option<&Path> {
+        self.saved_by_id
+            .get(id)
+            .map(PathBuf::as_path)
+            .or(self.last_saved.as_deref())
+    }
+
+    /// Starts downloading `item` in a background thread into the system Downloads folder.
+    /// Returns the chosen quality label on launch, or a short status message if already downloading.
+    pub fn start(
+        &mut self,
+        item: &FeedItem,
+        quality_pref: &str,
+        ctx: egui::Context,
+    ) -> Result<String, String> {
+        let key = if !item.id.is_empty() {
+            item.id.clone()
+        } else {
+            item.play_url.clone()
+        };
+        if self.active.contains_key(&key) {
+            return Err("该视频正在下载中…".into());
+        }
+
+        let (url, quality) = select_download_url(item, quality_pref);
+        if url.is_empty() {
+            return Err("当前视频没有可用的下载地址".into());
+        }
+
+        let dir = downloads_dir();
+        let target = build_unique_path(&dir, &item.author, &item.desc, &item.id);
+        let url = url.to_owned();
+        let quality = quality.to_owned();
+        let quality_ret = quality.clone();
+        let tx = self.tx.clone();
+
+        self.active.insert(
+            key.clone(),
+            DownloadProgress {
+                received: 0,
+                total: 0,
+            },
+        );
+
+        std::thread::spawn(move || {
+            let res = download_to_file(&url, &target, |received, total| {
+                let _ = tx.send(WorkerMsg::Progress {
+                    id: key.clone(),
+                    received,
+                    total,
+                });
+                ctx.request_repaint();
+            });
+            match res {
+                Ok(()) => {
+                    let _ = tx.send(WorkerMsg::Done {
+                        id: key,
+                        path: target,
+                        quality,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(WorkerMsg::Err { id: key, err });
+                }
+            }
+            ctx.request_repaint();
+        });
+
+        Ok(quality_ret)
+    }
+
+    pub fn poll(&mut self) -> Vec<DownloadEvent> {
+        let mut events = Vec::new();
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                WorkerMsg::Progress { id, received, total } => {
+                    if let Some(p) = self.active.get_mut(&id) {
+                        p.received = received;
+                        p.total = total;
+                    }
+                }
+                WorkerMsg::Done { id, path, quality } => {
+                    self.active.remove(&id);
+                    self.saved_by_id.insert(id, path.clone());
+                    self.last_saved = Some(path.clone());
+                    events.push(DownloadEvent::Done { path, quality });
+                }
+                WorkerMsg::Err { id, err } => {
+                    self.active.remove(&id);
+                    events.push(DownloadEvent::Err { err });
+                }
+            }
+        }
+        events
+    }
+}
+
+pub fn select_download_url<'a>(item: &'a FeedItem, quality_pref: &str) -> (&'a str, &'a str) {
+    if !quality_pref.is_empty() && quality_pref != "智能" {
+        return item.resolve_url(quality_pref);
+    }
+    if let Some(best) = item.qualities.first() {
+        return (&best.url, &best.name);
+    }
+    (&item.play_url, "原画")
+}
+
+fn download_to_file(
+    url: &str,
+    target: &Path,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<(), String> {
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("无法创建下载目录：{e}"))?;
+    }
+
+    let client = reqwest::blocking::Client::builder()
+        .user_agent(UA)
+        .connect_timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(600))
+        .build()
+        .map_err(|e| format!("网络初始化失败：{e}"))?;
+
+    let mut resp = client
+        .get(url)
+        .header("Referer", "https://www.douyin.com/")
+        .send()
+        .map_err(|e| format!("请求失败：{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("服务器返回 HTTP {}", resp.status().as_u16()));
+    }
+
+    let total = resp.content_length().unwrap_or(0);
+    let part_path = target.with_extension("mp4.part");
+    let mut file = std::fs::File::create(&part_path)
+        .map_err(|e| format!("无法写入文件：{e}"))?;
+
+    let mut buf = [0u8; 64 * 1024];
+    let mut received = 0u64;
+    let mut last_report = Instant::now();
+    on_progress(0, total);
+
+    loop {
+        let n = match resp.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                drop(file);
+                let _ = std::fs::remove_file(&part_path);
+                return Err(format!("下载中断：{e}"));
+            }
+        };
+        if let Err(e) = file.write_all(&buf[..n]) {
+            drop(file);
+            let _ = std::fs::remove_file(&part_path);
+            return Err(format!("写入磁盘失败：{e}"));
+        }
+        received += n as u64;
+        if last_report.elapsed() >= Duration::from_millis(80) {
+            on_progress(received, total);
+            last_report = Instant::now();
+        }
+    }
+
+    if let Err(e) = file.flush() {
+        drop(file);
+        let _ = std::fs::remove_file(&part_path);
+        return Err(format!("刷新文件失败：{e}"));
+    }
+    drop(file);
+
+    if received == 0 {
+        let _ = std::fs::remove_file(&part_path);
+        return Err("下载内容为空".into());
+    }
+
+    std::fs::rename(&part_path, target).map_err(|e| {
+        let _ = std::fs::remove_file(&part_path);
+        format!("保存文件失败：{e}")
+    })?;
+    on_progress(received, total.max(received));
+    Ok(())
+}
+
+/// Resolves the user's system Downloads folder (respecting Windows Known Folder redirection).
+pub fn downloads_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(p) = windows_known_downloads_dir() {
+        return p;
+    }
+    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        if !home.trim().is_empty() {
+            return PathBuf::from(home).join("Downloads");
+        }
+    }
+    PathBuf::from("Downloads")
+}
+
+#[cfg(windows)]
+fn windows_known_downloads_dir() -> Option<PathBuf> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStringExt;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    // FOLDERID_Downloads: {374DE290-123F-4565-9164-39C4925E467B}
+    const FOLDERID_DOWNLOADS: Guid = Guid {
+        data1: 0x374DE290,
+        data2: 0x123F,
+        data3: 0x4565,
+        data4: [0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B],
+    };
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHGetKnownFolderPath(
+            rfid: *const Guid,
+            dw_flags: u32,
+            h_token: *mut c_void,
+            ppsz_path: *mut *mut u16,
+        ) -> i32;
+    }
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoTaskMemFree(pv: *mut c_void);
+    }
+
+    unsafe {
+        let mut raw: *mut u16 = std::ptr::null_mut();
+        let hr = SHGetKnownFolderPath(&FOLDERID_DOWNLOADS, 0, std::ptr::null_mut(), &mut raw);
+        if hr != 0 || raw.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while *raw.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(raw, len);
+        let os = std::ffi::OsString::from_wide(slice);
+        CoTaskMemFree(raw as *mut c_void);
+        if os.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(os))
+        }
+    }
+}
+
+/// Opens Windows Explorer selecting `file` if it exists, otherwise opens the Downloads folder.
+pub fn open_in_explorer(file: Option<&Path>) {
+    #[cfg(windows)]
+    {
+        if let Some(p) = file {
+            if p.exists() {
+                let _ = std::process::Command::new("explorer.exe")
+                    .arg(format!("/select,{}", p.display()))
+                    .spawn();
+                return;
+            }
+        }
+        let dir = downloads_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = file;
+    }
+}
+
+pub fn sanitize_filename_part(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut last_space = true;
+    for ch in raw.chars() {
+        if out.chars().count() >= max_chars {
+            break;
+        }
+        let mapped = match ch {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '\r' | '\n' | '\t' => ' ',
+            c if c.is_control() => continue,
+            c => c,
+        };
+        if mapped == ' ' {
+            if !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+        } else {
+            out.push(mapped);
+            last_space = false;
+        }
+    }
+    out.trim().trim_end_matches('.').to_owned()
+}
+
+pub fn build_unique_path(dir: &Path, author: &str, desc: &str, id: &str) -> PathBuf {
+    let a = sanitize_filename_part(author, 20);
+    let d = sanitize_filename_part(desc, 28);
+    let id_clean = sanitize_filename_part(id, 24);
+
+    let mut base = match (a.is_empty(), d.is_empty()) {
+        (false, false) => format!("{a} - {d}"),
+        (false, true) => a,
+        (true, false) => d,
+        (true, true) => "MeDouyin".to_owned(),
+    };
+    if !id_clean.is_empty() {
+        base.push('_');
+        base.push_str(&id_clean);
+    }
+
+    let first = dir.join(format!("{base}.mp4"));
+    if !first.exists() {
+        return first;
+    }
+    for n in 2..=999 {
+        let candidate = dir.join(format!("{base} ({n}).mp4"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!("{base}_{}.mp4", fastrand::u32(..)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_and_filename_shape() {
+        assert_eq!(sanitize_filename_part("测试: /作者*?\n名.", 20), "测试 作者 名");
+        let dir = Path::new("C:\\nonexistent_medouyin_test_dir");
+        let p = build_unique_path(dir, "张三", "今天天气真好#生活", "7123456");
+        assert_eq!(
+            p.file_name().unwrap().to_str().unwrap(),
+            "张三 - 今天天气真好#生活_7123456.mp4"
+        );
+    }
+}
