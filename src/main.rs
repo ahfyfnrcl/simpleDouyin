@@ -2732,7 +2732,7 @@ impl PlayerApp {
     }
 
     /// Floating vertical navigation capsule on the left (matching MyDouyin's dock).
-    fn draw_dock(&mut self, ui: &mut egui::Ui, area: Rect) {
+    fn draw_dock(&mut self, ui: &mut egui::Ui, area: Rect) -> bool {
         let item_count = 7;
         let btn_size = 38.0;
         let gap = 6.0;
@@ -2740,18 +2740,28 @@ impl PlayerApp {
         let dock_h = pad_y * 2.0 + (item_count as f32) * btn_size + ((item_count - 1) as f32) * gap;
         let dock_rect = Rect::from_center_size(
             Pos2::new(area.center().x, area.center().y),
-            Vec2::new(DOCK_W, dock_h.min(area.height() - 16.0)),
+            Vec2::new(DOCK_W, dock_h.min((area.height() - 16.0).max(1.0))),
         );
 
         let painter = ui.painter().clone();
-        painter.rect_filled(dock_rect, CornerRadius::same(16), ui_icons::DOCK_BG);
+        let immersive = !self.mode.is_grid();
+        painter.rect_filled(dock_rect, CornerRadius::same(16), if immersive {
+            Color32::from_black_alpha(70)
+        } else { ui_icons::DOCK_BG });
         painter.rect_stroke(
             dock_rect,
             CornerRadius::same(16),
-            Stroke::new(1.0, ui_icons::DOCK_BORDER),
+            Stroke::new(1.0, if immersive { Color32::from_white_alpha(18) } else { ui_icons::DOCK_BORDER }),
             egui::StrokeKind::Inside,
         );
 
+        // Consume the entire floating capsule, including gaps between buttons,
+        // so clicks here never also toggle the underlying video.
+        let dock_response = ui.interact(
+            dock_rect, ui.make_persistent_id("dock_surface"), Sense::click(),
+        );
+        let pointer_in_dock = ui.ctx().input(|i| i.pointer.interact_pos()
+            .is_some_and(|pos| dock_rect.contains(pos)));
         let mut y = dock_rect.top() + pad_y;
         let cx = dock_rect.center().x;
 
@@ -2927,6 +2937,7 @@ impl PlayerApp {
                 "已恢复视频画面"
             });
         }
+        pointer_in_dock || dock_response.clicked()
     }
 
     /// Guest-mode UP 主主页 (profile header + responsive works grid).
@@ -5139,6 +5150,13 @@ impl PlayerApp {
         } else {
             (None, None, None, None)
         };
+
+        if !edge_to_edge && ui.max_rect().width() >= 580.0 {
+            let dock_area = floating_dock_area(stage);
+            if self.draw_dock(ui, dock_area) {
+                overlay_clicked = true;
+            }
+        }
 
         if let Some((sec_uid, name, avatar)) = open_author_req {
             self.open_author_page(sec_uid, name, avatar);
@@ -7720,6 +7738,18 @@ mod emoji_tests {
     }
 
     #[test]
+    fn floating_navigation_stays_at_window_left_for_any_video_aspect() {
+        let stage = Rect::from_min_size(Pos2::new(12.0, 52.0), Vec2::new(1000.0, 650.0));
+        let dock = floating_dock_area(stage);
+        assert_eq!(dock.left(), stage.left() + 2.0);
+        assert_eq!(dock.width(), DOCK_W);
+        assert_eq!(dock.top(), stage.top());
+        assert_eq!(dock.bottom(), stage.bottom());
+        let portrait_video = fit_contain(stage, 9.0 / 16.0);
+        assert!(dock.right() < portrait_video.left());
+    }
+
+    #[test]
     fn page_fullscreen_drag_strip_excludes_resize_edges_and_system_fullscreen() {
         let stage = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0));
         let drag = page_fullscreen_drag_rect(stage, true, false).unwrap();
@@ -7928,7 +7958,9 @@ impl eframe::App for PlayerApp {
             self.draw_top_bar(ui, top_rect);
         }
 
-        let show_dock = !edge_to_edge && full_rect.width() >= 580.0;
+        // Grid views keep their outside navigation. In playback the dock is
+        // painted over the video, without reserving a separate black column.
+        let show_dock = !edge_to_edge && full_rect.width() >= 580.0 && self.mode.is_grid();
         let stage_left = if show_dock {
             let dock_area = Rect::from_min_max(
                 Pos2::new(full_rect.left() + 14.0, content_top),
@@ -8070,6 +8102,16 @@ fn read_windows_clipboard() -> Option<String> {
 #[cfg(not(windows))]
 fn read_windows_clipboard() -> Option<String> {
     None
+}
+
+/// Anchor navigation to the stage/window edge, independent of video aspect.
+/// The stage itself still spans the full width; this reserves no extra column.
+fn floating_dock_area(stage: Rect) -> Rect {
+    let left = stage.left() + 2.0;
+    Rect::from_min_max(
+        Pos2::new(left, stage.top()),
+        Pos2::new(left + DOCK_W, stage.bottom()),
+    )
 }
 
 /// Reserve an invisible title strip only for page fullscreen. Leave the outer
