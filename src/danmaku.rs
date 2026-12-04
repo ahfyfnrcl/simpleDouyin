@@ -14,11 +14,8 @@ pub const WINDOW_MS: u64 = 32_000;
 const BASE_FLIGHT_SECS: f32 = 8.5;
 const LANE_GAP_X: f32 = 34.0;
 const DEDUP_WINDOW_MS: u64 = 6_000;
-/// Cap danmaku-driven redraws to ~48Hz (exact 144/3 divisor on 144Hz panels).
-/// Using a non-zero delay avoids egui's `outstanding = 1` double-repaint and
-/// prevents 120/144Hz monitors from compositing the full video stage every refresh,
-/// while 60fps videos naturally drive danmaku at 60fps with zero extra frames.
-const DANMAKU_FRAME_INTERVAL: Duration = Duration::from_millis(21);
+/// Default danmaku refresh cap: 48fps (exact 144/3 divisor on 144Hz panels, smooth and light).
+pub const DEFAULT_DANMAKU_FPS: u32 = 48;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -29,6 +26,8 @@ pub struct DanmakuSettings {
     pub speed: f32,
     pub area_ratio: f32,
     pub dedup: bool,
+    /// Target danmaku repaint cap in Hz (`0` = native monitor refresh rate).
+    pub fps: u32,
 }
 
 impl Default for DanmakuSettings {
@@ -40,6 +39,7 @@ impl Default for DanmakuSettings {
             speed: 1.0,
             area_ratio: 0.50,
             dedup: true,
+            fps: DEFAULT_DANMAKU_FPS,
         }
     }
 }
@@ -50,10 +50,25 @@ impl DanmakuSettings {
         self.font_size = self.font_size.clamp(14.0, 28.0);
         self.speed = self.speed.clamp(0.6, 1.8);
         self.area_ratio = self.area_ratio.clamp(0.25, 1.0);
+        if self.fps != 0 {
+            self.fps = self.fps.clamp(24, 144);
+        }
     }
 
     pub fn flight_secs(&self) -> f32 {
         (BASE_FLIGHT_SECS / self.speed.clamp(0.6, 1.8)).clamp(4.0, 15.0)
+    }
+
+    /// Delay passed to `ctx.request_repaint_after`. Always non-zero so egui
+    /// schedules a single pass instead of setting `outstanding = 1`.
+    pub fn frame_interval(&self) -> Duration {
+        match self.fps {
+            0 => Duration::from_nanos(1),
+            fps => {
+                let hz = fps.clamp(24, 144) as u64;
+                Duration::from_micros((1_000_000 / hz).max(1))
+            }
+        }
     }
 }
 
@@ -358,7 +373,7 @@ impl DanmakuOverlay {
         }
 
         if any_visible && !paused {
-            ctx.request_repaint_after(DANMAKU_FRAME_INTERVAL);
+            ctx.request_repaint_after(settings.frame_interval());
         }
         any_visible
     }
@@ -483,5 +498,25 @@ mod tests {
         assert_eq!(w2, vec![(32_000, 64_000)]);
         // Disabled -> fetches nothing
         assert!(dm.next_windows_to_fetch(50.0, 90.0, false).is_empty());
+    }
+
+    #[test]
+    fn danmaku_fps_clamp_and_intervals() {
+        let mut s = DanmakuSettings::default();
+        assert_eq!(s.fps, 48);
+        assert_eq!(s.frame_interval(), Duration::from_micros(20_833));
+
+        s.fps = 0;
+        s.clamp();
+        assert_eq!(s.fps, 0);
+        assert_eq!(s.frame_interval(), Duration::from_nanos(1));
+
+        s.fps = 10;
+        s.clamp();
+        assert_eq!(s.fps, 24);
+
+        s.fps = 240;
+        s.clamp();
+        assert_eq!(s.fps, 144);
     }
 }
