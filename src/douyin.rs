@@ -108,6 +108,7 @@ fn quality_rank(name: &str) -> u8 {
 #[derive(Clone, Debug, Default)]
 pub struct AuthorProfile {
     pub sec_uid: String,
+    pub uid: String,
     pub nickname: String,
     pub avatar: String,
     pub signature: String,
@@ -116,8 +117,28 @@ pub struct AuthorProfile {
     pub liked: u64,
     pub works: u64,
     pub favoriting_count: u64,
+    pub show_favorite_list: bool,
+    pub public_collects_count: u64,
     pub handle: String,
     pub place: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JumpTarget {
+    ShortLink(String),
+    VideoId { id: String, from_url: bool },
+    AuthorSecUid(String),
+    UserQuery(String),
+}
+
+#[derive(Clone, Debug)]
+pub enum JumpOutcome {
+    Video(FeedItem),
+    Author(AuthorProfile),
+    UserCandidates {
+        query: String,
+        users: Vec<AuthorProfile>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -139,6 +160,7 @@ pub struct CommentItem {
     #[allow(dead_code)]
     pub id: String,
     pub author: String,
+    pub author_sec_uid: String,
     pub avatar: String,
     pub text: String,
     pub pics: Vec<CommentPic>,
@@ -623,7 +645,7 @@ impl Client {
         let parsed: AuthorPostsResponse = serde_json::from_str(&text)
             .map_err(|e| format!("liked json: {e}: {}", truncate(&text, 200)))?;
         if parsed.status_code != 0 {
-            return Err(format!("我的喜欢加载失败（status_code={}）", parsed.status_code));
+            return Err(format!("喜欢列表加载失败（status_code={}）", parsed.status_code));
         }
         let items = parsed
             .aweme_list
@@ -760,6 +782,361 @@ impl Client {
         }
         Ok(map)
     }
+
+    /// Resolves a `v.douyin.com` short share link by following HTTP 3xx `Location`
+    /// headers without downloading the final destination page.
+    pub fn resolve_short_link(&self, raw_url: &str) -> Result<String, String> {
+        let no_redirect = reqwest::blocking::Client::builder()
+            .user_agent(UA)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(8))
+            .build()
+            .map_err(|e| format!("短链客户端初始化失败：{e}"))?;
+
+        let mut current = raw_url.trim().to_owned();
+        for _ in 0..5 {
+            let resp = no_redirect
+                .get(&current)
+                .send()
+                .map_err(|e| format!("短链解析失败：{e}"))?;
+            let status = resp.status();
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .unwrap_or("");
+            if !status.is_redirection() || loc.is_empty() {
+                return Ok(current);
+            }
+            let next = resolve_relative_url(&current, loc);
+            current = next;
+            if !is_short_link_url(&current) {
+                return Ok(current);
+            }
+        }
+        Ok(current)
+    }
+
+    /// Fetches a single video by its `aweme_id` (`GET /aweme/v1/web/aweme/detail/`).
+    pub fn video_detail(&self, aweme_id: &str) -> Result<FeedItem, String> {
+        let extra = format!("aweme_id={}", urlencode_component(aweme_id));
+        let text = self.get_signed("/aweme/v1/web/aweme/detail/", &extra, "video_detail")?;
+        let parsed: VideoDetailResponse = serde_json::from_str(&text)
+            .map_err(|e| format!("视频详情解析失败：{e}: {}", truncate(&text, 200)))?;
+        if parsed.status_code != 0 {
+            return Err(format!("视频详情加载失败（status_code={}）", parsed.status_code));
+        }
+        let aweme = parsed
+            .aweme_detail
+            .ok_or_else(|| format!("未找到视频 {aweme_id}（可能已删除或设为私密）"))?;
+        if aweme.cell_room.is_some() || aweme.aweme_type == 101 {
+            return Err("该链接指向直播间，当前暂不支持播放直播".into());
+        }
+        if aweme.aweme_type == 68 && aweme.images.as_ref().is_some_and(|v| !v.is_empty()) {
+            return Err("该链接是图文作品，当前暂不支持图文播放".into());
+        }
+        aweme
+            .into_item()
+            .ok_or_else(|| format!("视频 {aweme_id} 缺少可播放地址"))
+    }
+
+    /// Searches Douyin user accounts by 抖音号 / user ID / nickname
+    /// (`GET /aweme/v1/web/discover/search/`).
+    pub fn search_users(&self, keyword: &str) -> Result<Vec<AuthorProfile>, String> {
+        let extra = format!(
+            "search_channel=aweme_user_web&search_source=normal_search&query_correct_type=1&is_filter_search=0&from_group_id=&offset=0&count=10&keyword={}",
+            urlencode_component(keyword)
+        );
+        let text = self.get_signed("/aweme/v1/web/discover/search/", &extra, "search_users")?;
+        let parsed: UserSearchResponse = serde_json::from_str(&text)
+            .map_err(|e| format!("用户搜索解析失败：{e}: {}", truncate(&text, 200)))?;
+        if parsed.status_code == 2483 {
+            return Err(
+                "按抖音号/昵称查找需要先导入登录 Cookie（或直接粘贴用户主页链接 / sec_uid）"
+                    .into(),
+            );
+        }
+        if parsed.status_code != 0 {
+            return Err(format!("用户查找失败（status_code={}）", parsed.status_code));
+        }
+        if parsed
+            .search_nil_info
+            .as_ref()
+            .and_then(|s| s.search_nil_type.as_deref())
+            == Some("verify_check")
+        {
+            return Err("搜索触发人机验证，请先在浏览器打开 douyin.com 过一下验证码后重试".into());
+        }
+        let mut out = Vec::new();
+        for entry in parsed.user_list.unwrap_or_default() {
+            if let Some(u) = entry.user_info {
+                let p = raw_profile_to_author(u, "");
+                if !p.sec_uid.is_empty() {
+                    out.push(p);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Resolves a pasted share text / link / video ID / `sec_uid` / 抖音号 into a video,
+    /// direct author profile, or list of candidate users to pick from.
+    pub fn resolve_jump(&self, raw: &str) -> Result<JumpOutcome, String> {
+        let mut target = parse_jump_input(raw)?;
+        if let JumpTarget::ShortLink(short_url) = target {
+            let expanded = self.resolve_short_link(&short_url)?;
+            if is_short_link_url(&expanded) {
+                return Err("短链接未跳转到有效抖音页面，请确认链接完整有效".into());
+            }
+            target = parse_jump_input(&expanded)?;
+        }
+
+        match target {
+            JumpTarget::ShortLink(_) => {
+                Err("短链接解析失败，请直接复制浏览器地址栏链接重试".into())
+            }
+            JumpTarget::VideoId { id, from_url } => match self.video_detail(&id) {
+                Ok(item) => Ok(JumpOutcome::Video(item)),
+                Err(video_err) if !from_url => {
+                    // Bare 18-20 digit input might be a numeric user ID; try user search as fallback.
+                    if let Ok(users) = self.search_users(&id) {
+                        if let Some(exact) = find_exact_user_match(&users, &id) {
+                            return Ok(JumpOutcome::Author(exact));
+                        }
+                        if !users.is_empty() {
+                            return Ok(JumpOutcome::UserCandidates { query: id, users });
+                        }
+                    }
+                    Err(video_err)
+                }
+                Err(e) => Err(e),
+            },
+            JumpTarget::AuthorSecUid(sec_uid) => {
+                let profile = self.author_profile(&sec_uid)?;
+                Ok(JumpOutcome::Author(profile))
+            }
+            JumpTarget::UserQuery(query) => {
+                let users = self.search_users(&query)?;
+                if users.is_empty() {
+                    return Err(format!("未找到与「{query}」匹配的抖音用户"));
+                }
+                if let Some(exact) = find_exact_user_match(&users, &query) {
+                    return Ok(JumpOutcome::Author(exact));
+                }
+                if users.len() == 1 {
+                    return Ok(JumpOutcome::Author(users.into_iter().next().unwrap()));
+                }
+                Ok(JumpOutcome::UserCandidates { query, users })
+            }
+        }
+    }
+}
+
+fn find_exact_user_match(users: &[AuthorProfile], query: &str) -> Option<AuthorProfile> {
+    let q = query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    users
+        .iter()
+        .find(|u| {
+            (!u.handle.is_empty() && u.handle.eq_ignore_ascii_case(q))
+                || (!u.uid.is_empty() && u.uid == q)
+                || (!u.sec_uid.is_empty() && u.sec_uid == q)
+        })
+        .cloned()
+}
+
+/// Extracts and classifies a Douyin share link, share copy text, video ID, `sec_uid`,
+/// or user ID / 抖音号 / nickname.
+pub fn parse_jump_input(raw: &str) -> Result<JumpTarget, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请输入抖音分享链接、视频 ID、sec_uid 或抖音号".into());
+    }
+
+    if let Some(url) = extract_url_candidate(trimmed) {
+        return parse_douyin_url(&url);
+    }
+
+    // Strip common prefixes like "@", "抖音号：", "ID:"
+    let mut token = trimmed;
+    for prefix in ["抖音号：", "抖音号:", "用户ID：", "用户ID:", "uid:", "UID:", "@"] {
+        if let Some(rest) = token.strip_prefix(prefix) {
+            token = rest.trim();
+            break;
+        }
+    }
+    if token.is_empty() {
+        return Err("请输入有效的链接、sec_uid 或抖音号".into());
+    }
+
+    // Direct sec_uid (e.g. MS4wLjABAAAA...)
+    if token.starts_with("MS4wLjABAAAA")
+        && token.len() >= 20
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Ok(JumpTarget::AuthorSecUid(token.to_owned()));
+    }
+
+    // Pure numeric aweme_id (Douyin video IDs are 18-20 digits)
+    if (18..=20).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(JumpTarget::VideoId {
+            id: token.to_owned(),
+            from_url: false,
+        });
+    }
+
+    Ok(JumpTarget::UserQuery(token.to_owned()))
+}
+
+fn extract_url_candidate(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let (start, needs_scheme) = if let Some(i) = lower.find("https://") {
+        (i, false)
+    } else if let Some(i) = lower.find("http://") {
+        (i, false)
+    } else if let Some(i) = lower.find("v.douyin.com/") {
+        (i, true)
+    } else if let Some(i) = lower.find("www.douyin.com/") {
+        (i, true)
+    } else if let Some(i) = lower.find("douyin.com/") {
+        (i, true)
+    } else if let Some(i) = lower.find("www.iesdouyin.com/") {
+        (i, true)
+    } else {
+        return None;
+    };
+
+    let slice = &text[start..];
+    let end = slice
+        .char_indices()
+        .find(|(_, c)| {
+            c.is_whitespace()
+                || !c.is_ascii()
+                || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}' | ',' | ';')
+        })
+        .map(|(idx, _)| idx)
+        .unwrap_or(slice.len());
+    let raw_url = slice[..end].trim_end_matches('.');
+    if raw_url.is_empty() {
+        return None;
+    }
+    if needs_scheme {
+        Some(format!("https://{raw_url}"))
+    } else {
+        Some(raw_url.to_owned())
+    }
+}
+
+fn split_url_host_and_rest(url: &str) -> Option<(String, &str)> {
+    let after_scheme = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let host_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let host_port = &after_scheme[..host_end];
+    let host = host_port.split(':').next()?.to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    Some((host, &after_scheme[host_end..]))
+}
+
+fn is_short_link_url(url: &str) -> bool {
+    split_url_host_and_rest(url)
+        .map(|(h, _)| h == "v.douyin.com")
+        .unwrap_or(false)
+}
+
+fn resolve_relative_url(base: &str, location: &str) -> String {
+    if location.starts_with("http://") || location.starts_with("https://") {
+        return location.to_owned();
+    }
+    if location.starts_with("//") {
+        return format!("https:{location}");
+    }
+    if let Some((host, _)) = split_url_host_and_rest(base) {
+        let scheme = if base.starts_with("http://") {
+            "http"
+        } else {
+            "https"
+        };
+        if location.starts_with('/') {
+            return format!("{scheme}://{host}{location}");
+        }
+        return format!("{scheme}://{host}/{location}");
+    }
+    location.to_owned()
+}
+
+fn parse_douyin_url(url: &str) -> Result<JumpTarget, String> {
+    let (host, rest) = split_url_host_and_rest(url)
+        .ok_or_else(|| "无法解析该链接，请检查链接格式".to_string())?;
+    if host == "v.douyin.com" {
+        return Ok(JumpTarget::ShortLink(url.to_owned()));
+    }
+    let is_douyin = host == "douyin.com"
+        || host.ends_with(".douyin.com")
+        || host == "iesdouyin.com"
+        || host.ends_with(".iesdouyin.com");
+    if !is_douyin {
+        return Err("目前仅支持抖音链接（douyin.com / v.douyin.com / iesdouyin.com）".into());
+    }
+
+    let (path, query) = match rest.split_once('?') {
+        Some((p, q)) => (p, q.split('#').next().unwrap_or("")),
+        None => (rest.split('#').next().unwrap_or(""), ""),
+    };
+
+    // Check video / note path segments
+    for marker in ["/share/video/", "/share/note/", "/video/", "/note/"] {
+        if let Some(idx) = path.find(marker) {
+            let after = &path[idx + marker.len()..];
+            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if digits.len() >= 6 {
+                return Ok(JumpTarget::VideoId {
+                    id: digits,
+                    from_url: true,
+                });
+            }
+        }
+    }
+
+    // Check modal_id query parameter (e.g. /discover?modal_id=7441...)
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "modal_id" {
+                let digits: String = v.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if digits.len() >= 6 {
+                    return Ok(JumpTarget::VideoId {
+                        id: digits,
+                        from_url: true,
+                    });
+                }
+            }
+        }
+    }
+
+    // Check user profile path segments
+    for marker in ["/share/user/", "/user/"] {
+        if let Some(idx) = path.find(marker) {
+            let after = &path[idx + marker.len()..];
+            let seg: String = after
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                .collect();
+            if !seg.is_empty() && seg != "self" {
+                return Ok(JumpTarget::AuthorSecUid(seg));
+            }
+        }
+    }
+
+    Err("暂不支持该抖音链接（请提供视频链接、用户主页链接或 v.douyin.com 分享短链）".into())
 }
 
 fn raw_profile_to_author(u: RawProfile, fallback_sec_uid: &str) -> AuthorProfile {
@@ -770,6 +1147,7 @@ fn raw_profile_to_author(u: RawProfile, fallback_sec_uid: &str) -> AuthorProfile
         .unwrap_or_default();
     AuthorProfile {
         sec_uid: u.sec_uid.unwrap_or_else(|| fallback_sec_uid.to_string()),
+        uid: u.uid.unwrap_or_default(),
         nickname: u.nickname.unwrap_or_default(),
         avatar: best_image_url(u.avatar_thumb.as_ref()),
         signature: u.signature.unwrap_or_default(),
@@ -778,9 +1156,36 @@ fn raw_profile_to_author(u: RawProfile, fallback_sec_uid: &str) -> AuthorProfile
         liked: u.total_favorited,
         works: u.aweme_count,
         favoriting_count: u.favoriting_count,
+        show_favorite_list: u.show_favorite_list,
+        public_collects_count: u.public_collects_count,
         handle,
         place: u.ip_location.unwrap_or_default(),
     }
+}
+
+#[derive(Deserialize)]
+struct VideoDetailResponse {
+    #[serde(default)]
+    status_code: i32,
+    aweme_detail: Option<Aweme>,
+}
+
+#[derive(Deserialize)]
+struct SearchNilInfo {
+    search_nil_type: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawSearchUserEntry {
+    user_info: Option<RawProfile>,
+}
+
+#[derive(Deserialize)]
+struct UserSearchResponse {
+    #[serde(default)]
+    status_code: i32,
+    user_list: Option<Vec<RawSearchUserEntry>>,
+    search_nil_info: Option<SearchNilInfo>,
 }
 
 #[derive(Deserialize)]
@@ -798,6 +1203,7 @@ struct ProfileResponse {
 #[derive(Deserialize)]
 struct RawProfile {
     sec_uid: Option<String>,
+    uid: Option<String>,
     nickname: Option<String>,
     avatar_thumb: Option<Addr>,
     signature: Option<String>,
@@ -811,6 +1217,10 @@ struct RawProfile {
     aweme_count: u64,
     #[serde(default)]
     favoriting_count: u64,
+    #[serde(default)]
+    show_favorite_list: bool,
+    #[serde(default)]
+    public_collects_count: u64,
     unique_id: Option<String>,
     short_id: Option<String>,
     ip_location: Option<String>,
@@ -883,14 +1293,15 @@ struct RawComment {
 
 impl RawComment {
     fn into_item(self) -> CommentItem {
-        let (author, avatar) = match self.user {
+        let (author, author_sec_uid, avatar) = match self.user {
             Some(u) => (
                 u.nickname
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "抖音用户".into()),
+                u.sec_uid.unwrap_or_default(),
                 best_image_url(u.avatar_thumb.as_ref()),
             ),
-            None => ("抖音用户".into(), String::new()),
+            None => ("抖音用户".into(), String::new(), String::new()),
         };
 
         let mut pics = Vec::new();
@@ -927,6 +1338,7 @@ impl RawComment {
         CommentItem {
             id: self.cid.unwrap_or_default(),
             author,
+            author_sec_uid,
             avatar,
             text: self.text.unwrap_or_default(),
             pics,
@@ -941,6 +1353,7 @@ impl RawComment {
 #[derive(Deserialize)]
 struct CommentUser {
     nickname: Option<String>,
+    sec_uid: Option<String>,
     avatar_thumb: Option<Addr>,
 }
 
@@ -1390,7 +1803,7 @@ mod tests {
             r#"{
                 "cid": "c1",
                 "text": "哈哈[微笑]",
-                "user": {"nickname": "测试"},
+                "user": {"nickname": "测试", "sec_uid": "MS4wLjABAAAA_test_user"},
                 "image_list": [
                     {"medium_url": {"url_list": ["https://a/m1.webp"]}, "origin_url": {"url_list": ["https://a/o1.jpg"]}},
                     {"medium_url": {"url_list": []}}
@@ -1403,6 +1816,7 @@ mod tests {
         )
         .unwrap();
         let cm = raw.into_item();
+        assert_eq!(cm.author_sec_uid, "MS4wLjABAAAA_test_user");
         assert_eq!(cm.pics.len(), 2);
         assert_eq!(
             cm.pics[0],
@@ -1420,6 +1834,55 @@ mod tests {
                 is_sticker: true,
             }
         );
+    }
+
+    #[test]
+    fn parse_jump_inputs() {
+        assert_eq!(
+            parse_jump_input("8.92 复制打开抖音，看看【某某的作品】 https://v.douyin.com/iRNBho6M/ 12/34").unwrap(),
+            JumpTarget::ShortLink("https://v.douyin.com/iRNBho6M/".into())
+        );
+        assert_eq!(
+            parse_jump_input("https://www.douyin.com/video/7441234567890123456").unwrap(),
+            JumpTarget::VideoId {
+                id: "7441234567890123456".into(),
+                from_url: true
+            }
+        );
+        assert_eq!(
+            parse_jump_input("https://www.iesdouyin.com/share/video/7441234567890123456/?region=CN").unwrap(),
+            JumpTarget::VideoId {
+                id: "7441234567890123456".into(),
+                from_url: true
+            }
+        );
+        assert_eq!(
+            parse_jump_input("https://www.douyin.com/discover?modal_id=7441234567890123456").unwrap(),
+            JumpTarget::VideoId {
+                id: "7441234567890123456".into(),
+                from_url: true
+            }
+        );
+        assert_eq!(
+            parse_jump_input("https://www.douyin.com/user/MS4wLjABAAAAx-y_z.1234567890?from_tab_name=main").unwrap(),
+            JumpTarget::AuthorSecUid("MS4wLjABAAAAx-y_z.1234567890".into())
+        );
+        assert_eq!(
+            parse_jump_input("MS4wLjABAAAAx-y_z.1234567890").unwrap(),
+            JumpTarget::AuthorSecUid("MS4wLjABAAAAx-y_z.1234567890".into())
+        );
+        assert_eq!(
+            parse_jump_input("7441234567890123456").unwrap(),
+            JumpTarget::VideoId {
+                id: "7441234567890123456".into(),
+                from_url: false
+            }
+        );
+        assert_eq!(
+            parse_jump_input("抖音号：douyin_123").unwrap(),
+            JumpTarget::UserQuery("douyin_123".into())
+        );
+        assert!(parse_jump_input("https://example.com/video/123456789").is_err());
     }
 
     #[test]

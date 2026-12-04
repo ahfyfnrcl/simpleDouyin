@@ -23,6 +23,7 @@
   - 弹幕窗口 `/aweme/v1/web/danmaku/get_v2/`（32 秒分段）
   - UP 主资料与作品 `/aweme/v1/web/user/profile/other/`、`/aweme/v1/web/aweme/post/`
   - 个人资料、我的喜欢、我的收藏（Cookie 登录态）：`profile/self/`、`aweme/favorite/`、`POST aweme/listcollection/`
+  - 链接直达与用户查找：`v.douyin.com` 短链无页面重定向解析、单条视频详情 `/aweme/v1/web/aweme/detail/`、用户搜索 `/aweme/v1/web/discover/search/`（`search_channel=aweme_user_web`）
   - 合集 `/aweme/v1/web/mix/aweme/`
   - 清晰度提取（`4K / 2K / 1080P / 720P / 540P / 智能`，跳过无音频的 `dash` 与 `adapt*`）与 `video.meta` EBU R128 响度元数据（LUFS / Peak）解析
 - `src/sign.rs`：SM3 哈希与抖音 `a_bogus` 签名实现。

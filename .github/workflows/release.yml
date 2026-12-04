@@ -120,6 +120,8 @@ jobs:
           Get-ChildItem $mpvDir | Select-Object Name, Length
 
       - name: Run unit tests
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
         run: cargo test --target x86_64-pc-windows-gnu
 
       - name: Build release binary
@@ -169,7 +171,9 @@ jobs:
             "- 清晰度切换（4K / 2K / 1080P / 720P / 540P / 智能，播放中无缝断点续播）",
             "- 实时滚屏弹幕 + 弹幕设置浮层（显示区域 / 透明度 / 字号 / 速度 / 刷屏合并）",
             "- EBU R128 响度元数据 + 动态均衡防炸耳",
-            "- 评论区官方行内小表情、表情包、配图与点击大图灯箱预览 + 合集选集连播",
+            "- 评论区官方行内小表情、表情包、配图与点击大图灯箱预览，点击评论者头像/昵称直达主页 + 合集选集连播",
+            "- 链接直达 / 查找用户（Ctrl+K）：支持粘贴抖音分享口令、v.douyin.com 短链、视频/用户主页链接、sec_uid、抖音号或昵称",
+            "- 用户主页支持切换「作品」与公开的「喜欢」列表（本人主页同时支持「收藏」）",
             "- 右侧栏一键无水印下载视频到本地「下载」文件夹（右键直接定位文件）"
           )
           $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
