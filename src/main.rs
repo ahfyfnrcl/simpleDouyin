@@ -29,6 +29,8 @@ enum FetchReq {
     Comments { aweme_id: String, cursor: i64 },
     AuthorProfile { sec_uid: String },
     AuthorPosts { sec_uid: String, max_cursor: i64 },
+    AuthorLikes { sec_uid: String, max_cursor: i64 },
+    AuthorCollects { sec_uid: String, cursor: i64 },
     LoginCookie { raw: String },
     Logout,
     LikedPosts { sec_uid: String, max_cursor: i64 },
@@ -41,6 +43,7 @@ enum FetchReq {
         end_ms: u64,
     },
     Emojis,
+    Jump { seq: u64, raw: String },
 }
 
 enum FetchMsg {
@@ -71,6 +74,22 @@ enum FetchMsg {
         page: douyin::AuthorPostsPage,
     },
     AuthorPostsErr {
+        sec_uid: String,
+        err: String,
+    },
+    AuthorLikes {
+        sec_uid: String,
+        page: douyin::AuthorPostsPage,
+    },
+    AuthorLikesErr {
+        sec_uid: String,
+        err: String,
+    },
+    AuthorCollects {
+        sec_uid: String,
+        page: douyin::AuthorPostsPage,
+    },
+    AuthorCollectsErr {
         sec_uid: String,
         err: String,
     },
@@ -106,6 +125,14 @@ enum FetchMsg {
     },
     Emojis(HashMap<String, String>),
     EmojisErr(String),
+    JumpOk {
+        seq: u64,
+        outcome: douyin::JumpOutcome,
+    },
+    JumpErr {
+        seq: u64,
+        err: String,
+    },
 }
 
 /// Owns the Douyin client on its own thread: the client is not Send-friendly
@@ -148,6 +175,17 @@ fn spawn_fetcher() -> (Sender<FetchReq>, Receiver<FetchMsg>) {
                 } => match c.author_posts(&sec_uid, max_cursor) {
                     Ok(page) => FetchMsg::AuthorPosts { sec_uid, page },
                     Err(err) => FetchMsg::AuthorPostsErr { sec_uid, err },
+                },
+                FetchReq::AuthorLikes {
+                    sec_uid,
+                    max_cursor,
+                } => match c.liked_posts(&sec_uid, max_cursor) {
+                    Ok(page) => FetchMsg::AuthorLikes { sec_uid, page },
+                    Err(err) => FetchMsg::AuthorLikesErr { sec_uid, err },
+                },
+                FetchReq::AuthorCollects { sec_uid, cursor } => match c.collected_posts(cursor) {
+                    Ok(page) => FetchMsg::AuthorCollects { sec_uid, page },
+                    Err(err) => FetchMsg::AuthorCollectsErr { sec_uid, err },
                 },
                 FetchReq::LoginCookie { raw } => match c.set_login_cookie(&raw) {
                     Ok(profile) => FetchMsg::LoginOk(profile),
@@ -193,6 +231,10 @@ fn spawn_fetcher() -> (Sender<FetchReq>, Receiver<FetchMsg>) {
                     Ok(map) => FetchMsg::Emojis(map),
                     Err(err) => FetchMsg::EmojisErr(err),
                 },
+                FetchReq::Jump { seq, raw } => match c.resolve_jump(&raw) {
+                    Ok(outcome) => FetchMsg::JumpOk { seq, outcome },
+                    Err(err) => FetchMsg::JumpErr { seq, err },
+                },
             };
             if msg_tx.send(msg).is_err() {
                 break;
@@ -226,6 +268,7 @@ enum ViewMode {
     CollectionGrid(CollectionKind),
     CollectionPlayer(CollectionKind),
     MixPlayer,
+    DirectPlayer,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -293,6 +336,18 @@ struct LoginModalState {
     pending_after_login: Option<CollectionKind>,
 }
 
+#[derive(Default)]
+struct JumpModalState {
+    open: bool,
+    focus_next: bool,
+    input: String,
+    submitting: bool,
+    req_seq: u64,
+    error: Option<String>,
+    candidates_query: String,
+    candidates: Vec<douyin::AuthorProfile>,
+}
+
 struct Toast {
     text: String,
     until: Instant,
@@ -319,6 +374,24 @@ struct CommentsState {
     error: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum AuthorTab {
+    #[default]
+    Posts,
+    Likes,
+    Collects,
+}
+
+impl AuthorTab {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Posts => "作品",
+            Self::Likes => "喜欢",
+            Self::Collects => "收藏",
+        }
+    }
+}
+
 #[derive(Default)]
 struct AuthorPageState {
     sec_uid: String,
@@ -327,6 +400,7 @@ struct AuthorPageState {
     profile: Option<douyin::AuthorProfile>,
     profile_loading: bool,
     profile_error: Option<String>,
+    active_tab: AuthorTab,
     posts: Vec<douyin::FeedItem>,
     seen_post_ids: HashSet<String>,
     max_cursor: i64,
@@ -335,6 +409,8 @@ struct AuthorPageState {
     posts_error: Option<String>,
     index: usize,
     pending_advance: bool,
+    likes: VideoListState,
+    collects: VideoListState,
 }
 
 impl AuthorPageState {
@@ -352,6 +428,54 @@ impl AuthorPageState {
             .map(|p| p.avatar.as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or(self.fallback_avatar.as_str())
+    }
+
+    fn active_items(&self) -> &[douyin::FeedItem] {
+        match self.active_tab {
+            AuthorTab::Posts => &self.posts,
+            AuthorTab::Likes => &self.likes.items,
+            AuthorTab::Collects => &self.collects.items,
+        }
+    }
+
+    fn active_index(&self) -> usize {
+        match self.active_tab {
+            AuthorTab::Posts => self.index,
+            AuthorTab::Likes => self.likes.index,
+            AuthorTab::Collects => self.collects.index,
+        }
+    }
+
+    fn set_active_index(&mut self, idx: usize) {
+        match self.active_tab {
+            AuthorTab::Posts => self.index = idx,
+            AuthorTab::Likes => self.likes.index = idx,
+            AuthorTab::Collects => self.collects.index = idx,
+        }
+    }
+
+    fn active_has_more(&self) -> bool {
+        match self.active_tab {
+            AuthorTab::Posts => self.has_more,
+            AuthorTab::Likes => self.likes.has_more,
+            AuthorTab::Collects => self.collects.has_more,
+        }
+    }
+
+    fn active_loading(&self) -> bool {
+        match self.active_tab {
+            AuthorTab::Posts => self.posts_loading,
+            AuthorTab::Likes => self.likes.loading,
+            AuthorTab::Collects => self.collects.loading,
+        }
+    }
+
+    fn set_active_pending_advance(&mut self, v: bool) {
+        match self.active_tab {
+            AuthorTab::Posts => self.pending_advance = v,
+            AuthorTab::Likes => self.likes.pending_advance = v,
+            AuthorTab::Collects => self.collects.pending_advance = v,
+        }
     }
 }
 
@@ -373,7 +497,10 @@ struct PlayerApp {
     // Login / account state (Cookie mode)
     me: Option<douyin::AuthorProfile>,
     login_modal: LoginModalState,
+    jump_modal: JumpModalState,
     account_menu_open: bool,
+    direct_video: Option<douyin::FeedItem>,
+    direct_return_mode: Option<ViewMode>,
 
     current_load_seq: u64,
     eof_handled_seq: u64,
@@ -463,7 +590,10 @@ impl PlayerApp {
             feed_paused_by_subview: false,
             me: None,
             login_modal: LoginModalState::default(),
+            jump_modal: JumpModalState::default(),
             account_menu_open: false,
+            direct_video: None,
+            direct_return_mode: None,
             current_load_seq: 0,
             eof_handled_seq: 0,
             texture: None,
@@ -530,12 +660,16 @@ impl PlayerApp {
     fn current(&self) -> Option<&douyin::FeedItem> {
         match self.mode {
             ViewMode::Feed => self.items.get(self.index),
-            ViewMode::AuthorPlayer => self.author_page.posts.get(self.author_page.index),
+            ViewMode::AuthorPlayer => self
+                .author_page
+                .active_items()
+                .get(self.author_page.active_index()),
             ViewMode::CollectionPlayer(kind) => {
                 let list = self.collection(kind);
                 list.items.get(list.index)
             }
             ViewMode::MixPlayer => self.mix_state.items.get(self.mix_state.index),
+            ViewMode::DirectPlayer => self.direct_video.as_ref(),
             ViewMode::AuthorGrid | ViewMode::CollectionGrid(_) => None,
         }
     }
@@ -615,26 +749,29 @@ impl PlayerApp {
     }
 
     fn play_author_index(&mut self, index: usize, slide_dir: f32) {
-        if self.author_page.posts.is_empty() {
+        let len = self.author_page.active_items().len();
+        if len == 0 {
             return;
         }
-        let target = index.min(self.author_page.posts.len() - 1);
-        let dir = if self.mode == ViewMode::AuthorPlayer && target != self.author_page.index {
+        let target = index.min(len - 1);
+        let dir = if self.mode == ViewMode::AuthorPlayer
+            && target != self.author_page.active_index()
+        {
             slide_dir
         } else {
             0.0
         };
         self.mode = ViewMode::AuthorPlayer;
-        self.author_page.index = target;
-        if let Some(item) = self.author_page.posts.get(target).cloned() {
+        self.author_page.set_active_index(target);
+        if let Some(item) = self.author_page.active_items().get(target).cloned() {
             self.load_video_item(&item, dir);
         }
-        // Keep author's next page prefetched when nearing the end.
-        if self.author_page.has_more
-            && !self.author_page.posts_loading
-            && self.author_page.posts.len() < self.author_page.index + 4
+        // Keep the active author tab's next page prefetched when nearing the end.
+        if self.author_page.active_has_more()
+            && !self.author_page.active_loading()
+            && self.author_page.active_items().len() < self.author_page.active_index() + 4
         {
-            self.request_more_author_posts();
+            self.request_more_author_active_tab();
         }
     }
 
@@ -728,7 +865,7 @@ impl PlayerApp {
         let prev = self.mix_state.return_mode.take().unwrap_or(ViewMode::Feed);
         match prev {
             ViewMode::AuthorPlayer => {
-                let idx = self.author_page.index;
+                let idx = self.author_page.active_index();
                 self.play_author_index(idx, 0.0);
             }
             ViewMode::CollectionPlayer(kind) => {
@@ -737,8 +874,81 @@ impl PlayerApp {
             }
             ViewMode::AuthorGrid => self.return_to_author_grid(),
             ViewMode::CollectionGrid(kind) => self.return_to_collection_grid(kind),
+            ViewMode::DirectPlayer => {
+                if let Some(item) = self.direct_video.clone() {
+                    self.mode = ViewMode::DirectPlayer;
+                    self.load_video_item(&item, 0.0);
+                    self.standby.stop();
+                } else {
+                    self.return_to_feed();
+                }
+            }
             _ => self.return_to_feed(),
         }
+    }
+
+    fn open_direct_video(&mut self, item: douyin::FeedItem) {
+        self.close_control_popovers();
+        self.page_fullscreen = false;
+        self.comments.open = false;
+        if self.mode == ViewMode::Feed {
+            self.feed_paused_by_subview = !self.player.status().paused;
+        }
+        if self.mode != ViewMode::DirectPlayer {
+            self.direct_return_mode = Some(self.mode);
+        }
+        self.direct_video = Some(item.clone());
+        self.mode = ViewMode::DirectPlayer;
+        self.load_video_item(&item, 0.0);
+        self.standby.stop();
+    }
+
+    fn return_from_direct(&mut self) {
+        let prev = self.direct_return_mode.take().unwrap_or(ViewMode::Feed);
+        match prev {
+            ViewMode::AuthorPlayer => {
+                let idx = self.author_page.active_index();
+                self.play_author_index(idx, 0.0);
+            }
+            ViewMode::CollectionPlayer(kind) => {
+                let idx = self.collection(kind).index;
+                self.play_collection_index(kind, idx, 0.0);
+            }
+            ViewMode::MixPlayer => {
+                if !self.mix_state.items.is_empty() {
+                    let idx = self.mix_state.index;
+                    self.play_mix_index(idx, 0.0);
+                } else {
+                    self.return_to_feed();
+                }
+            }
+            ViewMode::AuthorGrid => self.return_to_author_grid(),
+            ViewMode::CollectionGrid(kind) => self.return_to_collection_grid(kind),
+            _ => self.return_to_feed(),
+        }
+    }
+
+    fn open_jump_modal(&mut self) {
+        self.account_menu_open = false;
+        self.close_control_popovers();
+        self.jump_modal.open = true;
+        self.jump_modal.focus_next = true;
+        self.jump_modal.error = None;
+    }
+
+    fn submit_jump(&mut self) {
+        let raw = self.jump_modal.input.trim().to_owned();
+        if raw.is_empty() {
+            self.jump_modal.error = Some("请输入抖音分享链接、视频 ID、sec_uid 或抖音号".into());
+            return;
+        }
+        self.jump_modal.req_seq = self.jump_modal.req_seq.wrapping_add(1);
+        let seq = self.jump_modal.req_seq;
+        self.jump_modal.submitting = true;
+        self.jump_modal.error = None;
+        self.jump_modal.candidates.clear();
+        self.jump_modal.candidates_query.clear();
+        let _ = self.fetcher.send(FetchReq::Jump { seq, raw });
     }
 
     /// Pre-warms the next upcoming video on the standby mpv instance (paused at
@@ -748,15 +958,15 @@ impl PlayerApp {
             ViewMode::Feed => self.items.get(self.index + 1).cloned(),
             ViewMode::AuthorPlayer => self
                 .author_page
-                .posts
-                .get(self.author_page.index + 1)
+                .active_items()
+                .get(self.author_page.active_index() + 1)
                 .cloned(),
             ViewMode::CollectionPlayer(kind) => {
                 let list = self.collection(kind);
                 list.items.get(list.index + 1).cloned()
             }
             ViewMode::MixPlayer => self.mix_state.items.get(self.mix_state.index + 1).cloned(),
-            ViewMode::AuthorGrid | ViewMode::CollectionGrid(_) => None,
+            ViewMode::DirectPlayer | ViewMode::AuthorGrid | ViewMode::CollectionGrid(_) => None,
         };
 
         match next_item {
@@ -800,6 +1010,7 @@ impl PlayerApp {
             profile: None,
             profile_loading: true,
             profile_error: None,
+            active_tab: AuthorTab::Posts,
             posts: Vec::new(),
             seen_post_ids: HashSet::new(),
             max_cursor: 0,
@@ -808,6 +1019,8 @@ impl PlayerApp {
             posts_error: None,
             index: 0,
             pending_advance: false,
+            likes: VideoListState::default(),
+            collects: VideoListState::default(),
         };
         let _ = self.fetcher.send(FetchReq::AuthorProfile {
             sec_uid: sec_uid.clone(),
@@ -816,6 +1029,25 @@ impl PlayerApp {
             sec_uid,
             max_cursor: 0,
         });
+    }
+
+    fn is_viewing_own_author_page(&self) -> bool {
+        !self.author_page.sec_uid.is_empty()
+            && self
+                .me
+                .as_ref()
+                .is_some_and(|m| m.sec_uid == self.author_page.sec_uid)
+    }
+
+    fn author_likes_public(&self) -> bool {
+        if self.is_viewing_own_author_page() {
+            return true;
+        }
+        self.author_page
+            .profile
+            .as_ref()
+            .map(|p| p.show_favorite_list)
+            .unwrap_or(false)
     }
 
     fn request_more_author_posts(&mut self) {
@@ -828,6 +1060,71 @@ impl PlayerApp {
             sec_uid: self.author_page.sec_uid.clone(),
             max_cursor: self.author_page.max_cursor,
         });
+    }
+
+    fn request_more_author_likes(&mut self) {
+        if self.author_page.likes.loading || self.author_page.sec_uid.is_empty() {
+            return;
+        }
+        if !self.author_likes_public() {
+            return;
+        }
+        self.author_page.likes.loading = true;
+        self.author_page.likes.error = None;
+        let _ = self.fetcher.send(FetchReq::AuthorLikes {
+            sec_uid: self.author_page.sec_uid.clone(),
+            max_cursor: self.author_page.likes.cursor,
+        });
+    }
+
+    fn request_more_author_collects(&mut self) {
+        if self.author_page.collects.loading || !self.is_viewing_own_author_page() {
+            return;
+        }
+        self.author_page.collects.loading = true;
+        self.author_page.collects.error = None;
+        let _ = self.fetcher.send(FetchReq::AuthorCollects {
+            sec_uid: self.author_page.sec_uid.clone(),
+            cursor: self.author_page.collects.cursor,
+        });
+    }
+
+    fn request_more_author_active_tab(&mut self) {
+        match self.author_page.active_tab {
+            AuthorTab::Posts => self.request_more_author_posts(),
+            AuthorTab::Likes => self.request_more_author_likes(),
+            AuthorTab::Collects => self.request_more_author_collects(),
+        }
+    }
+
+    fn switch_author_tab(&mut self, tab: AuthorTab) {
+        if self.author_page.active_tab == tab {
+            return;
+        }
+        self.author_page.active_tab = tab;
+        match tab {
+            AuthorTab::Posts => {
+                if self.author_page.posts.is_empty() && !self.author_page.posts_loading {
+                    self.request_more_author_posts();
+                }
+            }
+            AuthorTab::Likes => {
+                if self.author_likes_public()
+                    && !self.author_page.likes.loaded_once
+                    && !self.author_page.likes.loading
+                {
+                    self.request_more_author_likes();
+                }
+            }
+            AuthorTab::Collects => {
+                if self.is_viewing_own_author_page()
+                    && !self.author_page.collects.loaded_once
+                    && !self.author_page.collects.loading
+                {
+                    self.request_more_author_collects();
+                }
+            }
+        }
     }
 
     fn open_collection(&mut self, kind: CollectionKind) {
@@ -1010,15 +1307,18 @@ impl PlayerApp {
                 self.maybe_fetch_more();
             }
             ViewMode::AuthorPlayer => {
-                if self.author_page.index + 1 < self.author_page.posts.len() {
-                    self.author_page.pending_advance = false;
-                    self.play_author_index(self.author_page.index + 1, 1.0);
-                } else if self.author_page.has_more {
-                    self.author_page.pending_advance = true;
-                    self.request_more_author_posts();
-                    self.show_toast("正在加载 TA 的更多作品…");
+                let idx = self.author_page.active_index();
+                let len = self.author_page.active_items().len();
+                let tab_lbl = self.author_page.active_tab.label();
+                if idx + 1 < len {
+                    self.author_page.set_active_pending_advance(false);
+                    self.play_author_index(idx + 1, 1.0);
+                } else if self.author_page.active_has_more() {
+                    self.author_page.set_active_pending_advance(true);
+                    self.request_more_author_active_tab();
+                    self.show_toast(format!("正在加载更多{tab_lbl}…"));
                 } else {
-                    self.show_toast("已经是最后一条作品了");
+                    self.show_toast(format!("已经是最后一条{tab_lbl}了"));
                 }
             }
             ViewMode::CollectionPlayer(kind) => {
@@ -1049,6 +1349,9 @@ impl PlayerApp {
                     self.show_toast("已经是合集最后一集了");
                 }
             }
+            ViewMode::DirectPlayer => {
+                self.show_toast("当前为链接直达视频 · 点击右侧头像看 TA 的主页，或按 Esc 返回");
+            }
             ViewMode::AuthorGrid | ViewMode::CollectionGrid(_) => {}
         }
     }
@@ -1063,11 +1366,13 @@ impl PlayerApp {
                 self.play_feed_index(self.index - 1, -1.0);
             }
             ViewMode::AuthorPlayer => {
-                if self.author_page.index == 0 {
-                    self.show_toast("已经是第一条作品了");
+                let idx = self.author_page.active_index();
+                if idx == 0 {
+                    let tab_lbl = self.author_page.active_tab.label();
+                    self.show_toast(format!("已经是第一条{tab_lbl}了"));
                     return;
                 }
-                self.play_author_index(self.author_page.index - 1, -1.0);
+                self.play_author_index(idx - 1, -1.0);
             }
             ViewMode::CollectionPlayer(kind) => {
                 let idx = self.collection(kind).index;
@@ -1083,6 +1388,9 @@ impl PlayerApp {
                     return;
                 }
                 self.play_mix_index(self.mix_state.index - 1, -1.0);
+            }
+            ViewMode::DirectPlayer => {
+                self.show_toast("当前为链接直达视频 · 按 Esc 返回上一页");
             }
             ViewMode::AuthorGrid | ViewMode::CollectionGrid(_) => {}
         }
@@ -1221,6 +1529,13 @@ impl PlayerApp {
                         self.author_page.profile_loading = false;
                         self.author_page.profile_error = None;
                         self.author_page.profile = Some(profile);
+                        if self.author_page.active_tab == AuthorTab::Likes
+                            && self.author_likes_public()
+                            && !self.author_page.likes.loaded_once
+                            && !self.author_page.likes.loading
+                        {
+                            self.request_more_author_likes();
+                        }
                     }
                 }
                 FetchMsg::AuthorProfileErr { sec_uid, err } => {
@@ -1244,7 +1559,9 @@ impl PlayerApp {
                         }
                         self.author_page.max_cursor = page.max_cursor;
                         self.author_page.has_more = page.has_more;
-                        if self.mode == ViewMode::AuthorPlayer {
+                        if self.mode == ViewMode::AuthorPlayer
+                            && self.author_page.active_tab == AuthorTab::Posts
+                        {
                             if self.author_page.pending_advance
                                 && self.author_page.posts.len() > old_len
                             {
@@ -1262,6 +1579,80 @@ impl PlayerApp {
                         self.author_page.pending_advance = false;
                         eprintln!("author posts: {err}");
                         self.author_page.posts_error = Some(err);
+                    }
+                }
+                FetchMsg::AuthorLikes { sec_uid, page } => {
+                    if sec_uid == self.author_page.sec_uid {
+                        let old_len = self.author_page.likes.items.len();
+                        self.author_page.likes.loading = false;
+                        self.author_page.likes.loaded_once = true;
+                        self.author_page.likes.error = None;
+                        for item in page.items {
+                            if item.id.is_empty()
+                                || self.author_page.likes.seen_ids.insert(item.id.clone())
+                            {
+                                self.author_page.likes.items.push(item);
+                            }
+                        }
+                        self.author_page.likes.cursor = page.max_cursor;
+                        self.author_page.likes.has_more = page.has_more;
+                        if self.mode == ViewMode::AuthorPlayer
+                            && self.author_page.active_tab == AuthorTab::Likes
+                        {
+                            if self.author_page.likes.pending_advance
+                                && self.author_page.likes.items.len() > old_len
+                            {
+                                self.author_page.likes.pending_advance = false;
+                                self.play_author_index(old_len, 1.0);
+                            } else {
+                                self.prewarm_next();
+                            }
+                        }
+                    }
+                }
+                FetchMsg::AuthorLikesErr { sec_uid, err } => {
+                    if sec_uid == self.author_page.sec_uid {
+                        self.author_page.likes.loading = false;
+                        self.author_page.likes.pending_advance = false;
+                        eprintln!("author likes: {err}");
+                        self.author_page.likes.error = Some(err);
+                    }
+                }
+                FetchMsg::AuthorCollects { sec_uid, page } => {
+                    if sec_uid == self.author_page.sec_uid {
+                        let old_len = self.author_page.collects.items.len();
+                        self.author_page.collects.loading = false;
+                        self.author_page.collects.loaded_once = true;
+                        self.author_page.collects.error = None;
+                        for item in page.items {
+                            if item.id.is_empty()
+                                || self.author_page.collects.seen_ids.insert(item.id.clone())
+                            {
+                                self.author_page.collects.items.push(item);
+                            }
+                        }
+                        self.author_page.collects.cursor = page.max_cursor;
+                        self.author_page.collects.has_more = page.has_more;
+                        if self.mode == ViewMode::AuthorPlayer
+                            && self.author_page.active_tab == AuthorTab::Collects
+                        {
+                            if self.author_page.collects.pending_advance
+                                && self.author_page.collects.items.len() > old_len
+                            {
+                                self.author_page.collects.pending_advance = false;
+                                self.play_author_index(old_len, 1.0);
+                            } else {
+                                self.prewarm_next();
+                            }
+                        }
+                    }
+                }
+                FetchMsg::AuthorCollectsErr { sec_uid, err } => {
+                    if sec_uid == self.author_page.sec_uid {
+                        self.author_page.collects.loading = false;
+                        self.author_page.collects.pending_advance = false;
+                        eprintln!("author collects: {err}");
+                        self.author_page.collects.error = Some(err);
                     }
                 }
                 FetchMsg::LikedPosts { sec_uid, page } => {
@@ -1340,6 +1731,52 @@ impl PlayerApp {
                 }
                 FetchMsg::EmojisErr(err) => {
                     eprintln!("emojis: {err}");
+                }
+                FetchMsg::JumpOk { seq, outcome } => {
+                    if seq != self.jump_modal.req_seq {
+                        continue;
+                    }
+                    self.jump_modal.submitting = false;
+                    self.jump_modal.error = None;
+                    match outcome {
+                        douyin::JumpOutcome::Video(item) => {
+                            let label = if item.author.is_empty() {
+                                "已打开分享视频".to_owned()
+                            } else {
+                                format!("已直达 @{} 的视频", item.author)
+                            };
+                            self.jump_modal.open = false;
+                            self.jump_modal.candidates.clear();
+                            self.open_direct_video(item);
+                            self.show_toast(label);
+                        }
+                        douyin::JumpOutcome::Author(profile) => {
+                            let name = if profile.nickname.is_empty() {
+                                "抖音用户".to_owned()
+                            } else {
+                                profile.nickname.clone()
+                            };
+                            self.jump_modal.open = false;
+                            self.jump_modal.candidates.clear();
+                            self.open_author_page(
+                                profile.sec_uid.clone(),
+                                name.clone(),
+                                profile.avatar.clone(),
+                            );
+                            self.show_toast(format!("已进入 @{name} 的主页"));
+                        }
+                        douyin::JumpOutcome::UserCandidates { query, users } => {
+                            self.jump_modal.candidates_query = query;
+                            self.jump_modal.candidates = users;
+                        }
+                    }
+                }
+                FetchMsg::JumpErr { seq, err } => {
+                    if seq != self.jump_modal.req_seq {
+                        continue;
+                    }
+                    self.jump_modal.submitting = false;
+                    self.jump_modal.error = Some(err);
                 }
             }
         }
@@ -1547,6 +1984,7 @@ impl PlayerApp {
             full_key,
             clean_key,
             danmaku_key,
+            jump_key,
             esc,
             wheel_line,
             wheel_px,
@@ -1579,15 +2017,27 @@ impl PlayerApp {
                 i.key_pressed(egui::Key::F) || i.key_pressed(egui::Key::F11),
                 i.key_pressed(egui::Key::C),
                 i.key_pressed(egui::Key::D),
+                i.modifiers.command && i.key_pressed(egui::Key::K),
                 i.key_pressed(egui::Key::Escape),
                 line_y,
                 px_y,
             )
         });
 
+        if jump_key && !self.login_modal.open && self.lightbox_url.is_none() {
+            if self.jump_modal.open {
+                self.jump_modal.open = false;
+            } else {
+                self.open_jump_modal();
+            }
+            return;
+        }
+
         if esc {
             if self.lightbox_url.is_some() {
                 self.lightbox_url = None;
+            } else if self.jump_modal.open {
+                self.jump_modal.open = false;
             } else if self.login_modal.open {
                 self.login_modal.open = false;
                 self.login_modal.pending_after_login = None;
@@ -1605,6 +2055,8 @@ impl PlayerApp {
                 self.return_to_collection_grid(kind);
             } else if self.mode == ViewMode::MixPlayer {
                 self.return_from_mix();
+            } else if self.mode == ViewMode::DirectPlayer {
+                self.return_from_direct();
             } else if self.mode.is_grid() {
                 self.return_to_feed();
             } else if self.fullscreen {
@@ -1614,6 +2066,7 @@ impl PlayerApp {
 
         // Suppress player hotkeys/wheel while modal, lightbox, or grid views are active.
         if self.lightbox_url.is_some()
+            || self.jump_modal.open
             || self.login_modal.open
             || self.account_menu_open
             || self.mode.is_grid()
@@ -1744,7 +2197,7 @@ impl PlayerApp {
                 ViewMode::AuthorPlayer => "TA的主页",
                 ViewMode::CollectionPlayer(CollectionKind::Liked) => "我的喜欢",
                 ViewMode::CollectionPlayer(CollectionKind::Collected) => "我的收藏",
-                ViewMode::MixPlayer => "返回上页",
+                ViewMode::MixPlayer | ViewMode::DirectPlayer => "返回上页",
                 ViewMode::AuthorGrid | ViewMode::CollectionGrid(_) | ViewMode::Feed => "返回推荐",
             };
             painter.text(
@@ -1759,6 +2212,7 @@ impl PlayerApp {
                     ViewMode::AuthorPlayer => self.return_to_author_grid(),
                     ViewMode::CollectionPlayer(kind) => self.return_to_collection_grid(kind),
                     ViewMode::MixPlayer => self.return_from_mix(),
+                    ViewMode::DirectPlayer => self.return_from_direct(),
                     _ => self.return_to_feed(),
                 }
             }
@@ -1766,9 +2220,10 @@ impl PlayerApp {
             let author_heading = match self.mode {
                 ViewMode::AuthorGrid => format!("@{} 的主页", self.author_page.display_name()),
                 ViewMode::AuthorPlayer => format!(
-                    "@{} · 第 {} 条作品",
+                    "@{} · {} · 第 {} 条",
                     self.author_page.display_name(),
-                    self.author_page.index + 1
+                    self.author_page.active_tab.label(),
+                    self.author_page.active_index() + 1
                 ),
                 ViewMode::CollectionGrid(kind) => kind.title().to_owned(),
                 ViewMode::CollectionPlayer(kind) => format!(
@@ -1784,6 +2239,15 @@ impl PlayerApp {
                         .filter(|&e| e > 0)
                         .unwrap_or((self.mix_state.index + 1) as u32);
                     format!("合集 · {} · 第 {} 集", self.mix_state.name, ep)
+                }
+                ViewMode::DirectPlayer => {
+                    let who = self
+                        .direct_video
+                        .as_ref()
+                        .map(|v| v.author.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("抖音用户");
+                    format!("链接直达 · @{who}")
                 }
                 ViewMode::Feed => String::new(),
             };
@@ -1955,7 +2419,7 @@ impl PlayerApp {
 
         // Right: Account pill (logged-in avatar + nickname, or Cookie Login button)
         let right_edge = div_x - 10.0;
-        if let Some(me) = self.me.clone() {
+        let account_left = if let Some(me) = self.me.clone() {
             let display_name: String = if me.nickname.chars().count() > 10 {
                 format!("{}…", me.nickname.chars().take(10).collect::<String>())
             } else if me.nickname.is_empty() {
@@ -2033,6 +2497,7 @@ impl PlayerApp {
             if resp.clicked() {
                 self.account_menu_open = !self.account_menu_open;
             }
+            pill_rect.left()
         } else {
             let login_rect = Rect::from_min_size(
                 Pos2::new(right_edge - 92.0, bar_rect.center().y - 14.0),
@@ -2069,6 +2534,70 @@ impl PlayerApp {
             if resp.clicked() {
                 self.login_modal.pending_after_login = None;
                 self.open_login_modal();
+            }
+            login_rect.left()
+        };
+
+        // Jump / User Lookup pill button immediately to the left of the account pill
+        let compact_jump = bar_rect.width() < 560.0;
+        let jump_w = if compact_jump { 30.0 } else { 96.0 };
+        let jump_rect = Rect::from_min_size(
+            Pos2::new(account_left - 8.0 - jump_w, cy - 14.0),
+            Vec2::new(jump_w, 28.0),
+        );
+        let jump_resp = ui
+            .interact(jump_rect, ui.make_persistent_id("top_jump_btn"), Sense::click())
+            .on_hover_text("粘贴抖音分享链接、视频ID、sec_uid 或输入抖音号查找用户 (Ctrl+K)");
+        if jump_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        painter.rect_filled(
+            jump_rect,
+            CornerRadius::same(14),
+            if self.jump_modal.open || jump_resp.hovered() {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 14)
+            },
+        );
+        painter.rect_stroke(
+            jump_rect,
+            CornerRadius::same(14),
+            Stroke::new(
+                1.0,
+                if self.jump_modal.open {
+                    Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 150)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        let icon_center = if compact_jump {
+            jump_rect.center()
+        } else {
+            Pos2::new(jump_rect.left() + 15.0, jump_rect.center().y)
+        };
+        ui_icons::draw_search(
+            &painter,
+            icon_center,
+            13.0,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 225),
+        );
+        if !compact_jump {
+            painter.text(
+                Pos2::new(jump_rect.left() + 26.0, jump_rect.center().y),
+                Align2::LEFT_CENTER,
+                "链接 / 找人",
+                FontId::proportional(11.8),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 228),
+            );
+        }
+        if jump_resp.clicked() {
+            if self.jump_modal.open {
+                self.jump_modal.open = false;
+            } else {
+                self.open_jump_modal();
             }
         }
     }
@@ -2291,10 +2820,15 @@ impl PlayerApp {
 
         let inner_rect = area.shrink2(Vec2::new(8.0, 6.0));
         let mut clicked_post: Option<usize> = None;
+        let mut clicked_tab: Option<AuthorTab> = None;
         let mut want_more = false;
         let mut want_retry_profile = false;
         let mut want_login = false;
         let logged_in = self.me.is_some();
+        let is_self = self.is_viewing_own_author_page();
+        let likes_public = self.author_likes_public();
+        let profile_loaded = self.author_page.profile.is_some();
+        let active_tab = self.author_page.active_tab;
 
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner_rect));
         egui::ScrollArea::vertical()
@@ -2442,36 +2976,126 @@ impl PlayerApp {
 
                 ui.add_space(16.0);
 
-                // --- Works Tab Bar ---
+                // --- Author Tab Bar: 作品 / 喜欢 (公开或本人) / 收藏 (本人) ---
                 let works_total = self
                     .author_page
                     .profile
                     .as_ref()
                     .map(|p| p.works)
                     .unwrap_or(self.author_page.posts.len() as u64);
-                let tab_label = if works_total > 0 {
+                let likes_total = self
+                    .author_page
+                    .profile
+                    .as_ref()
+                    .map(|p| p.favoriting_count)
+                    .unwrap_or(0);
+                let public_collects_count = self
+                    .author_page
+                    .profile
+                    .as_ref()
+                    .map(|p| p.public_collects_count)
+                    .unwrap_or(0);
+
+                let works_label = if works_total > 0 {
                     format!("作品 {}", short_count(works_total))
                 } else {
                     "作品".to_owned()
                 };
+                let likes_label = if !is_self && profile_loaded && !likes_public {
+                    if likes_total > 0 {
+                        format!("喜欢 {} · 私密", short_count(likes_total))
+                    } else {
+                        "喜欢 · 私密".to_owned()
+                    }
+                } else if likes_total > 0 {
+                    format!("喜欢 {}", short_count(likes_total))
+                } else {
+                    "喜欢".to_owned()
+                };
+
+                let mut tabs: Vec<(AuthorTab, String, bool)> = vec![
+                    (AuthorTab::Posts, works_label, false),
+                    (
+                        AuthorTab::Likes,
+                        likes_label,
+                        !is_self && profile_loaded && !likes_public,
+                    ),
+                ];
+                if is_self {
+                    tabs.push((AuthorTab::Collects, "收藏".to_owned(), false));
+                }
+
                 let (tab_bar_rect, _) = ui.allocate_exact_size(
                     Vec2::new(ui.available_width(), 34.0),
                     Sense::hover(),
                 );
-                let tg = ui
-                    .painter()
-                    .layout_no_wrap(tab_label, FontId::proportional(14.5), Color32::WHITE);
-                let tx = tab_bar_rect.left() + 22.0;
-                let tw = tg.size().x;
-                ui.painter().galley(Pos2::new(tx, tab_bar_rect.top() + 4.0), tg, Color32::WHITE);
-                ui.painter().rect_filled(
-                    Rect::from_min_size(
-                        Pos2::new(tx + (tw - 20.0) * 0.5, tab_bar_rect.bottom() - 4.0),
-                        Vec2::new(20.0, 2.5),
-                    ),
-                    CornerRadius::same(2),
-                    ui_icons::ACCENT,
-                );
+                let mut tx = tab_bar_rect.left() + 22.0;
+                for (tab_kind, label, locked) in &tabs {
+                    let is_active = active_tab == *tab_kind;
+                    let text_color = if is_active {
+                        Color32::WHITE
+                    } else if *locked {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 115)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 175)
+                    };
+                    let tg = ui.painter().layout_no_wrap(
+                        label.clone(),
+                        FontId::proportional(14.5),
+                        text_color,
+                    );
+                    let tw = tg.size().x;
+                    let hit = Rect::from_min_size(
+                        Pos2::new(tx - 6.0, tab_bar_rect.top()),
+                        Vec2::new(tw + 12.0, tab_bar_rect.height()),
+                    );
+                    let id_str = match tab_kind {
+                        AuthorTab::Posts => "author_tab_posts",
+                        AuthorTab::Likes => "author_tab_likes",
+                        AuthorTab::Collects => "author_tab_collects",
+                    };
+                    let resp = ui.interact(hit, ui.make_persistent_id(id_str), Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    let final_color = if is_active || resp.hovered() {
+                        Color32::WHITE
+                    } else {
+                        text_color
+                    };
+                    let tg = ui.painter().layout_no_wrap(
+                        label.clone(),
+                        FontId::proportional(14.5),
+                        final_color,
+                    );
+                    ui.painter()
+                        .galley(Pos2::new(tx, tab_bar_rect.top() + 4.0), tg, Color32::WHITE);
+                    if is_active {
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(
+                                Pos2::new(tx + (tw - 20.0).max(0.0) * 0.5, tab_bar_rect.bottom() - 4.0),
+                                Vec2::new(20.0, 2.5),
+                            ),
+                            CornerRadius::same(2),
+                            ui_icons::ACCENT,
+                        );
+                    }
+                    if resp.clicked() {
+                        clicked_tab = Some(*tab_kind);
+                    }
+                    tx += tw + 26.0;
+                }
+
+                if !is_self && public_collects_count > 0 && tab_bar_rect.right() - tx > 210.0 {
+                    ui.painter().text(
+                        Pos2::new(tab_bar_rect.right() - 22.0, tab_bar_rect.center().y - 1.0),
+                        Align2::RIGHT_CENTER,
+                        format!("TA 有 {public_collects_count} 个公开收藏夹（抖音网页端暂不支持查看他人收藏）"),
+                        FontId::proportional(11.2),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 105),
+                    );
+                }
+
                 ui.painter().line_segment(
                     [
                         Pos2::new(tab_bar_rect.left() + 18.0, tab_bar_rect.bottom()),
@@ -2482,29 +3106,77 @@ impl PlayerApp {
 
                 ui.add_space(14.0);
 
-                // --- Responsive Works Grid ---
-                if self.author_page.posts.is_empty() {
+                // --- Handle private Likes tab ---
+                if active_tab == AuthorTab::Likes && !is_self && profile_loaded && !likes_public {
+                    ui.add_space(54.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            egui::RichText::new("该用户已将「喜欢」设为私密")
+                                .font(FontId::proportional(15.0))
+                                .strong()
+                                .color(Color32::from_rgba_unmultiplied(255, 255, 255, 185)),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new("仅作者本人可见其喜欢列表，其他用户无法查看")
+                                .font(FontId::proportional(12.5))
+                                .color(Color32::from_rgba_unmultiplied(255, 255, 255, 115)),
+                        );
+                    });
+                    return;
+                }
+
+                let (tab_loading, tab_has_more, tab_err, tab_items_len) = match active_tab {
+                    AuthorTab::Posts => (
+                        self.author_page.posts_loading,
+                        self.author_page.has_more,
+                        self.author_page.posts_error.clone(),
+                        self.author_page.posts.len(),
+                    ),
+                    AuthorTab::Likes => (
+                        self.author_page.likes.loading
+                            || (!profile_loaded && self.author_page.profile_loading),
+                        self.author_page.likes.has_more,
+                        self.author_page.likes.error.clone(),
+                        self.author_page.likes.items.len(),
+                    ),
+                    AuthorTab::Collects => (
+                        self.author_page.collects.loading,
+                        self.author_page.collects.has_more,
+                        self.author_page.collects.error.clone(),
+                        self.author_page.collects.items.len(),
+                    ),
+                };
+                let tab_lbl = active_tab.label();
+
+                // --- Responsive Grid for Active Tab ---
+                if tab_items_len == 0 {
                     ui.add_space(48.0);
                     ui.vertical_centered(|ui| {
-                        if self.author_page.posts_loading {
+                        if tab_loading {
                             ui.label(
-                                egui::RichText::new("正在加载作品列表…")
+                                egui::RichText::new(format!("正在加载{tab_lbl}列表…"))
                                     .font(FontId::proportional(13.5))
                                     .color(Color32::from_rgba_unmultiplied(255, 255, 255, 130)),
                             );
-                        } else if let Some(err) = &self.author_page.posts_error {
+                        } else if let Some(err) = &tab_err {
                             ui.label(
                                 egui::RichText::new(err)
                                     .font(FontId::proportional(13.0))
                                     .color(Color32::from_rgba_unmultiplied(255, 150, 155, 220)),
                             );
                             ui.add_space(10.0);
-                            if pill_button(ui, "重试加载作品") {
+                            if pill_button(ui, &format!("重试加载{tab_lbl}")) {
                                 want_more = true;
                             }
                         } else {
+                            let empty_msg = match active_tab {
+                                AuthorTab::Posts => "暂无可播放的公开视频作品",
+                                AuthorTab::Likes => "TA 的喜欢列表暂无可播放视频",
+                                AuthorTab::Collects => "暂无收藏视频",
+                            };
                             ui.label(
-                                egui::RichText::new("暂无可播放的公开视频作品")
+                                egui::RichText::new(empty_msg)
                                     .font(FontId::proportional(13.5))
                                     .color(Color32::from_rgba_unmultiplied(255, 255, 255, 120)),
                             );
@@ -2519,7 +3191,7 @@ impl PlayerApp {
                 let card_w = (avail_w - gap * (cols as f32 - 1.0)) / cols as f32;
                 let thumb_h = (card_w * 0.72).clamp(130.0, 190.0);
                 let card_h = thumb_h + 62.0;
-                let total_posts = self.author_page.posts.len();
+                let total_posts = tab_items_len;
 
                 for row_start in (0..total_posts).step_by(cols) {
                     ui.horizontal(|ui| {
@@ -2530,7 +3202,11 @@ impl PlayerApp {
                             if idx >= total_posts {
                                 break;
                             }
-                            let post = &self.author_page.posts[idx];
+                            let post = match active_tab {
+                                AuthorTab::Posts => &self.author_page.posts[idx],
+                                AuthorTab::Likes => &self.author_page.likes.items[idx],
+                                AuthorTab::Collects => &self.author_page.collects.items[idx],
+                            };
                             let (card_rect, resp) = ui.allocate_exact_size(
                                 Vec2::new(card_w, card_h),
                                 Sense::click(),
@@ -2672,11 +3348,18 @@ impl PlayerApp {
                                 Color32::from_rgba_unmultiplied(255, 255, 255, 235),
                             );
 
-                            // 2-line video title below cover
-                            let title_text = if post.desc.trim().is_empty() {
+                            // 2-line video title below cover (prefix @author for Likes/Collects)
+                            let raw_desc = if post.desc.trim().is_empty() {
                                 "（无标题视频）".to_owned()
                             } else {
                                 post.desc.replace(['\r', '\n'], " ")
+                            };
+                            let title_text = if active_tab != AuthorTab::Posts
+                                && !post.author.is_empty()
+                            {
+                                format!("@{} · {raw_desc}", post.author)
+                            } else {
+                                raw_desc
                             };
                             let mut job = egui::text::LayoutJob::single_section(
                                 title_text,
@@ -2723,13 +3406,13 @@ impl PlayerApp {
                 // Footer: load more / loading / end
                 ui.add_space(6.0);
                 ui.vertical_centered(|ui| {
-                    if self.author_page.posts_loading {
+                    if tab_loading {
                         ui.label(
-                            egui::RichText::new("正在加载更多作品…")
+                            egui::RichText::new(format!("正在加载更多{tab_lbl}…"))
                                 .font(FontId::proportional(12.5))
                                 .color(Color32::from_rgba_unmultiplied(255, 255, 255, 130)),
                         );
-                    } else if let Some(err) = &self.author_page.posts_error {
+                    } else if let Some(err) = &tab_err {
                         ui.label(
                             egui::RichText::new(err)
                                 .font(FontId::proportional(12.0))
@@ -2739,12 +3422,15 @@ impl PlayerApp {
                         if pill_button(ui, "重试") {
                             want_more = true;
                         }
-                    } else if self.author_page.has_more {
-                        if pill_button(ui, "加载更多作品") {
+                    } else if tab_has_more {
+                        if pill_button(ui, &format!("加载更多{tab_lbl}")) {
                             want_more = true;
                         }
                     } else {
-                        if !logged_in && works_total > self.author_page.posts.len() as u64 {
+                        if active_tab == AuthorTab::Posts
+                            && !logged_in
+                            && works_total > self.author_page.posts.len() as u64
+                        {
                             ui.label(
                                 egui::RichText::new(format!(
                                     "— 游客模式仅展示近期 {} 个作品（共 {} 个，继续翻页需登录） —",
@@ -2759,14 +3445,19 @@ impl PlayerApp {
                                 want_login = true;
                             }
                         } else {
-                            let msg = if works_total > self.author_page.posts.len() as u64 {
+                            let expected_total = match active_tab {
+                                AuthorTab::Posts => works_total,
+                                AuthorTab::Likes => likes_total,
+                                AuthorTab::Collects => 0,
+                            };
+                            let msg = if expected_total > tab_items_len as u64 {
                                 format!(
-                                    "— 已加载全部可展示作品（{} / {}） —",
-                                    self.author_page.posts.len(),
-                                    short_count(works_total)
+                                    "— 已加载全部可展示{tab_lbl}（{} / {}） —",
+                                    tab_items_len,
+                                    short_count(expected_total)
                                 )
                             } else {
-                                "— 已显示全部作品 —".to_owned()
+                                format!("— 已显示全部{tab_lbl} —")
                             };
                             ui.label(
                                 egui::RichText::new(msg)
@@ -2779,10 +3470,12 @@ impl PlayerApp {
                 ui.add_space(24.0);
             });
 
-        if let Some(idx) = clicked_post {
+        if let Some(tab) = clicked_tab {
+            self.switch_author_tab(tab);
+        } else if let Some(idx) = clicked_post {
             self.play_author_index(idx, 0.0);
         } else if want_more {
-            self.request_more_author_posts();
+            self.request_more_author_active_tab();
         } else if want_login {
             self.login_modal.pending_after_login = None;
             self.open_login_modal();
@@ -3683,6 +4376,375 @@ impl PlayerApp {
             self.login_modal.error = None;
         } else if want_submit {
             self.submit_login_cookie();
+        }
+    }
+
+    fn draw_jump_modal(
+        &mut self,
+        ctx: &egui::Context,
+        backdrop_id: egui::Id,
+        card_id: egui::Id,
+    ) {
+        if !self.jump_modal.open {
+            return;
+        }
+
+        let screen = ctx.content_rect();
+        egui::Area::new(backdrop_id)
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(175));
+                if resp.clicked() {
+                    self.jump_modal.open = false;
+                }
+            });
+
+        let mut want_close = false;
+        let mut want_submit = false;
+        let mut want_paste_go = false;
+        let mut want_clear = false;
+        let mut picked_user: Option<douyin::AuthorProfile> = None;
+
+        let modal_w = (screen.width() - 48.0).clamp(360.0, 560.0);
+        egui::Area::new(card_id)
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(0x18, 0x19, 0x20))
+                    .stroke(Stroke::new(
+                        1.0,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 32),
+                    ))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(egui::Margin::same(20))
+                    .show(ui, |ui| {
+                        ui.set_width(modal_w - 40.0);
+
+                        // Header row
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("链接直达 / 查找用户")
+                                    .font(FontId::proportional(17.0))
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let (r, resp) =
+                                    ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    ui.painter().rect_filled(
+                                        r,
+                                        CornerRadius::same(8),
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+                                    );
+                                }
+                                ui_icons::draw_close(
+                                    ui.painter(),
+                                    r.center(),
+                                    13.0,
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 200),
+                                );
+                                if resp.clicked() {
+                                    want_close = true;
+                                }
+                            });
+                        });
+
+                        ui.add_space(10.0);
+
+                        // Input box
+                        let mut enter_pressed = false;
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgb(0x0d, 0x0e, 0x13))
+                            .stroke(Stroke::new(
+                                1.0,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 38),
+                            ))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(egui::Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                let edit_id = ui.make_persistent_id("jump_text_edit");
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.jump_modal.input)
+                                        .id(edit_id)
+                                        .frame(egui::Frame::NONE)
+                                        .desired_width(f32::INFINITY)
+                                        .font(FontId::proportional(13.0))
+                                        .hint_text(
+                                            "粘贴抖音分享口令 / v.douyin.com 短链 / 视频或用户链接 / sec_uid / 抖音号",
+                                        )
+                                        .text_color(Color32::from_rgba_unmultiplied(
+                                            255, 255, 255, 238,
+                                        )),
+                                );
+                                if self.jump_modal.focus_next {
+                                    resp.request_focus();
+                                    self.jump_modal.focus_next = false;
+                                }
+                                if resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    enter_pressed = true;
+                                }
+                            });
+                        if enter_pressed && !self.jump_modal.submitting {
+                            want_submit = true;
+                        }
+
+                        ui.add_space(7.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "支持：v.douyin.com 分享口令 · douyin.com/video/… · douyin.com/user/… · sec_uid · 抖音号/昵称",
+                            )
+                            .font(FontId::proportional(11.2))
+                            .color(Color32::from_rgba_unmultiplied(255, 255, 255, 130)),
+                        );
+
+                        if let Some(err) = &self.jump_modal.error {
+                            ui.add_space(8.0);
+                            ui.label(
+                                egui::RichText::new(err)
+                                    .font(FontId::proportional(12.0))
+                                    .color(Color32::from_rgb(0xff, 0x7b, 0x89)),
+                            );
+                        }
+
+                        ui.add_space(12.0);
+
+                        // Action buttons
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("快捷键 Ctrl+K")
+                                    .font(FontId::proportional(11.0))
+                                    .color(Color32::from_rgba_unmultiplied(255, 255, 255, 95)),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let submit_label = if self.jump_modal.submitting {
+                                    "解析中…"
+                                } else {
+                                    "直达"
+                                };
+                                let g = ui.painter().layout_no_wrap(
+                                    submit_label.to_owned(),
+                                    FontId::proportional(12.5),
+                                    Color32::WHITE,
+                                );
+                                let (r, resp) = ui.allocate_exact_size(
+                                    Vec2::new(g.size().x + 28.0, 30.0),
+                                    Sense::click(),
+                                );
+                                if resp.hovered() && !self.jump_modal.submitting {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                let bg = if self.jump_modal.submitting {
+                                    ui_icons::ACCENT.linear_multiply(0.55)
+                                } else if resp.hovered() {
+                                    Color32::from_rgb(0xff, 0x42, 0x67)
+                                } else {
+                                    ui_icons::ACCENT
+                                };
+                                ui.painter().rect_filled(r, CornerRadius::same(15), bg);
+                                ui.painter().galley(
+                                    Pos2::new(
+                                        r.center().x - g.size().x * 0.5,
+                                        r.center().y - g.size().y * 0.5,
+                                    ),
+                                    g,
+                                    Color32::WHITE,
+                                );
+                                if resp.clicked() && !self.jump_modal.submitting {
+                                    want_submit = true;
+                                }
+
+                                ui.add_space(8.0);
+                                if pill_button(ui, "粘贴并直达") && !self.jump_modal.submitting {
+                                    want_paste_go = true;
+                                }
+                                ui.add_space(4.0);
+                                if !self.jump_modal.input.is_empty() && pill_button(ui, "清空") {
+                                    want_clear = true;
+                                }
+                                ui.add_space(4.0);
+                                if pill_button(ui, "取消") {
+                                    want_close = true;
+                                }
+                            });
+                        });
+
+                        // Candidate users list (when searching by 抖音号 / nickname with multiple hits)
+                        if !self.jump_modal.candidates.is_empty() {
+                            ui.add_space(12.0);
+                            ui.painter().line_segment(
+                                [
+                                    Pos2::new(ui.min_rect().left(), ui.cursor().top()),
+                                    Pos2::new(ui.min_rect().right(), ui.cursor().top()),
+                                ],
+                                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
+                            );
+                            ui.add_space(8.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "「{}」找到 {} 位用户（点击进入主页）",
+                                    self.jump_modal.candidates_query,
+                                    self.jump_modal.candidates.len()
+                                ))
+                                .font(FontId::proportional(12.0))
+                                .color(Color32::from_rgba_unmultiplied(255, 255, 255, 175)),
+                            );
+                            ui.add_space(6.0);
+
+                            let candidates = self.jump_modal.candidates.clone();
+                            egui::ScrollArea::vertical()
+                                .id_salt("jump_candidates_scroll")
+                                .max_height(250.0)
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 6.0;
+                                    for (idx, u) in candidates.iter().enumerate() {
+                                        let row_w = ui.available_width().max(260.0);
+                                        let (row_rect, row_resp) = ui.allocate_exact_size(
+                                            Vec2::new(row_w, 54.0),
+                                            Sense::click(),
+                                        );
+                                        if row_resp.hovered() {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        ui.painter().rect_filled(
+                                            row_rect,
+                                            CornerRadius::same(10),
+                                            if row_resp.hovered() {
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+                                            } else {
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+                                            },
+                                        );
+
+                                        let av_rect = Rect::from_center_size(
+                                            Pos2::new(row_rect.left() + 28.0, row_rect.center().y),
+                                            Vec2::splat(38.0),
+                                        );
+                                        if let Some(tex) = self.images.get(&u.avatar, 96) {
+                                            image_cache::paint_cover_image(
+                                                ui.painter(),
+                                                av_rect,
+                                                CornerRadius::same(19),
+                                                tex,
+                                                Color32::WHITE,
+                                            );
+                                        } else {
+                                            ui.painter().circle_filled(
+                                                av_rect.center(),
+                                                19.0,
+                                                author_color(&u.nickname),
+                                            );
+                                            let ch = u
+                                                .nickname
+                                                .chars()
+                                                .next()
+                                                .map(|c| c.to_uppercase().to_string())
+                                                .unwrap_or_else(|| "抖".into());
+                                            ui.painter().text(
+                                                av_rect.center(),
+                                                Align2::CENTER_CENTER,
+                                                ch,
+                                                FontId::proportional(14.0),
+                                                Color32::WHITE,
+                                            );
+                                        }
+
+                                        let text_left = av_rect.right() + 12.0;
+                                        let text_right = row_rect.right() - 62.0;
+                                        let name = if u.nickname.is_empty() {
+                                            "抖音用户"
+                                        } else {
+                                            u.nickname.as_str()
+                                        };
+                                        let name_line = if !u.handle.is_empty() {
+                                            format!("{name}  ·  抖音号 {}", u.handle)
+                                        } else {
+                                            name.to_owned()
+                                        };
+                                        let clip_painter = ui.painter().with_clip_rect(
+                                            Rect::from_min_max(
+                                                Pos2::new(text_left, row_rect.top()),
+                                                Pos2::new(text_right.max(text_left + 40.0), row_rect.bottom()),
+                                            ),
+                                        );
+                                        clip_painter.text(
+                                            Pos2::new(text_left, row_rect.top() + 17.0),
+                                            Align2::LEFT_CENTER,
+                                            name_line,
+                                            FontId::proportional(13.0),
+                                            Color32::WHITE,
+                                        );
+                                        let sub = format!(
+                                            "粉丝 {}  ·  作品 {}",
+                                            short_count(u.followers),
+                                            short_count(u.works)
+                                        );
+                                        clip_painter.text(
+                                            Pos2::new(text_left, row_rect.top() + 37.0),
+                                            Align2::LEFT_CENTER,
+                                            sub,
+                                            FontId::proportional(11.2),
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 145),
+                                        );
+
+                                        ui.painter().text(
+                                            Pos2::new(row_rect.right() - 14.0, row_rect.center().y),
+                                            Align2::RIGHT_CENTER,
+                                            "进主页 ›",
+                                            FontId::proportional(11.5),
+                                            if row_resp.hovered() {
+                                                ui_icons::ACCENT
+                                            } else {
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 130)
+                                            },
+                                        );
+
+                                        if row_resp.clicked() {
+                                            picked_user = Some(u.clone());
+                                        }
+                                        let _ = idx;
+                                    }
+                                });
+                        }
+                    });
+            });
+
+        if let Some(u) = picked_user {
+            let name = if u.nickname.is_empty() {
+                "抖音用户".to_owned()
+            } else {
+                u.nickname
+            };
+            self.jump_modal.open = false;
+            self.jump_modal.candidates.clear();
+            self.open_author_page(u.sec_uid, name.clone(), u.avatar);
+            self.show_toast(format!("已进入 @{name} 的主页"));
+        } else if want_close {
+            self.jump_modal.open = false;
+        } else if want_paste_go {
+            match read_windows_clipboard() {
+                Some(text) if !text.trim().is_empty() => {
+                    self.jump_modal.input = text.trim().to_owned();
+                    self.jump_modal.error = None;
+                    self.submit_jump();
+                }
+                _ => {
+                    self.jump_modal.error = Some("剪贴板为空或不包含文本".into());
+                }
+            }
+        } else if want_clear {
+            self.jump_modal.input.clear();
+            self.jump_modal.error = None;
+            self.jump_modal.candidates.clear();
+        } else if want_submit {
+            self.submit_jump();
         }
     }
 
@@ -4689,6 +5751,7 @@ impl PlayerApp {
 
         let mut want_load_more = false;
         let mut want_retry = false;
+        let mut clicked_author: Option<(String, String, String)> = None;
 
         let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body_rect));
         egui::ScrollArea::vertical()
@@ -4730,9 +5793,13 @@ impl PlayerApp {
                 let mut clicked_pic: Option<String> = None;
                 let inner_w = (ui.available_width() - 24.0).max(120.0);
                 for cm in &self.comments.items {
+                    let has_profile = !cm.author_sec_uid.is_empty();
                     ui.horizontal_top(|ui| {
                         ui.add_space(10.0);
-                        let (av_rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                        let (av_rect, av_resp) = ui.allocate_exact_size(
+                            Vec2::splat(30.0),
+                            if has_profile { Sense::click() } else { Sense::hover() },
+                        );
                         let av_c = av_rect.center();
                         if let Some(tex) = self.images.get(&cm.avatar, 96) {
                             image_cache::paint_cover_image(
@@ -4758,6 +5825,26 @@ impl PlayerApp {
                                 Color32::WHITE,
                             );
                         }
+                        if has_profile {
+                            if av_resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                ui.painter().circle_stroke(
+                                    av_c,
+                                    15.0,
+                                    Stroke::new(
+                                        1.5,
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 200),
+                                    ),
+                                );
+                            }
+                            if av_resp.on_hover_text("查看 TA 的主页").clicked() {
+                                clicked_author = Some((
+                                    cm.author_sec_uid.clone(),
+                                    cm.author.clone(),
+                                    cm.avatar.clone(),
+                                ));
+                            }
+                        }
 
                         ui.add_space(4.0);
                         let body_w = (inner_w - 42.0).max(80.0);
@@ -4765,11 +5852,26 @@ impl PlayerApp {
                             ui.set_max_width(body_w);
                             ui.spacing_mut().item_spacing.y = 4.0;
 
-                            ui.label(
-                                egui::RichText::new(&cm.author)
-                                    .font(FontId::proportional(12.0))
-                                    .color(Color32::from_rgba_unmultiplied(255, 255, 255, 145)),
+                            let name_resp = ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&cm.author)
+                                        .font(FontId::proportional(12.0))
+                                        .color(Color32::from_rgba_unmultiplied(255, 255, 255, 165)),
+                                )
+                                .sense(if has_profile { Sense::click() } else { Sense::hover() }),
                             );
+                            if has_profile {
+                                if name_resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if name_resp.on_hover_text("查看 TA 的主页").clicked() {
+                                    clicked_author = Some((
+                                        cm.author_sec_uid.clone(),
+                                        cm.author.clone(),
+                                        cm.avatar.clone(),
+                                    ));
+                                }
+                            }
 
                             if !cm.text.trim().is_empty() {
                                 draw_comment_rich_text(
@@ -4981,7 +6083,9 @@ impl PlayerApp {
                 }
             });
 
-        if want_load_more {
+        if let Some((sec_uid, name, avatar)) = clicked_author {
+            self.open_author_page(sec_uid, name, avatar);
+        } else if want_load_more {
             if let Some(item) = self.current().cloned() {
                 self.load_comments_for(&item, false);
             }
@@ -6653,7 +7757,8 @@ impl eframe::App for PlayerApp {
             ViewMode::Feed
             | ViewMode::AuthorPlayer
             | ViewMode::CollectionPlayer(_)
-            | ViewMode::MixPlayer => {
+            | ViewMode::MixPlayer
+            | ViewMode::DirectPlayer => {
                 let ppp = ctx.pixels_per_point();
                 let vw = (stage_rect.width() * ppp).round().max(320.0) as u32;
                 let vh = (stage_rect.height() * ppp).round().max(240.0) as u32;
@@ -6679,6 +7784,11 @@ impl eframe::App for PlayerApp {
             &ctx,
             ui.make_persistent_id("login_modal_backdrop"),
             ui.make_persistent_id("login_modal_card"),
+        );
+        self.draw_jump_modal(
+            &ctx,
+            ui.make_persistent_id("jump_modal_backdrop"),
+            ui.make_persistent_id("jump_modal_card"),
         );
         self.draw_image_lightbox(&ctx, ui.make_persistent_id("comment_image_lightbox"));
 
