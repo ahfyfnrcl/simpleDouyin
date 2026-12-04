@@ -333,6 +333,8 @@ impl Client {
     pub fn new() -> Result<Self, String> {
         let http = reqwest::blocking::Client::builder()
             .user_agent(UA)
+            .connect_timeout(std::time::Duration::from_secs(6))
+            .timeout(std::time::Duration::from_secs(15))
             .build()
             .map_err(|e| format!("http client: {e}"))?;
 

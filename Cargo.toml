@@ -1,5 +1,5 @@
 [profile.dev]
-# The spike's per-frame convert/copy is unusable unoptimized.
+# Keep UI layout, image decoding, and playback coordination responsive in dev builds.
 opt-level = 2
 
 [package]
@@ -8,8 +8,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-# glow (OpenGL) rather than wgpu: wgpu 30 and gpu-allocator disagree about the
-# windows crate version, and this app only needs one texture upload per frame.
+# Use glow to composite libmpv's OpenGL FBO textures without CPU pixel copies.
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
 egui = "0.38"
 fastrand = "2"

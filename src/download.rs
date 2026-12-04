@@ -1,40 +1,64 @@
 //! Background video downloader targeting the user's Windows Downloads folder.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, SyncSender, channel, sync_channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 
 use crate::douyin::{FeedItem, UA};
 
+const DOWNLOAD_WORKERS: usize = 2;
+const MAX_QUEUED_DOWNLOADS: usize = 32;
+
 #[derive(Clone, Copy, Debug)]
 pub struct DownloadProgress {
+    pub queued: bool,
     pub received: u64,
     pub total: u64,
 }
 
 pub enum DownloadEvent {
+    Done { path: PathBuf, quality: String },
+    Err { err: String },
+}
+
+struct DownloadJob {
+    id: String,
+    url: String,
+    target: PathBuf,
+    quality: String,
+    ctx: egui::Context,
+}
+
+enum WorkerMsg {
+    Started {
+        id: String,
+    },
+    Progress {
+        id: String,
+        received: u64,
+        total: u64,
+    },
     Done {
+        id: String,
         path: PathBuf,
         quality: String,
     },
     Err {
+        id: String,
         err: String,
     },
 }
 
-enum WorkerMsg {
-    Progress { id: String, received: u64, total: u64 },
-    Done { id: String, path: PathBuf, quality: String },
-    Err { id: String, err: String },
-}
-
 pub struct DownloadManager {
-    tx: Sender<WorkerMsg>,
+    jobs: SyncSender<DownloadJob>,
     rx: Receiver<WorkerMsg>,
+    reserved_paths: HashSet<PathBuf>,
+    targets: HashMap<String, PathBuf>,
     active: HashMap<String, DownloadProgress>,
     saved_by_id: HashMap<String, PathBuf>,
     last_saved: Option<PathBuf>,
@@ -43,9 +67,61 @@ pub struct DownloadManager {
 impl Default for DownloadManager {
     fn default() -> Self {
         let (tx, rx) = channel();
+        let (jobs, job_rx) = sync_channel::<DownloadJob>(MAX_QUEUED_DOWNLOADS);
+        let job_rx = Arc::new(Mutex::new(job_rx));
+        for _ in 0..DOWNLOAD_WORKERS {
+            let job_rx = Arc::clone(&job_rx);
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                // One reusable client per worker. Build it off the UI thread.
+                let client = reqwest::blocking::Client::builder()
+                    .user_agent(UA)
+                    .connect_timeout(Duration::from_secs(12))
+                    .timeout(Duration::from_secs(600))
+                    .build()
+                    .map_err(|e| format!("网络初始化失败：{e}"));
+                loop {
+                    let job = { job_rx.lock().unwrap().recv() };
+                    let Ok(job) = job else { break };
+                    let DownloadJob {
+                        id,
+                        url,
+                        target,
+                        quality,
+                        ctx,
+                    } = job;
+                    let _ = tx.send(WorkerMsg::Started { id: id.clone() });
+                    let result = match &client {
+                        Ok(client) => download_to_file(client, &url, &target, |received, total| {
+                            let _ = tx.send(WorkerMsg::Progress {
+                                id: id.clone(),
+                                received,
+                                total,
+                            });
+                            ctx.request_repaint();
+                        }),
+                        Err(err) => Err(err.clone()),
+                    };
+                    let msg = match result {
+                        Ok(()) => WorkerMsg::Done {
+                            id,
+                            path: target,
+                            quality,
+                        },
+                        Err(err) => WorkerMsg::Err { id, err },
+                    };
+                    if tx.send(msg).is_err() {
+                        break;
+                    }
+                    ctx.request_repaint();
+                }
+            });
+        }
         Self {
-            tx,
+            jobs,
             rx,
+            reserved_paths: HashSet::new(),
+            targets: HashMap::new(),
             active: HashMap::new(),
             saved_by_id: HashMap::new(),
             last_saved: None,
@@ -69,8 +145,8 @@ impl DownloadManager {
             .or(self.last_saved.as_deref())
     }
 
-    /// Starts downloading `item` in a background thread into the system Downloads folder.
-    /// Returns the chosen quality label on launch, or a short status message if already downloading.
+    /// Queue a download for the two-worker pool. Pending and running jobs both
+    /// count as active, preventing duplicate clicks from enqueuing the same video.
     pub fn start(
         &mut self,
         item: &FeedItem,
@@ -83,7 +159,7 @@ impl DownloadManager {
             item.play_url.clone()
         };
         if self.active.contains_key(&key) {
-            return Err("该视频正在下载中…".into());
+            return Err("该视频正在下载或排队中…".into());
         }
 
         let (url, quality) = select_download_url(item, quality_pref);
@@ -92,70 +168,75 @@ impl DownloadManager {
         }
 
         let dir = downloads_dir();
-        let target = build_unique_path(&dir, &item.author, &item.desc, &item.id);
-        let url = url.to_owned();
-        let quality = quality.to_owned();
-        let quality_ret = quality.clone();
-        let tx = self.tx.clone();
-
+        let target = unique_path(&dir, &item.author, &item.desc, &item.id, |path| {
+            path.exists()
+                || path.with_extension("mp4.part").exists()
+                || self.reserved_paths.contains(path)
+        });
+        self.jobs
+            .try_send(DownloadJob {
+                id: key.clone(),
+                url: url.to_owned(),
+                target: target.clone(),
+                quality: quality.to_owned(),
+                ctx,
+            })
+            .map_err(|err| match err {
+                std::sync::mpsc::TrySendError::Full(_) => "下载队列已满，请稍后再试".to_owned(),
+                std::sync::mpsc::TrySendError::Disconnected(_) => "下载服务已停止".to_owned(),
+            })?;
+        self.reserved_paths.insert(target.clone());
+        self.targets.insert(key.clone(), target);
         self.active.insert(
-            key.clone(),
+            key,
             DownloadProgress {
+                queued: true,
                 received: 0,
                 total: 0,
             },
         );
-
-        std::thread::spawn(move || {
-            let res = download_to_file(&url, &target, |received, total| {
-                let _ = tx.send(WorkerMsg::Progress {
-                    id: key.clone(),
-                    received,
-                    total,
-                });
-                ctx.request_repaint();
-            });
-            match res {
-                Ok(()) => {
-                    let _ = tx.send(WorkerMsg::Done {
-                        id: key,
-                        path: target,
-                        quality,
-                    });
-                }
-                Err(err) => {
-                    let _ = tx.send(WorkerMsg::Err { id: key, err });
-                }
-            }
-            ctx.request_repaint();
-        });
-
-        Ok(quality_ret)
+        Ok(quality.to_owned())
     }
 
     pub fn poll(&mut self) -> Vec<DownloadEvent> {
         let mut events = Vec::new();
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                WorkerMsg::Progress { id, received, total } => {
+                WorkerMsg::Started { id } => {
+                    if let Some(p) = self.active.get_mut(&id) {
+                        p.queued = false;
+                    }
+                }
+                WorkerMsg::Progress {
+                    id,
+                    received,
+                    total,
+                } => {
                     if let Some(p) = self.active.get_mut(&id) {
                         p.received = received;
                         p.total = total;
                     }
                 }
                 WorkerMsg::Done { id, path, quality } => {
-                    self.active.remove(&id);
+                    self.finish(&id);
                     self.saved_by_id.insert(id, path.clone());
                     self.last_saved = Some(path.clone());
                     events.push(DownloadEvent::Done { path, quality });
                 }
                 WorkerMsg::Err { id, err } => {
-                    self.active.remove(&id);
+                    self.finish(&id);
                     events.push(DownloadEvent::Err { err });
                 }
             }
         }
         events
+    }
+
+    fn finish(&mut self, id: &str) {
+        self.active.remove(id);
+        if let Some(path) = self.targets.remove(id) {
+            self.reserved_paths.remove(&path);
+        }
     }
 }
 
@@ -170,6 +251,7 @@ pub fn select_download_url<'a>(item: &'a FeedItem, quality_pref: &str) -> (&'a s
 }
 
 fn download_to_file(
+    client: &reqwest::blocking::Client,
     url: &str,
     target: &Path,
     mut on_progress: impl FnMut(u64, u64),
@@ -177,13 +259,6 @@ fn download_to_file(
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("无法创建下载目录：{e}"))?;
     }
-
-    let client = reqwest::blocking::Client::builder()
-        .user_agent(UA)
-        .connect_timeout(Duration::from_secs(12))
-        .timeout(Duration::from_secs(600))
-        .build()
-        .map_err(|e| format!("网络初始化失败：{e}"))?;
 
     let mut resp = client
         .get(url)
@@ -196,7 +271,10 @@ fn download_to_file(
 
     let total = resp.content_length().unwrap_or(0);
     let part_path = target.with_extension("mp4.part");
-    let mut file = std::fs::File::create(&part_path)
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part_path)
         .map_err(|e| format!("无法写入文件：{e}"))?;
 
     let mut buf = [0u8; 64 * 1024];
@@ -363,7 +441,18 @@ pub fn sanitize_filename_part(raw: &str, max_chars: usize) -> String {
     out.trim().trim_end_matches('.').to_owned()
 }
 
-pub fn build_unique_path(dir: &Path, author: &str, desc: &str, id: &str) -> PathBuf {
+#[cfg(test)]
+fn build_unique_path(dir: &Path, author: &str, desc: &str, id: &str) -> PathBuf {
+    unique_path(dir, author, desc, id, Path::exists)
+}
+
+fn unique_path(
+    dir: &Path,
+    author: &str,
+    desc: &str,
+    id: &str,
+    occupied: impl Fn(&Path) -> bool,
+) -> PathBuf {
     let a = sanitize_filename_part(author, 20);
     let d = sanitize_filename_part(desc, 28);
     let id_clean = sanitize_filename_part(id, 24);
@@ -380,16 +469,21 @@ pub fn build_unique_path(dir: &Path, author: &str, desc: &str, id: &str) -> Path
     }
 
     let first = dir.join(format!("{base}.mp4"));
-    if !first.exists() {
+    if !occupied(&first) {
         return first;
     }
     for n in 2..=999 {
         let candidate = dir.join(format!("{base} ({n}).mp4"));
-        if !candidate.exists() {
+        if !occupied(&candidate) {
             return candidate;
         }
     }
-    dir.join(format!("{base}_{}.mp4", fastrand::u32(..)))
+    loop {
+        let candidate = dir.join(format!("{base}_{}.mp4", fastrand::u64(..)));
+        if !occupied(&candidate) {
+            return candidate;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -397,8 +491,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reserved_filenames_are_not_reused() {
+        let dir = Path::new("downloads");
+        let first = unique_path(dir, "author", "desc", "id", |_| false);
+        let next = unique_path(dir, "author", "desc", "id", |p| p == first);
+        assert_ne!(first, next);
+        assert!(next.to_string_lossy().contains("(2)"));
+    }
+
+    #[test]
+    fn queued_and_running_states_and_reservations_are_cleared() {
+        // Use an unconsumed bounded queue, without touching the real Downloads folder.
+        let (jobs, _job_rx) = sync_channel(MAX_QUEUED_DOWNLOADS);
+        let (tx, rx) = channel();
+        let target = PathBuf::from("test.mp4");
+        let mut manager = DownloadManager {
+            jobs,
+            rx,
+            reserved_paths: HashSet::from([target.clone()]),
+            targets: HashMap::from([("id".to_owned(), target.clone())]),
+            active: HashMap::from([(
+                "id".to_owned(),
+                DownloadProgress {
+                    queued: true,
+                    received: 0,
+                    total: 0,
+                },
+            )]),
+            saved_by_id: HashMap::new(),
+            last_saved: None,
+        };
+        assert!(manager.active_progress("id").unwrap().queued);
+        tx.send(WorkerMsg::Started { id: "id".into() }).unwrap();
+        manager.poll();
+        assert!(!manager.active_progress("id").unwrap().queued);
+        tx.send(WorkerMsg::Err {
+            id: "id".into(),
+            err: "test".into(),
+        })
+        .unwrap();
+        assert_eq!(manager.poll().len(), 1);
+        assert!(manager.active_progress("id").is_none());
+        assert!(!manager.reserved_paths.contains(&target));
+        assert!(manager.targets.is_empty());
+    }
+
+    #[test]
     fn sanitize_and_filename_shape() {
-        assert_eq!(sanitize_filename_part("测试: /作者*?\n名.", 20), "测试 作者 名");
+        assert_eq!(
+            sanitize_filename_part("测试: /作者*?\n名.", 20),
+            "测试 作者 名"
+        );
         let dir = Path::new("C:\\nonexistent_medouyin_test_dir");
         let p = build_unique_path(dir, "张三", "今天天气真好#生活", "7123456");
         assert_eq!(

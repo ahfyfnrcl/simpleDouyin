@@ -2,7 +2,6 @@
 //! smooth 60fps renderer, and persisted playback settings.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::time::Instant;
 
 use eframe::egui::{self, Color32, CornerRadius, FontId, Pos2, Rect, Vec2};
@@ -65,34 +64,6 @@ impl Default for AppSettings {
             loudness_norm: true,
             danmaku: DanmakuSettings::default(),
         }
-    }
-}
-
-fn settings_path() -> PathBuf {
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        if !appdata.trim().is_empty() {
-            return PathBuf::from(appdata).join("douyin-egui").join("settings.json");
-        }
-    }
-    PathBuf::from(".douyin-egui-settings.json")
-}
-
-pub fn load_settings() -> AppSettings {
-    let Ok(raw) = std::fs::read_to_string(settings_path()) else {
-        return AppSettings::default();
-    };
-    let mut parsed: AppSettings = serde_json::from_str(&raw).unwrap_or_default();
-    parsed.danmaku.clamp();
-    parsed
-}
-
-pub fn save_settings(settings: &AppSettings) {
-    let path = settings_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(settings) {
-        let _ = std::fs::write(path, json);
     }
 }
 
