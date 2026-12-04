@@ -1,19 +1,22 @@
-//! libmpv playback engine: software-renders directly into an `egui::ColorImage`
-//! at the actual display resolution, strictly gated on `START_FILE` ->
-//! `PLAYBACK_RESTART` so switching videos never flashes a stale frame from the
-//! previous clip.
+//! libmpv hardware-accelerated OpenGL playback engine: renders decoded frames
+//! directly into an OpenGL FBO texture registered with `egui_glow` (zero CPU
+//! pixel readback, zero per-frame texture upload), strictly gated on
+//! `START_FILE` -> `PLAYBACK_RESTART` so switching videos never flashes a stale
+//! frame from the previous clip.
 //!
 //! Designed to run in a dual-instance active/standby pair: the standby player
-//! opens the next video paused & muted, buffers ahead in RAM and decodes
-//! frame 0, so promoting it to active starts playback virtually instantaneously.
+//! opens the next video paused & muted, buffers ahead purely in RAM
+//! (`cache-on-disk=no`), and pre-renders frame 0 into its GPU FBO so promoting
+//! it to active starts playback virtually instantaneously.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use eframe::glow::{self, HasContext as _};
 
 use crate::douyin::LoudnessMeta;
 
@@ -32,14 +35,6 @@ pub fn compute_loudness_gain_db(meta: LoudnessMeta) -> f32 {
     gain_db
 }
 
-const _: () = assert!(std::mem::size_of::<egui::Color32>() == 4);
-
-pub struct VideoFrame {
-    pub image: egui::ColorImage,
-    pub aspect: f32,
-    pub load_seq: u64,
-}
-
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Status {
     pub pos: f64,
@@ -47,6 +42,17 @@ pub struct Status {
     pub paused: bool,
     pub eof_reached: bool,
     pub load_seq: u64,
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+struct RenderGate {
+    /// Non-zero only after `START_FILE(path == target_url)` -> `PLAYBACK_RESTART`
+    /// and valid video dimensions have been observed.
+    ready_seq: u64,
+    src_w: u32,
+    src_h: u32,
+    /// Last `load_seq` actually rendered into this player's GPU FBO.
+    rendered_seq: u64,
 }
 
 pub enum Command {
@@ -83,47 +89,630 @@ pub enum Command {
         enabled: bool,
         meta: Option<LoudnessMeta>,
     },
+    Shutdown,
+}
+
+#[cfg(target_os = "windows")]
+struct UpdateNotify {
+    dirty: AtomicBool,
+    ctx: egui::Context,
+}
+
+#[cfg(target_os = "windows")]
+struct MpvHandlePtr(*mut libmpv2_sys::mpv_handle);
+#[cfg(target_os = "windows")]
+unsafe impl Send for MpvHandlePtr {}
+
+#[cfg(target_os = "windows")]
+struct GlSurface {
+    rctx: Option<*mut libmpv2_sys::mpv_render_context>,
+    notify_ptr: *const UpdateNotify,
+    fbo: Option<glow::Framebuffer>,
+    tex: Option<glow::Texture>,
+    tex_id: Option<egui::TextureId>,
+    tex_w: u32,
+    tex_h: u32,
+    snap_fbo: Option<glow::Framebuffer>,
+    snap_tex: Option<glow::Texture>,
+    snap_tex_id: Option<egui::TextureId>,
+    snap_w: u32,
+    snap_h: u32,
+    snap_valid: bool,
+    pending_snapshot: bool,
+}
+
+#[cfg(target_os = "windows")]
+unsafe impl Send for GlSurface {}
+
+#[cfg(target_os = "windows")]
+impl GlSurface {
+    fn new_with_gl(
+        handle: *mut libmpv2_sys::mpv_handle,
+        gl: &glow::Context,
+        notify: Arc<UpdateNotify>,
+    ) -> Result<Self, String> {
+        use libmpv2_sys as sys;
+        use std::ffi::c_void;
+        use std::ptr;
+
+        unsafe {
+            let (tex, fbo) = create_rgba_fbo(gl, 2, 2)?;
+            let (snap_tex, snap_fbo) = create_rgba_fbo(gl, 2, 2)?;
+
+            let mut gl_init = sys::mpv_opengl_init_params {
+                get_proc_address: Some(win_gl_get_proc_address),
+                get_proc_address_ctx: ptr::null_mut(),
+            };
+            let mut params = [
+                sys::mpv_render_param {
+                    type_: sys::mpv_render_param_type_MPV_RENDER_PARAM_API_TYPE,
+                    data: sys::MPV_RENDER_API_TYPE_OPENGL.as_ptr() as *mut c_void,
+                },
+                sys::mpv_render_param {
+                    type_: sys::mpv_render_param_type_MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
+                    data: &mut gl_init as *mut sys::mpv_opengl_init_params as *mut c_void,
+                },
+                sys::mpv_render_param {
+                    type_: 0,
+                    data: ptr::null_mut(),
+                },
+            ];
+            let mut rctx: *mut sys::mpv_render_context = ptr::null_mut();
+            let rc = sys::mpv_render_context_create(&mut rctx, handle, params.as_mut_ptr());
+            if rc < 0 || rctx.is_null() {
+                gl.delete_framebuffer(fbo);
+                gl.delete_texture(tex);
+                gl.delete_framebuffer(snap_fbo);
+                gl.delete_texture(snap_tex);
+                return Err(format!("mpv_render_context_create(opengl) failed: {rc}"));
+            }
+
+            let notify_ptr = Arc::into_raw(notify);
+            sys::mpv_render_context_set_update_callback(
+                rctx,
+                Some(mpv_update_cb),
+                notify_ptr as *mut c_void,
+            );
+
+            Ok(Self {
+                rctx: Some(rctx),
+                notify_ptr,
+                fbo: Some(fbo),
+                tex: Some(tex),
+                tex_id: None,
+                tex_w: 2,
+                tex_h: 2,
+                snap_fbo: Some(snap_fbo),
+                snap_tex: Some(snap_tex),
+                snap_tex_id: None,
+                snap_w: 2,
+                snap_h: 2,
+                snap_valid: false,
+                pending_snapshot: false,
+            })
+        }
+    }
+
+    fn ensure_registered(&mut self, frame: &mut eframe::Frame) {
+        if self.tex_id.is_none() {
+            if let Some(tex) = self.tex {
+                self.tex_id = Some(frame.register_native_glow_texture(tex));
+            }
+        }
+        if self.snap_tex_id.is_none() {
+            if let Some(stex) = self.snap_tex {
+                self.snap_tex_id = Some(frame.register_native_glow_texture(stex));
+            }
+        }
+    }
+
+    /// Runs on the OpenGL thread inside `egui_glow::CallbackFn`.
+    fn render_on_gl(
+        &mut self,
+        gl: &glow::Context,
+        gate: &Arc<Mutex<RenderGate>>,
+        viewport_w: &Arc<AtomicU32>,
+        viewport_h: &Arc<AtomicU32>,
+        notify: &Arc<UpdateNotify>,
+    ) {
+        use libmpv2_sys as sys;
+        use std::ffi::c_void;
+        use std::ptr;
+
+        let Some(rctx) = self.rctx else { return };
+        let (Some(fbo), Some(tex)) = (self.fbo, self.tex) else {
+            return;
+        };
+
+        // 1) If a video-switch snapshot was requested, GPU-blit the previous live frame
+        //    into `snap_fbo` before rendering the incoming video into `fbo`.
+        if self.pending_snapshot {
+            self.pending_snapshot = false;
+            if let (Some(sfbo), Some(stex)) = (self.snap_fbo, self.snap_tex) {
+                let prev_rendered = gate.lock().map(|g| g.rendered_seq).unwrap_or(0);
+                if prev_rendered != 0 && self.tex_w > 2 && self.tex_h > 2 {
+                    unsafe {
+                        let prev_draw_fb = gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING);
+                        let prev_read_fb = gl.get_parameter_i32(glow::READ_FRAMEBUFFER_BINDING);
+                        gl.disable(glow::SCISSOR_TEST);
+                        if self.snap_w != self.tex_w || self.snap_h != self.tex_h {
+                            resize_rgba_tex(gl, stex, self.tex_w, self.tex_h);
+                            self.snap_w = self.tex_w;
+                            self.snap_h = self.tex_h;
+                        }
+                        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo));
+                        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(sfbo));
+                        gl.blit_framebuffer(
+                            0,
+                            0,
+                            self.tex_w as i32,
+                            self.tex_h as i32,
+                            0,
+                            0,
+                            self.snap_w as i32,
+                            self.snap_h as i32,
+                            glow::COLOR_BUFFER_BIT,
+                            glow::NEAREST,
+                        );
+                        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, fb_from_i32(prev_draw_fb));
+                        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, fb_from_i32(prev_read_fb));
+                    }
+                    self.snap_valid = true;
+                }
+            }
+        }
+
+        // 2) Gate on `START_FILE` -> `PLAYBACK_RESTART` so stale frames are never rendered.
+        let g = gate.lock().map(|g| *g).unwrap_or_default();
+        if g.ready_seq == 0 || g.src_w == 0 || g.src_h == 0 {
+            return;
+        }
+
+        let max_w = viewport_w.load(Ordering::Relaxed);
+        let max_h = viewport_h.load(Ordering::Relaxed);
+        let (rw, rh) = compute_render_size(g.src_w, g.src_h, max_w, max_h);
+
+        let dirty = notify.dirty.swap(false, Ordering::AcqRel);
+        let flags = unsafe { sys::mpv_render_context_update(rctx) };
+        let has_new_frame =
+            (flags & sys::mpv_render_update_flag_MPV_RENDER_UPDATE_FRAME as u64) != 0;
+        let need_render =
+            has_new_frame || dirty || g.rendered_seq != g.ready_seq || self.tex_w != rw || self.tex_h != rh;
+        if !need_render {
+            return;
+        }
+
+        unsafe {
+            let prev_draw_fb = gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING);
+            let prev_read_fb = gl.get_parameter_i32(glow::READ_FRAMEBUFFER_BINDING);
+
+            gl.disable(glow::SCISSOR_TEST);
+            if self.tex_w != rw || self.tex_h != rh {
+                resize_rgba_tex(gl, tex, rw, rh);
+                self.tex_w = rw;
+                self.tex_h = rh;
+            }
+
+            let mut mpv_fbo = sys::mpv_opengl_fbo {
+                fbo: fbo.0.get() as std::os::raw::c_int,
+                w: rw as std::os::raw::c_int,
+                h: rh as std::os::raw::c_int,
+                internal_format: glow::RGBA8 as std::os::raw::c_int,
+            };
+            // FLIP_Y = 0 writes video top to row 0 (OpenGL texture v=0), matching egui's top-left UV (0, 0).
+            let mut flip_y: std::os::raw::c_int = 0;
+            let mut block_for_target: std::os::raw::c_int = 0;
+            let mut render_params = [
+                sys::mpv_render_param {
+                    type_: sys::mpv_render_param_type_MPV_RENDER_PARAM_OPENGL_FBO,
+                    data: &mut mpv_fbo as *mut sys::mpv_opengl_fbo as *mut c_void,
+                },
+                sys::mpv_render_param {
+                    type_: sys::mpv_render_param_type_MPV_RENDER_PARAM_FLIP_Y,
+                    data: &mut flip_y as *mut std::os::raw::c_int as *mut c_void,
+                },
+                sys::mpv_render_param {
+                    type_: sys::mpv_render_param_type_MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+                    data: &mut block_for_target as *mut std::os::raw::c_int as *mut c_void,
+                },
+                sys::mpv_render_param {
+                    type_: 0,
+                    data: ptr::null_mut(),
+                },
+            ];
+
+            let rc = sys::mpv_render_context_render(rctx, render_params.as_mut_ptr());
+            if rc >= 0 {
+                sys::mpv_render_context_report_swap(rctx);
+                if let Ok(mut guard) = gate.lock() {
+                    if guard.ready_seq == g.ready_seq {
+                        guard.rendered_seq = g.ready_seq;
+                    }
+                }
+            } else {
+                eprintln!("mpv: opengl render failed ({rc})");
+            }
+
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, fb_from_i32(prev_draw_fb));
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, fb_from_i32(prev_read_fb));
+        }
+    }
+
+    fn destroy(&mut self, gl: Option<&glow::Context>) {
+        use libmpv2_sys as sys;
+        use std::ptr;
+
+        if let Some(rctx) = self.rctx.take() {
+            unsafe {
+                sys::mpv_render_context_set_update_callback(rctx, None, ptr::null_mut());
+                sys::mpv_render_context_free(rctx);
+            }
+        }
+        if !self.notify_ptr.is_null() {
+            unsafe {
+                drop(Arc::from_raw(self.notify_ptr));
+            }
+            self.notify_ptr = ptr::null();
+        }
+        if let Some(gl) = gl {
+            unsafe {
+                if let Some(fbo) = self.fbo.take() {
+                    gl.delete_framebuffer(fbo);
+                }
+                if let Some(sfbo) = self.snap_fbo.take() {
+                    gl.delete_framebuffer(sfbo);
+                }
+                // Only delete textures if they were never handed off to egui_glow::Painter.
+                if self.tex_id.is_none() {
+                    if let Some(tex) = self.tex.take() {
+                        gl.delete_texture(tex);
+                    }
+                }
+                if self.snap_tex_id.is_none() {
+                    if let Some(stex) = self.snap_tex.take() {
+                        gl.delete_texture(stex);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn fb_from_i32(id: i32) -> Option<glow::Framebuffer> {
+    std::num::NonZeroU32::new(id.max(0) as u32).map(glow::NativeFramebuffer)
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn create_rgba_fbo(
+    gl: &glow::Context,
+    w: u32,
+    h: u32,
+) -> Result<(glow::Texture, glow::Framebuffer), String> {
+    let prev_draw_fb = unsafe { gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING) };
+    let tex = unsafe { gl.create_texture() }.map_err(|e| format!("gl create_texture: {e}"))?;
+    unsafe {
+        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_S,
+            glow::CLAMP_TO_EDGE as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_T,
+            glow::CLAMP_TO_EDGE as i32,
+        );
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::RGBA8 as i32,
+            w as i32,
+            h as i32,
+            0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(None),
+        );
+        gl.bind_texture(glow::TEXTURE_2D, None);
+    }
+
+    let fbo = unsafe { gl.create_framebuffer() }.map_err(|e| format!("gl create_framebuffer: {e}"))?;
+    unsafe {
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+        gl.framebuffer_texture_2d(
+            glow::FRAMEBUFFER,
+            glow::COLOR_ATTACHMENT0,
+            glow::TEXTURE_2D,
+            Some(tex),
+            0,
+        );
+        let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, fb_from_i32(prev_draw_fb));
+        if status != glow::FRAMEBUFFER_COMPLETE {
+            gl.delete_framebuffer(fbo);
+            gl.delete_texture(tex);
+            return Err(format!("gl FBO incomplete: 0x{status:x}"));
+        }
+    }
+    Ok((tex, fbo))
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn resize_rgba_tex(gl: &glow::Context, tex: glow::Texture, w: u32, h: u32) {
+    unsafe {
+        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::RGBA8 as i32,
+            w as i32,
+            h as i32,
+            0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(None),
+        );
+        gl.bind_texture(glow::TEXTURE_2D, None);
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "C" fn mpv_update_cb(cb_ctx: *mut std::ffi::c_void) {
+    if !cb_ctx.is_null() {
+        let notify = unsafe { &*(cb_ctx as *const UpdateNotify) };
+        notify.dirty.store(true, Ordering::Release);
+        notify.ctx.request_repaint();
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "C" fn win_gl_get_proc_address(
+    _ctx: *mut std::ffi::c_void,
+    name: *const std::os::raw::c_char,
+) -> *mut std::ffi::c_void {
+    #[link(name = "opengl32")]
+    unsafe extern "system" {
+        fn wglGetProcAddress(lpszProc: *const std::os::raw::c_char) -> *mut std::ffi::c_void;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleA(lpModuleName: *const std::os::raw::c_char) -> *mut std::ffi::c_void;
+        fn GetProcAddress(
+            hModule: *mut std::ffi::c_void,
+            lpProcName: *const std::os::raw::c_char,
+        ) -> *mut std::ffi::c_void;
+    }
+    if name.is_null() {
+        return std::ptr::null_mut();
+    }
+    let p = unsafe { wglGetProcAddress(name) };
+    let addr = p as usize;
+    if addr != 0 && addr != 1 && addr != 2 && addr != 3 && addr != usize::MAX {
+        return p;
+    }
+    let gl_mod = unsafe { GetModuleHandleA(c"opengl32.dll".as_ptr()) };
+    if gl_mod.is_null() {
+        return std::ptr::null_mut();
+    }
+    unsafe { GetProcAddress(gl_mod, name) }
 }
 
 pub struct Player {
     commands: Sender<Command>,
-    latest_frame: Arc<Mutex<Option<VideoFrame>>>,
     status: Arc<Mutex<Status>>,
+    hwdec: Arc<Mutex<String>>,
+    gate: Arc<Mutex<RenderGate>>,
     viewport_w: Arc<AtomicU32>,
     viewport_h: Arc<AtomicU32>,
+    #[cfg(target_os = "windows")]
+    notify: Arc<UpdateNotify>,
+    #[cfg(target_os = "windows")]
+    surface: Arc<Mutex<Option<GlSurface>>>,
     next_seq: u64,
     current_url: String,
     current_id: String,
 }
 
 impl Player {
-    pub fn spawn(ctx: egui::Context) -> Self {
+    pub fn spawn(ctx: egui::Context, gl: Option<Arc<glow::Context>>) -> Self {
         let (cmd_tx, cmd_rx) = channel();
-        let latest_frame = Arc::new(Mutex::new(None));
         let status = Arc::new(Mutex::new(Status::default()));
+        let hwdec = Arc::new(Mutex::new(String::new()));
+        let gate = Arc::new(Mutex::new(RenderGate::default()));
         let viewport_w = Arc::new(AtomicU32::new(1280));
         let viewport_h = Arc::new(AtomicU32::new(720));
 
-        let shared_frame = Arc::clone(&latest_frame);
-        let shared_status = Arc::clone(&status);
-        let vw = Arc::clone(&viewport_w);
-        let vh = Arc::clone(&viewport_h);
-        thread::spawn(move || {
-            if let Err(e) = run(cmd_rx, shared_frame, shared_status, vw, vh, ctx) {
-                eprintln!("mpv: {e}");
-            }
+        #[cfg(target_os = "windows")]
+        let notify = Arc::new(UpdateNotify {
+            dirty: AtomicBool::new(false),
+            ctx: ctx.clone(),
         });
+
+        #[cfg(target_os = "windows")]
+        let surface = {
+            match init_mpv_handle() {
+                Ok(handle) => {
+                    let surf = match gl.as_deref() {
+                        Some(gl_ctx) => match GlSurface::new_with_gl(handle, gl_ctx, Arc::clone(&notify)) {
+                            Ok(s) => Some(s),
+                            Err(e) => {
+                                eprintln!("mpv gl surface: {e}");
+                                None
+                            }
+                        },
+                        None => {
+                            eprintln!("mpv: eframe CreationContext has no OpenGL context");
+                            None
+                        }
+                    };
+                    let handle_ptr = MpvHandlePtr(handle);
+                    let shared_status = Arc::clone(&status);
+                    let shared_hwdec = Arc::clone(&hwdec);
+                    let shared_gate = Arc::clone(&gate);
+                    let worker_ctx = ctx.clone();
+                    thread::spawn(move || {
+                        run_worker(
+                            handle_ptr,
+                            cmd_rx,
+                            shared_status,
+                            shared_hwdec,
+                            shared_gate,
+                            worker_ctx,
+                        );
+                    });
+                    Arc::new(Mutex::new(surf))
+                }
+                Err(e) => {
+                    eprintln!("mpv init: {e}");
+                    Arc::new(Mutex::new(None))
+                }
+            }
+        };
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (cmd_rx, gl, ctx);
+        }
 
         Self {
             commands: cmd_tx,
-            latest_frame,
             status,
+            hwdec,
+            gate,
             viewport_w,
             viewport_h,
+            #[cfg(target_os = "windows")]
+            notify,
+            #[cfg(target_os = "windows")]
+            surface,
             next_seq: 0,
             current_url: String::new(),
             current_id: String::new(),
         }
+    }
+
+    /// Registers this player's GPU FBO textures with `egui_glow` once.
+    pub fn ensure_gl_textures(&self, frame: &mut eframe::Frame) {
+        #[cfg(target_os = "windows")]
+        if let Ok(mut guard) = self.surface.lock() {
+            if let Some(s) = guard.as_mut() {
+                s.ensure_registered(frame);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = frame;
+    }
+
+    /// Requests a GPU-to-GPU snapshot blit of the currently displayed frame before
+    /// the next video overwrites the live FBO (used for smooth slide transitions).
+    pub fn request_snapshot(&self) {
+        #[cfg(target_os = "windows")]
+        if let Ok(mut guard) = self.surface.lock() {
+            if let Some(s) = guard.as_mut() {
+                s.pending_snapshot = true;
+            }
+        }
+    }
+
+    /// Returns the `egui::TextureId` of this player's live GPU FBO texture.
+    pub fn texture_id(&self) -> Option<egui::TextureId> {
+        #[cfg(target_os = "windows")]
+        {
+            self.surface
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().and_then(|s| s.tex_id))
+        }
+        #[cfg(not(target_os = "windows"))]
+        None
+    }
+
+    /// Returns the `egui::TextureId` of the GPU snapshot FBO texture (if valid or pending).
+    pub fn snapshot_texture_id(&self) -> Option<egui::TextureId> {
+        #[cfg(target_os = "windows")]
+        {
+            self.surface.lock().ok().and_then(|g| {
+                g.as_ref()
+                    .filter(|s| s.snap_valid || s.pending_snapshot)
+                    .and_then(|s| s.snap_tex_id)
+            })
+        }
+        #[cfg(not(target_os = "windows"))]
+        None
+    }
+
+    /// Returns `(aspect_ratio)` when this player has passed the two-phase load barrier for `seq`.
+    pub fn ready_aspect(&self, seq: u64) -> Option<f32> {
+        if seq == 0 {
+            return None;
+        }
+        let g = self.gate.lock().ok()?;
+        if g.ready_seq == seq && g.src_w > 0 && g.src_h > 0 {
+            Some(g.src_w as f32 / g.src_h as f32)
+        } else {
+            None
+        }
+    }
+
+    /// True if a pre-warmed standby player has passed the load barrier and hasn't rendered frame 0 yet.
+    pub fn needs_standby_pre_render(&self) -> bool {
+        self.gate
+            .lock()
+            .map(|g| g.ready_seq != 0 && g.src_w > 0 && g.src_h > 0 && g.rendered_seq != g.ready_seq)
+            .unwrap_or(false)
+    }
+
+    /// Creates an `egui::PaintCallback` that renders the latest mpv frame into this
+    /// player's GPU FBO on the OpenGL thread (runs strictly before `painter.image`).
+    pub fn paint_callback(&self, rect: egui::Rect) -> Option<egui::PaintCallback> {
+        #[cfg(target_os = "windows")]
+        {
+            let surface = Arc::clone(&self.surface);
+            let gate = Arc::clone(&self.gate);
+            let vw = Arc::clone(&self.viewport_w);
+            let vh = Arc::clone(&self.viewport_h);
+            let notify = Arc::clone(&self.notify);
+            Some(egui::PaintCallback {
+                rect,
+                callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |_info, painter| {
+                    if let Ok(mut guard) = surface.lock() {
+                        if let Some(s) = guard.as_mut() {
+                            s.render_on_gl(painter.gl(), &gate, &vw, &vh, &notify);
+                        }
+                    }
+                })),
+            })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = rect;
+            None
+        }
+    }
+
+    /// Frees the OpenGL render context and FBOs cleanly on exit (must run on GL thread).
+    pub fn destroy_gl(&self, gl: Option<&glow::Context>) {
+        #[cfg(target_os = "windows")]
+        if let Ok(mut guard) = self.surface.lock() {
+            if let Some(mut s) = guard.take() {
+                s.destroy(gl);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = gl;
+        let _ = self.commands.send(Command::Shutdown);
+    }
+
+    /// Returns mpv's active hardware decoder name (e.g. `"d3d11va"`, `"dxva2"`, `"nvdec"`),
+    /// or empty string if software decoding.
+    pub fn hwdec_current(&self) -> String {
+        self.hwdec
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -202,8 +791,10 @@ impl Player {
         let seq = self.next_seq;
         self.current_id = id.to_string();
         self.current_url = url.to_string();
-        if let Ok(mut slot) = self.latest_frame.lock() {
-            *slot = None;
+        if let Ok(mut g) = self.gate.lock() {
+            g.ready_seq = 0;
+            g.src_w = 0;
+            g.src_h = 0;
         }
         let _ = self.commands.send(Command::Load {
             url: url.to_string(),
@@ -244,8 +835,10 @@ impl Player {
     pub fn stop(&mut self) {
         self.current_id.clear();
         self.current_url.clear();
-        if let Ok(mut slot) = self.latest_frame.lock() {
-            *slot = None;
+        if let Ok(mut g) = self.gate.lock() {
+            g.ready_seq = 0;
+            g.src_w = 0;
+            g.src_h = 0;
         }
         let _ = self.commands.send(Command::Stop);
     }
@@ -293,9 +886,6 @@ impl Player {
     pub fn status(&self) -> Status {
         *self.status.lock().expect("status lock")
     }
-    pub fn take_frame(&self) -> Option<VideoFrame> {
-        self.latest_frame.lock().ok()?.take()
-    }
 }
 
 fn compute_render_size(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
@@ -311,17 +901,9 @@ fn compute_render_size(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, 
 }
 
 #[cfg(target_os = "windows")]
-fn run(
-    commands: Receiver<Command>,
-    latest_frame: Arc<Mutex<Option<VideoFrame>>>,
-    status: Arc<Mutex<Status>>,
-    viewport_w: Arc<AtomicU32>,
-    viewport_h: Arc<AtomicU32>,
-    ctx: egui::Context,
-) -> Result<(), String> {
+fn init_mpv_handle() -> Result<*mut libmpv2_sys::mpv_handle, String> {
     use libmpv2_sys as sys;
-    use std::ffi::{CString, c_void};
-    use std::ptr;
+    use std::ffi::CString;
 
     unsafe {
         let handle = sys::mpv_create();
@@ -340,12 +922,14 @@ fn run(
         set("terminal", "no");
         set("vo", "libmpv");
         set("hwdec", "auto-safe");
+        set("gpu-hwdec-interop", "auto");
         set("audio-display", "no");
         set("keep-open", "yes");
         set("loop-file", "inf");
         set("idle", "yes");
         set("osc", "no");
         set("cache", "yes");
+        set("cache-on-disk", "no");
         set("demuxer-max-bytes", "24MiB");
         set("demuxer-readahead-secs", "12");
         set(
@@ -356,25 +940,29 @@ fn run(
 
         let rc = sys::mpv_initialize(handle);
         if rc < 0 {
+            sys::mpv_terminate_destroy(handle);
             return Err(format!("mpv_initialize failed: {rc}"));
         }
+        Ok(handle)
+    }
+}
 
-        let mut rctx: *mut sys::mpv_render_context = ptr::null_mut();
-        let mut params = [
-            sys::mpv_render_param {
-                type_: sys::mpv_render_param_type_MPV_RENDER_PARAM_API_TYPE,
-                data: sys::MPV_RENDER_API_TYPE_SW.as_ptr() as *mut c_void,
-            },
-            sys::mpv_render_param {
-                type_: 0,
-                data: ptr::null_mut(),
-            },
-        ];
-        let rc = sys::mpv_render_context_create(&mut rctx, handle, params.as_mut_ptr());
-        if rc < 0 {
-            return Err(format!("mpv_render_context_create failed: {rc}"));
-        }
+#[cfg(target_os = "windows")]
+fn run_worker(
+    handle_ptr: MpvHandlePtr,
+    commands: Receiver<Command>,
+    status: Arc<Mutex<Status>>,
+    hwdec: Arc<Mutex<String>>,
+    gate: Arc<Mutex<RenderGate>>,
+    ctx: egui::Context,
+) {
+    use libmpv2_sys as sys;
+    use std::ffi::{CString, c_void};
+    use std::ptr;
 
+    let handle = handle_ptr.0;
+
+    unsafe {
         let prop = |name: &str| CString::new(name).unwrap();
         let c_dwidth = prop("dwidth");
         let c_dheight = prop("dheight");
@@ -390,7 +978,7 @@ fn run(
         let c_loop = prop("loop-file");
         let c_af = prop("af");
         let c_path = prop("path");
-        let c_fmt = CString::new("rgba").unwrap();
+        let c_hwdec_cur = prop("hwdec-current");
         let c_yes = prop("yes");
         let c_no = prop("no");
         let c_inf = prop("inf");
@@ -413,7 +1001,8 @@ fn run(
                     let _ = sys::mpv_set_property_string(handle, c_af.as_ptr(), fallback.as_ptr());
                 }
             } else {
-                let dyn_af = CString::new("lavfi=[dynaudnorm=f=150:g=15:p=0.90:m=5.0:r=0.5]").unwrap();
+                let dyn_af =
+                    CString::new("lavfi=[dynaudnorm=f=150:g=15:p=0.90:m=5.0:r=0.5]").unwrap();
                 let rc = sys::mpv_set_property_string(handle, c_af.as_ptr(), dyn_af.as_ptr());
                 if rc < 0 {
                     let _ = sys::mpv_set_property_string(handle, c_af.as_ptr(), c_empty.as_ptr());
@@ -434,6 +1023,10 @@ fn run(
         loop {
             while let Ok(command) = commands.try_recv() {
                 match command {
+                    Command::Shutdown => {
+                        sys::mpv_terminate_destroy(handle);
+                        return;
+                    }
                     Command::Load {
                         url,
                         seq,
@@ -515,8 +1108,10 @@ fn run(
                         playback_ready = false;
                         is_standby = start_paused;
                         loaded_at = Instant::now();
-                        if let Ok(mut slot) = latest_frame.lock() {
-                            *slot = None;
+                        if let Ok(mut g) = gate.lock() {
+                            g.ready_seq = 0;
+                            g.src_w = 0;
+                            g.src_h = 0;
                         }
                         if let Ok(mut s) = status.lock() {
                             s.pos = 0.0;
@@ -590,8 +1185,10 @@ fn run(
                         is_standby = true;
                         src_w = 0;
                         src_h = 0;
-                        if let Ok(mut slot) = latest_frame.lock() {
-                            *slot = None;
+                        if let Ok(mut g) = gate.lock() {
+                            g.ready_seq = 0;
+                            g.src_w = 0;
+                            g.src_h = 0;
                         }
                     }
                     Command::TogglePause => {
@@ -679,7 +1276,7 @@ fn run(
                 }
             }
 
-            // Drain mpv events to advance the strict load barrier.
+            // Drain mpv events to advance the strict two-phase load barrier.
             loop {
                 let ev = sys::mpv_wait_event(handle, 0.0);
                 if ev.is_null() {
@@ -713,6 +1310,33 @@ fn run(
                         src_w = 0;
                         src_h = 0;
                     }
+                }
+            }
+
+            // Once playback_ready is true, publish verified dimensions to the GL render gate.
+            if current_seq != 0 && started_target && playback_ready && (src_w <= 0 || src_h <= 0) {
+                let rc = sys::mpv_get_property(
+                    handle,
+                    c_dwidth.as_ptr(),
+                    sys::mpv_format_MPV_FORMAT_INT64,
+                    &mut src_w as *mut i64 as *mut c_void,
+                );
+                let _ = sys::mpv_get_property(
+                    handle,
+                    c_dheight.as_ptr(),
+                    sys::mpv_format_MPV_FORMAT_INT64,
+                    &mut src_h as *mut i64 as *mut c_void,
+                );
+                if rc >= 0 && src_w > 0 && src_h > 0 {
+                    if let Ok(mut g) = gate.lock() {
+                        g.ready_seq = current_seq;
+                        g.src_w = src_w as u32;
+                        g.src_h = src_h as u32;
+                    }
+                    ctx.request_repaint();
+                } else {
+                    src_w = 0;
+                    src_h = 0;
                 }
             }
 
@@ -757,6 +1381,18 @@ fn run(
                         sys::mpv_format_MPV_FORMAT_FLAG,
                         &mut eof as *mut i32 as *mut c_void,
                     );
+                    let raw_hw = sys::mpv_get_property_string(handle, c_hwdec_cur.as_ptr());
+                    if !raw_hw.is_null() {
+                        let s = std::ffi::CStr::from_ptr(raw_hw)
+                            .to_string_lossy()
+                            .into_owned();
+                        sys::mpv_free(raw_hw as *mut c_void);
+                        if let Ok(mut h) = hwdec.lock() {
+                            if *h != s {
+                                *h = s;
+                            }
+                        }
+                    }
                     let eof_reached =
                         eof != 0 && dur > 0.0 && loaded_at.elapsed() >= Duration::from_millis(600);
                     if let Ok(mut s) = status.lock() {
@@ -771,105 +1407,7 @@ fn run(
                 }
             }
 
-            if current_seq == 0 || !started_target || !playback_ready {
-                thread::sleep(Duration::from_millis(if is_standby { 12 } else { 4 }));
-                continue;
-            }
-
-            let flags = sys::mpv_render_context_update(rctx);
-            if flags & sys::mpv_render_update_flag_MPV_RENDER_UPDATE_FRAME as u64 == 0 {
-                thread::sleep(Duration::from_millis(if is_standby { 16 } else { 4 }));
-                continue;
-            }
-
-            if src_w <= 0 || src_h <= 0 {
-                let rc = sys::mpv_get_property(
-                    handle,
-                    c_dwidth.as_ptr(),
-                    sys::mpv_format_MPV_FORMAT_INT64,
-                    &mut src_w as *mut i64 as *mut c_void,
-                );
-                let _ = sys::mpv_get_property(
-                    handle,
-                    c_dheight.as_ptr(),
-                    sys::mpv_format_MPV_FORMAT_INT64,
-                    &mut src_h as *mut i64 as *mut c_void,
-                );
-                if rc < 0 || src_w <= 0 || src_h <= 0 {
-                    src_w = 0;
-                    src_h = 0;
-                    thread::sleep(Duration::from_millis(6));
-                    continue;
-                }
-            }
-
-            let max_w = viewport_w.load(Ordering::Relaxed);
-            let max_h = viewport_h.load(Ordering::Relaxed);
-            let (rw, rh) = compute_render_size(src_w as u32, src_h as u32, max_w, max_h);
-
-            let mut pixels = vec![egui::Color32::BLACK; (rw as usize) * (rh as usize)];
-            let mut size = [rw as i32, rh as i32];
-            let mut stride = (rw as usize) * 4;
-            let mut render_params = [
-                sys::mpv_render_param {
-                    type_: sys::mpv_render_param_type_MPV_RENDER_PARAM_SW_SIZE,
-                    data: size.as_mut_ptr() as *mut c_void,
-                },
-                sys::mpv_render_param {
-                    type_: sys::mpv_render_param_type_MPV_RENDER_PARAM_SW_FORMAT,
-                    data: c_fmt.as_ptr() as *mut c_void,
-                },
-                sys::mpv_render_param {
-                    type_: sys::mpv_render_param_type_MPV_RENDER_PARAM_SW_STRIDE,
-                    data: &mut stride as *mut usize as *mut c_void,
-                },
-                sys::mpv_render_param {
-                    type_: sys::mpv_render_param_type_MPV_RENDER_PARAM_SW_POINTER,
-                    data: pixels.as_mut_ptr() as *mut c_void,
-                },
-                sys::mpv_render_param {
-                    type_: 0,
-                    data: ptr::null_mut(),
-                },
-            ];
-            let rc = sys::mpv_render_context_render(rctx, render_params.as_mut_ptr());
-            if rc < 0 {
-                eprintln!("mpv: render failed ({rc})");
-                thread::sleep(Duration::from_millis(8));
-                continue;
-            }
-
-            if pixels.first().is_some_and(|p| p.a() != 255) {
-                for p in &mut pixels {
-                    *p = egui::Color32::from_rgb(p.r(), p.g(), p.b());
-                }
-            }
-
-            let image = egui::ColorImage::new([rw as usize, rh as usize], pixels);
-            let frame = VideoFrame {
-                image,
-                aspect: src_w as f32 / src_h as f32,
-                load_seq: current_seq,
-            };
-
-            if let Ok(mut slot) = latest_frame.lock() {
-                *slot = Some(frame);
-            }
-            if !is_standby {
-                ctx.request_repaint();
-            }
+            thread::sleep(Duration::from_millis(if is_standby { 16 } else { 6 }));
         }
     }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn run(
-    _commands: Receiver<Command>,
-    _latest_frame: Arc<Mutex<Option<VideoFrame>>>,
-    _status: Arc<Mutex<Status>>,
-    _viewport_w: Arc<AtomicU32>,
-    _viewport_h: Arc<AtomicU32>,
-    _ctx: egui::Context,
-) -> Result<(), String> {
-    Err("this spike is Windows-only".into())
 }

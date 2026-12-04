@@ -8,7 +8,7 @@
 - **技术栈**：
   - Rust Edition 2024（`stable-x86_64-pc-windows-gnu` + MinGW-w64）
   - GUI：`eframe` / `egui 0.38`（`glow` OpenGL 后端，启用 `clipboard`）
-  - 播放：`libmpv`（`libmpv2-sys`，软件渲染直接输出到 `egui::ColorImage`，双实例预热）
+  - 播放：`libmpv`（`libmpv2-sys`，`MPV_RENDER_API_TYPE_OPENGL` GPU FBO 直出 + `hwdec=auto-safe` + `cache-on-disk=no`，注册为 `egui_glow` 原生纹理，零 CPU 拷贝，双实例预热）
   - 网络：`reqwest 0.12`（`blocking` + `rustls-tls` + `http2`），自实现 SM3 + `a_bogus` 签名
   - 图像：`image 0.25`（`jpeg`, `png`, `webp`, `gif`）
 - **参考仓库**：同级目录 `../MyDouyin`（Go 客户端）可用于查阅抖音 Web 接口参数与字段格式。
@@ -27,7 +27,7 @@
   - 合集 `/aweme/v1/web/mix/aweme/`
   - 清晰度提取（`4K / 2K / 1080P / 720P / 540P / 智能`，跳过无音频的 `dash` 与 `adapt*`）与 `video.meta` EBU R128 响度元数据（LUFS / Peak）解析
 - `src/sign.rs`：SM3 哈希与抖音 `a_bogus` 签名实现。
-- `src/mpv_player.rs`：双实例 `libmpv` 播放器（`player` + `standby` 内存预热、两阶段帧屏障、断点续播 `load_at`、基于 `video.meta` LUFS + `alimiter` / `dynaudnorm` 兜底的实时音量均衡）。
+- `src/mpv_player.rs`：双实例 `libmpv` 播放器（`player` + `standby` 纯内存预热 `cache-on-disk=no`、`MPV_RENDER_API_TYPE_OPENGL` FBO 零拷贝渲染 + GPU `glBlitFramebuffer` 切屏快照、两阶段帧屏障、断点续播 `load_at`、实时 `hwdec-current` 状态与基于 `video.meta` LUFS + `alimiter` / `dynaudnorm` 的音量均衡）。
 - `src/danmaku.rs`：弹幕 32 秒窗口预拉调度、60fps 平滑插值时钟、多轨道防重叠排布、6 秒同文刷屏合并（`×N`）、弹幕样式与音量均衡设置持久化。
 - `src/download.rs`：后台流式无水印视频下载器（通过 Win32 `SHGetKnownFolderPath(FOLDERID_Downloads)` 定位系统「下载」文件夹、`.mp4.part` 原子落盘、自动清洗文件名与防重名、右键资源管理器定位文件）。
 - `src/image_cache.rs`：4 线程异步图片下载与解码缓存（容量 384，提供 `paint_cover_image` 裁剪填充与 `paint_contain_image` 等比完整展示）。
