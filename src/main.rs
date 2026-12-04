@@ -1,5 +1,7 @@
 #![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
 
+#[cfg(target_os = "windows")]
+mod angle_backend;
 mod danmaku;
 mod douyin;
 mod download;
@@ -8417,6 +8419,8 @@ fn install_crash_logger() {
 
 fn main() -> eframe::Result<()> {
     install_crash_logger();
+    #[cfg(target_os = "windows")]
+    angle_backend::prepare();
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1180.0, 760.0])
         .with_min_inner_size([520.0, 380.0])

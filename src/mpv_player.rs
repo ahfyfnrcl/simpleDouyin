@@ -9,7 +9,7 @@
 //! (`cache-on-disk=no`), and pre-renders frame 0 into its GPU FBO so promoting
 //! it to active starts playback virtually instantaneously.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -96,6 +96,8 @@ pub enum Command {
 #[cfg(target_os = "windows")]
 struct UpdateNotify {
     dirty: AtomicBool,
+    render_calls: AtomicU64,
+    update_calls: AtomicU64,
     ctx: egui::Context,
 }
 
@@ -274,11 +276,17 @@ impl GlSurface {
         let (rw, rh) = compute_render_size(g.src_w, g.src_h, max_w, max_h);
 
         let dirty = notify.dirty.swap(false, Ordering::AcqRel);
+        // Probe-only A/B switch to quantify the old notification-as-frame rule.
+        #[cfg(feature = "interop-probe")]
+        let legacy_dirty = std::env::var_os("MEDOUYIN_PROBE_LEGACY_DIRTY").is_some();
+        #[cfg(not(feature = "interop-probe"))]
+        let legacy_dirty = false;
+        notify.update_calls.fetch_add(1, Ordering::Relaxed);
         let flags = unsafe { sys::mpv_render_context_update(rctx) };
         let has_new_frame =
             (flags & sys::mpv_render_update_flag_MPV_RENDER_UPDATE_FRAME as u64) != 0;
         let need_render =
-            has_new_frame || dirty || g.rendered_seq != g.ready_seq || self.tex_w != rw || self.tex_h != rh;
+            has_new_frame || (legacy_dirty && dirty) || g.rendered_seq != g.ready_seq || self.tex_w != rw || self.tex_h != rh;
         if !need_render {
             return;
         }
@@ -322,6 +330,7 @@ impl GlSurface {
                 },
             ];
 
+            notify.render_calls.fetch_add(1, Ordering::Relaxed);
             let rc = sys::mpv_render_context_render(rctx, render_params.as_mut_ptr());
             if rc >= 0 {
                 sys::mpv_render_context_report_swap(rctx);
@@ -465,7 +474,10 @@ unsafe extern "C" fn mpv_update_cb(cb_ctx: *mut std::ffi::c_void) {
     if !cb_ctx.is_null() {
         let notify = unsafe { &*(cb_ctx as *const UpdateNotify) };
         notify.dirty.store(true, Ordering::Release);
-        notify.ctx.request_repaint();
+        // egui's `request_repaint()` (Duration::ZERO) sets `viewport.repaint.outstanding = 1`,
+        // forcing two full UI passes per video frame (~48/s for 24fps video). A 1ns non-zero
+        // delay still wakes the event loop immediately while requesting a single pass.
+        notify.ctx.request_repaint_after(Duration::from_nanos(1));
     }
 }
 
@@ -488,6 +500,9 @@ unsafe extern "C" fn win_gl_get_proc_address(
     }
     if name.is_null() {
         return std::ptr::null_mut();
+    }
+    if let Some(address) = unsafe { crate::angle_backend::get_proc(name) } {
+        return address;
     }
     let p = unsafe { wglGetProcAddress(name) };
     let addr = p as usize;
@@ -525,6 +540,10 @@ impl Player {
         if let Some(gl) = gl.as_deref() {
             diagnostics.lock().unwrap().gl_renderer = unsafe { gl.get_parameter_string(glow::RENDERER) };
         }
+        #[cfg(target_os = "windows")]
+        if let Some(note) = crate::angle_backend::startup_note() {
+            diagnostics.lock().unwrap().log(note);
+        }
         let gate = Arc::new(Mutex::new(RenderGate::default()));
         let viewport_w = Arc::new(AtomicU32::new(1280));
         let viewport_h = Arc::new(AtomicU32::new(720));
@@ -532,6 +551,8 @@ impl Player {
         #[cfg(target_os = "windows")]
         let notify = Arc::new(UpdateNotify {
             dirty: AtomicBool::new(false),
+            render_calls: AtomicU64::new(0),
+            update_calls: AtomicU64::new(0),
             ctx: ctx.clone(),
         });
 
@@ -708,6 +729,15 @@ impl Player {
         #[cfg(not(target_os = "windows"))]
         let _ = gl;
         let _ = self.commands.send(Command::Shutdown);
+    }
+
+    /// Lifetime callback checks and actual render calls, for isolated probes.
+    #[allow(dead_code)]
+    pub fn render_counts(&self) -> (u64, u64) {
+        #[cfg(target_os = "windows")]
+        { (self.notify.update_calls.load(Ordering::Relaxed), self.notify.render_calls.load(Ordering::Relaxed)) }
+        #[cfg(not(target_os = "windows"))]
+        { (0, 0) }
     }
 
     pub fn diagnostics(&self) -> PlaybackDiagnostics {
@@ -926,8 +956,37 @@ fn init_mpv_handle(diagnostics: &Mutex<PlaybackDiagnostics>) -> Result<*mut libm
         };
         set("terminal", "no");
         set("vo", "libmpv");
-        set("hwdec", "auto-safe");
-        set("gpu-hwdec-interop", "auto");
+        // Opt-in experiment only; ordinary launches retain the safe default.
+        #[cfg(feature = "interop-probe")]
+        let probe_hwdec = std::env::var("MEDOUYIN_PROBE_HWDEC").ok();
+        #[cfg(not(feature = "interop-probe"))]
+        let probe_hwdec: Option<String> = None;
+        let hwdec = probe_hwdec.as_deref().filter(|value|
+            matches!(*value, "auto-safe" | "d3d11va" | "dxva2" | "nvdec" | "no")
+        ).unwrap_or("auto-safe");
+        set("hwdec", hwdec);
+        #[cfg(feature = "interop-probe")]
+        let probe_interop = std::env::var("MEDOUYIN_PROBE_INTEROP").ok();
+        #[cfg(not(feature = "interop-probe"))]
+        let probe_interop: Option<String> = None;
+        let explicit_interop = probe_interop.as_deref().filter(|value|
+            matches!(*value, "auto" | "d3d11va" | "d3d11-egl" | "dxva2-dxinterop" | "cuda" | "no")
+        );
+        let default_interop = {
+            let gl_renderer = diagnostics.lock().unwrap().gl_renderer.clone();
+            if crate::angle_backend::is_current() && is_hardware_d3d11_angle_renderer(&gl_renderer) {
+                "d3d11-egl"
+            } else {
+                if crate::angle_backend::is_current() {
+                    diagnostics.lock().unwrap().log(&format!(
+                        "angle: renderer '{gl_renderer}' is not hardware Direct3D11; keeping gpu-hwdec-interop=auto"
+                    ));
+                }
+                "auto"
+            }
+        };
+        let interop = explicit_interop.unwrap_or(default_interop);
+        set("gpu-hwdec-interop", interop);
         set("audio-display", "no");
         set("keep-open", "yes");
         set("loop-file", "inf");
@@ -943,7 +1002,8 @@ fn init_mpv_handle(diagnostics: &Mutex<PlaybackDiagnostics>) -> Result<*mut libm
         );
         set("volume", "70");
 
-        let log_rc = sys::mpv_request_log_messages(handle, c"warn".as_ptr());
+        let log_level = if probe_hwdec.is_some() { c"v" } else { c"warn" };
+        let log_rc = sys::mpv_request_log_messages(handle, log_level.as_ptr());
         if log_rc < 0 {
             diagnostics.lock().unwrap().log(&format!("无法订阅 mpv 警告日志 ({log_rc})"));
         }
@@ -1349,8 +1409,16 @@ fn run_worker(
                                 std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
                             }
                         };
-                        diagnostics.lock().unwrap().log(&format!("[{}] {}: {}",
-                            read(log.level), read(log.prefix), read(log.text)));
+                        let text = format!("[{}] {}: {}", read(log.level), read(log.prefix), read(log.text));
+                        #[cfg(feature = "interop-probe")]
+                        if std::env::var_os("MEDOUYIN_PROBE_HWDEC").is_some() {
+                            let lower = text.to_ascii_lowercase();
+                            if !lower.contains("://") && ["hwdec", "hardware", "interop", "d3d", "dxva", "nvdec", "cuda", "angle", "wgl"]
+                                .iter().any(|word| lower.contains(word)) {
+                                eprintln!("{}", text.trim());
+                            }
+                        }
+                        diagnostics.lock().unwrap().log(&text);
                     }
                 } else if id == sys::mpv_event_id_MPV_EVENT_START_FILE {
                     let raw = sys::mpv_get_property_string(handle, c_path.as_ptr());
@@ -1484,5 +1552,37 @@ fn run_worker(
                 }
             }
         }
+    }
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn is_hardware_d3d11_angle_renderer(renderer: &str) -> bool {
+    let lower = renderer.to_ascii_lowercase();
+    lower.contains("direct3d11")
+        && !lower.contains("warp")
+        && !lower.contains("swiftshader")
+        && !lower.contains("basic render driver")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_hardware_d3d11_angle_renderer;
+
+    #[test]
+    fn angle_hardware_d3d11_renderer_detection() {
+        assert!(is_hardware_d3d11_angle_renderer(
+            "ANGLE (Intel, Intel(R) UHD Graphics (0x00009BC4) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+        ));
+        assert!(is_hardware_d3d11_angle_renderer(
+            "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)"
+        ));
+        assert!(!is_hardware_d3d11_angle_renderer(
+            "ANGLE (Microsoft, Microsoft Basic Render Driver (0x0000008C) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+        ));
+        assert!(!is_hardware_d3d11_angle_renderer(
+            "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero)))"
+        ));
+        assert!(!is_hardware_d3d11_angle_renderer("ANGLE (D3D11 WARP)"));
+        assert!(!is_hardware_d3d11_angle_renderer("Intel(R) UHD Graphics"));
     }
 }

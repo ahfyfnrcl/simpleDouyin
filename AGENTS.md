@@ -7,8 +7,8 @@
 - **定位**：轻量、原生暗色风格的 Windows 抖音桌面客户端（游客开箱即用 + 导入浏览器 Cookie 只读增强）。
 - **技术栈**：
   - Rust Edition 2024（`stable-x86_64-pc-windows-gnu` + MinGW-w64）
-  - GUI：`eframe` / `egui 0.38`（`glow` OpenGL 后端，启用 `clipboard`）
-  - 播放：`libmpv`（`libmpv2-sys`，`MPV_RENDER_API_TYPE_OPENGL` GPU FBO 直出 + `hwdec=auto-safe` + `cache-on-disk=no`，注册为 `egui_glow` 原生纹理，应用层无逐帧读回；硬解可能使用 `*-copy` 回拷后端，不保证全链路零拷贝，双实例预热）
+  - GUI：`eframe` / `egui 0.38`（`glow` 后端，Windows 默认通过同目录 ANGLE `libEGL.dll`/`libGLESv2.dll` 启动 EGL/GLES3 over D3D11，缺失或加载失败自动回退 WGL；可通过 `MEDOUYIN_BACKEND=wgl` 强制回退）
+  - 播放：`libmpv`（`libmpv2-sys`，`MPV_RENDER_API_TYPE_OPENGL` GPU FBO 直出 + `hwdec=auto-safe` + `cache-on-disk=no`，在硬件 D3D11 ANGLE 上默认启用 `gpu-hwdec-interop=d3d11-egl` 实现 `d3d11va` 零回拷硬解，WGL 回退模式下自动使用 `d3d11va-copy`；双实例纯内存预热）
   - 网络：`reqwest 0.12`（`blocking` + `rustls-tls` + `http2`），自实现 SM3 + `a_bogus` 签名
   - 图像：`image 0.25`（`jpeg`, `png`, `webp`, `gif`）
 - **参考仓库**：同级目录 `../MyDouyin`（Go 客户端）可用于查阅抖音 Web 接口参数与字段格式。
@@ -27,7 +27,8 @@
   - 合集 `/aweme/v1/web/mix/aweme/`
   - 清晰度提取（`4K / 2K / 1080P / 720P / 540P / 智能`，跳过无音频的 `dash` 与 `adapt*`）与 `video.meta` EBU R128 响度元数据（LUFS / Peak）解析
 - `src/sign.rs`：SM3 哈希与抖音 `a_bogus` 签名实现。
-- `src/mpv_player.rs`：双实例 `libmpv` 播放器（`player` + `standby` 纯内存预热 `cache-on-disk=no`、`MPV_RENDER_API_TYPE_OPENGL` FBO 渲染（应用层不读回像素，解码可能回拷）+ GPU `glBlitFramebuffer` 切屏快照、两阶段帧屏障、断点续播 `load_at`、实时 `hwdec-current` 状态与基于 `video.meta` LUFS + `alimiter` / `dynaudnorm` 的音量均衡）。
+- `src/angle_backend.rs`：Windows ANGLE/EGL 引导（优先从 `MEDOUYIN_ANGLE_DIR` 或 exe 同目录/`angle/` 预加载 `libGLESv2.dll` / `libEGL.dll` 并通过 `vendor/glutin-winit` 启用 EGL-first，失败无感回退 WGL，支持 `MEDOUYIN_BACKEND=wgl` 关闭）。
+- `src/mpv_player.rs`：双实例 `libmpv` 播放器（`player` + `standby` 纯内存预热 `cache-on-disk=no`、`MPV_RENDER_API_TYPE_OPENGL` FBO 渲染 + GPU `glBlitFramebuffer` 切屏快照、两阶段帧屏障、断点续播 `load_at`、硬件 D3D11 ANGLE 下默认 `d3d11-egl` 零回拷硬解、1:1 单次视频帧重绘调度、实时 `hwdec-current` 状态与基于 `video.meta` LUFS + `alimiter` / `dynaudnorm` 的音量均衡）。
 - `src/danmaku.rs`：弹幕 32 秒窗口预拉调度、60fps 平滑插值时钟、多轨道防重叠排布、6 秒同文刷屏合并（`×N`）、弹幕样式与音量均衡设置数据结构（持久化见 `settings_store.rs`）。
 - `src/playback_diagnostics.rs`：F8 / 右键清晰度打开实时播放诊断（主/预热播放器、实际硬解/copy-back、编码、分辨率、帧率、丢帧、OpenGL 渲染器）；mpv 属性播放时每 500ms、暂停/预热时每 2s 采样；约 5s/30s 丢帧增量在加载/跳转/暂停等操作或计数回退时重新采样，近期警告/错误只驻留内存并过滤地址/凭据；load_seq 隔离旧状态。不要将 OpenGL 渲染等同于硬解，也不要将非 `*-copy` 后端视为已验证全链路零拷贝。
 - `src/playback_idle.rs`：最小化/网格立即、暂停超过 10s 后停止下一条预热，恢复自动重建；切屏动画使用旧播放器纹理时延后 stop。最小化不自动暂停当前音频，失焦不作为停预热依据。mpv 工作线程用命令通道 recv_timeout 替代 sleep（播放约16ms，暂停/预热100ms，空闲250ms），命令即时唤醒，不要绕过帧屏障。
@@ -40,6 +41,8 @@
   - `assets/icon.png`（256×256 应用图标，用于任务栏与左上角 Logo）
   - `assets/icons/{heart,star,comment,share,headphones,download}.png`（1024px 超采样下采样至 128×128 的纯白平滑透明 PNG，绘制时动态着色）
 - `mpv-dev/`：本地 `libmpv-2.dll`、`libmpv.dll.a` 与头文件（构建由 `build.rs` 拷贝 DLL 到输出目录，勿提交至远端）。
+- `angle-dev/`：本地独立 ANGLE D3D11 运行库（`libEGL.dll`、`libGLESv2.dll`、`d3dcompiler_47.dll`，由 `build.rs` 自动拷贝至 `target/{debug,release}`，勿提交至远端）。
+- `vendor/glutin-winit/`：基于 `glutin-winit 0.5.0` 的最小补丁（通过 `[patch.crates-io]` 提供 `medouyin_prefer_egl` 开关以在 Windows 上优先选择 ANGLE/EGL）。
 - `.cargo/config.toml`：本地构建节流与 MinGW 工具链配置（gitignored）。
 
 ## 3. 构建、测试与启动规范（重要）

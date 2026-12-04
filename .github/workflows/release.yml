@@ -119,6 +119,37 @@ jobs:
           Write-Output "MPV_DEV_DIR=$mpvDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Get-ChildItem $mpvDir | Select-Object Name, Length
 
+      - name: Download ANGLE D3D11 bundle
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $headers = @{
+            "User-Agent" = "MeDouyin-CI"
+            "Authorization" = "Bearer $env:GH_TOKEN"
+          }
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/mmozeiko/build-angle/releases/latest" -Headers $headers
+          $asset = $rel.assets | Where-Object { $_.name -match '^angle-x64-.*\.zip$' } | Select-Object -First 1
+          if (-not $asset) {
+            throw "Could not find angle-x64-*.zip in latest mmozeiko/build-angle release"
+          }
+          Write-Host "Downloading $($asset.name) ($($asset.size) bytes)..."
+          $archive = Join-Path $env:RUNNER_TEMP $asset.name
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archive -UseBasicParsing
+
+          $extractDir = Join-Path $env:RUNNER_TEMP "angle-extract"
+          Expand-Archive -Path $archive -DestinationPath $extractDir -Force
+
+          $angleDir = Join-Path $PWD "angle-dev"
+          New-Item -ItemType Directory -Force -Path $angleDir | Out-Null
+          foreach ($name in @("libEGL.dll", "libGLESv2.dll", "d3dcompiler_47.dll")) {
+            $found = Get-ChildItem -Path $extractDir -Recurse -Filter $name | Select-Object -First 1
+            if (-not $found) { throw "$name missing after ANGLE extraction" }
+            Copy-Item $found.FullName (Join-Path $angleDir $name) -Force
+          }
+
+          Write-Output "ANGLE_DEV_DIR=$angleDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Get-ChildItem $angleDir | Select-Object Name, Length
+
       - name: Run unit tests
         env:
           CARGO_PROFILE_DEV_DEBUG: "0"
@@ -141,6 +172,11 @@ jobs:
 
           Copy-Item $exe (Join-Path $stage "MeDouyin.exe") -Force
           Copy-Item $dll (Join-Path $stage "libmpv-2.dll") -Force
+          foreach ($angleDll in @("libEGL.dll", "libGLESv2.dll", "d3dcompiler_47.dll")) {
+            $src = Join-Path $env:ANGLE_DEV_DIR $angleDll
+            if (-not (Test-Path $src)) { throw "$angleDll not found at $src" }
+            Copy-Item $src (Join-Path $stage $angleDll) -Force
+          }
           Copy-Item "README.md" (Join-Path $stage "README.md") -Force
           Copy-Item "LICENSE" (Join-Path $stage "LICENSE") -Force
 
@@ -163,10 +199,10 @@ jobs:
           $notesLines = @(
             "## MeDouyin $tag (Windows x86_64)",
             "",
-            '解压压缩包后直接双击 `MeDouyin.exe` 运行即可（已内置 `libmpv-2.dll`，无黑框启动）。',
+            '解压压缩包后直接双击 `MeDouyin.exe` 运行即可（已内置 `libmpv-2.dll` 与 ANGLE D3D11 运行库，无黑框启动）。',
             "",
             "### 主要特性",
-            "- 原生 GPU 硬解 + 纯内存不写盘：OpenGL FBO 零拷贝渲染（自动启用 d3d11va / dxva2 / nvdec，悬停清晰度按钮可查看实时硬解后端）+ 双 mpv 纯内存预热（cache-on-disk=no）",
+            "- 原生 GPU 零回传硬解 + 纯内存不写盘：默认通过 ANGLE D3D11/EGL + libmpv `d3d11-egl` 实现 `d3d11va` 直接解码直出（异常自动回退 WGL，按 F8 可查看实时渲染后端与硬解状态）+ 双 mpv 纯内存预热（cache-on-disk=no）",
             "- 无边框合并标题栏、自定义图标与 60fps 顺滑上下切视频",
             "- 支持游客开箱即用 + 导入浏览器 Cookie 只读登录（我的喜欢 / 我的收藏 / 完整 UP 主主页 / 右侧只读喜欢与收藏状态）",
             "- 清晰度切换（4K / 2K / 1080P / 720P / 540P / 智能，播放中无缝断点续播）",
