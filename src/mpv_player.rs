@@ -23,6 +23,14 @@ use crate::playback_diagnostics::{PlaybackDiagnostics, VideoSample};
 
 pub const LOUDNESS_TARGET_LUFS: f32 = -16.0;
 
+/// Globally unique load sequence shared across active & standby `MpvPlayer`
+/// instances so promoting standby can never collide with a previous `load_seq`.
+static NEXT_LOAD_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_global_load_seq() -> u64 {
+    NEXT_LOAD_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Computes the dB gain adjustment toward `LOUDNESS_TARGET_LUFS`, clamped safely.
 pub fn compute_loudness_gain_db(meta: LoudnessMeta) -> f32 {
     let mut gain_db = (LOUDNESS_TARGET_LUFS - meta.lufs).clamp(-14.0, 12.0);
@@ -820,8 +828,8 @@ impl Player {
         loudness_norm: bool,
         loudness: Option<LoudnessMeta>,
     ) -> u64 {
-        self.next_seq += 1;
-        let seq = self.next_seq;
+        let seq = next_global_load_seq();
+        self.next_seq = seq;
         self.diagnostics.lock().unwrap().reset(seq);
         self.current_id = id.to_string();
         self.current_url = url.to_string();
@@ -987,9 +995,11 @@ fn init_mpv_handle(diagnostics: &Mutex<PlaybackDiagnostics>) -> Result<*mut libm
         };
         let interop = explicit_interop.unwrap_or(default_interop);
         set("gpu-hwdec-interop", interop);
-        // Lightweight single-pass GPU path: avoids intermediate 16-bit FBOs,
-        // multi-pass scaling, and dithering so integrated GPUs handle 4K60 smoothly.
-        set("gpu-dumb-mode", "yes");
+        // Disable dumb mode explicitly (auto still enters dumb mode with bilinear/no-dither),
+        // because pass_render_frame_dumb drops D3D11VA coded-width cropping on d3d11-egl
+        // and exposes right-edge green padding / horizontal squash. Keep all other lightweight
+        // options so 4K60 stays fast on integrated GPUs.
+        set("gpu-dumb-mode", "no");
         set("scale", "bilinear");
         set("cscale", "bilinear");
         set("dscale", "bilinear");
@@ -1536,7 +1546,9 @@ fn run_worker(
                     paused_for_poll = paused != 0;
                     let eof_reached =
                         eof != 0 && dur > 0.0 && loaded_at.elapsed() >= Duration::from_millis(600);
+                    let mut became_eof = false;
                     if let Ok(mut s) = status.lock() {
+                        became_eof = eof_reached && !s.eof_reached;
                         *s = Status {
                             pos,
                             dur,
@@ -1544,6 +1556,9 @@ fn run_worker(
                             eof_reached,
                             load_seq: current_seq,
                         };
+                    }
+                    if became_eof {
+                        ctx.request_repaint();
                     }
                 }
             }
@@ -1595,5 +1610,13 @@ mod tests {
         ));
         assert!(!is_hardware_d3d11_angle_renderer("ANGLE (D3D11 WARP)"));
         assert!(!is_hardware_d3d11_angle_renderer("Intel(R) UHD Graphics"));
+    }
+
+    #[test]
+    fn global_load_seq_is_strictly_monotonic() {
+        let a = super::next_global_load_seq();
+        let b = super::next_global_load_seq();
+        let c = super::next_global_load_seq();
+        assert!(a > 0 && b > a && c > b);
     }
 }

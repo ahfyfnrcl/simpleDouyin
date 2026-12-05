@@ -72,12 +72,35 @@ impl DanmakuSettings {
     }
 }
 
+pub const MAX_JUMP_HISTORY: usize = 30;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JumpHistoryKind {
+    Author,
+    Video,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JumpHistoryEntry {
+    pub kind: JumpHistoryKind,
+    /// Author `sec_uid` for `Author`, or aweme `video_id` for `Video`.
+    pub target_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: String,
+    #[serde(default)]
+    pub image_url: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
     pub loudness_norm: bool,
     pub danmaku: DanmakuSettings,
     pub quality_pref: String,
+    #[serde(default)]
+    pub jump_history: Vec<JumpHistoryEntry>,
 }
 
 impl Default for AppSettings {
@@ -86,6 +109,7 @@ impl Default for AppSettings {
             loudness_norm: true,
             danmaku: DanmakuSettings::default(),
             quality_pref: "智能".to_owned(),
+            jump_history: Vec::new(),
         }
     }
 }
@@ -96,6 +120,38 @@ impl AppSettings {
         if !matches!(self.quality_pref.as_str(), "智能" | "4K" | "2K" | "1080P" | "720P" | "540P") {
             self.quality_pref = "智能".to_owned();
         }
+        self.jump_history.retain(|e| !e.target_id.trim().is_empty());
+        if self.jump_history.len() > MAX_JUMP_HISTORY {
+            self.jump_history.truncate(MAX_JUMP_HISTORY);
+        }
+    }
+
+    pub fn record_jump_history(&mut self, entry: JumpHistoryEntry) -> bool {
+        if entry.target_id.trim().is_empty() {
+            return false;
+        }
+        self.jump_history
+            .retain(|e| !(e.kind == entry.kind && e.target_id == entry.target_id));
+        self.jump_history.insert(0, entry);
+        if self.jump_history.len() > MAX_JUMP_HISTORY {
+            self.jump_history.truncate(MAX_JUMP_HISTORY);
+        }
+        true
+    }
+
+    pub fn remove_jump_history(&mut self, kind: &JumpHistoryKind, target_id: &str) -> bool {
+        let before = self.jump_history.len();
+        self.jump_history
+            .retain(|e| !(e.kind == *kind && e.target_id == target_id));
+        self.jump_history.len() != before
+    }
+
+    pub fn clear_jump_history(&mut self) -> bool {
+        if self.jump_history.is_empty() {
+            return false;
+        }
+        self.jump_history.clear();
+        true
     }
 }
 
@@ -630,5 +686,45 @@ mod tests {
         s.fps = 240;
         s.clamp();
         assert_eq!(s.fps, 144);
+    }
+
+    #[test]
+    fn jump_history_dedups_caps_and_persists() {
+        let mut s = AppSettings::default();
+        assert!(!s.record_jump_history(JumpHistoryEntry {
+            kind: JumpHistoryKind::Author,
+            target_id: "   ".into(),
+            title: "empty".into(),
+            subtitle: String::new(),
+            image_url: String::new(),
+        }));
+        for i in 0..(MAX_JUMP_HISTORY + 5) {
+            assert!(s.record_jump_history(JumpHistoryEntry {
+                kind: JumpHistoryKind::Video,
+                target_id: format!("vid_{i}"),
+                title: format!("Video {i}"),
+                subtitle: String::new(),
+                image_url: String::new(),
+            }));
+        }
+        assert_eq!(s.jump_history.len(), MAX_JUMP_HISTORY);
+        assert_eq!(s.jump_history[0].target_id, format!("vid_{}", MAX_JUMP_HISTORY + 4));
+
+        // Recording an existing entry moves it to the top with updated metadata.
+        assert!(s.record_jump_history(JumpHistoryEntry {
+            kind: JumpHistoryKind::Video,
+            target_id: "vid_10".into(),
+            title: "Updated".into(),
+            subtitle: "@author".into(),
+            image_url: String::new(),
+        }));
+        assert_eq!(s.jump_history.len(), MAX_JUMP_HISTORY);
+        assert_eq!(s.jump_history[0].target_id, "vid_10");
+        assert_eq!(s.jump_history[0].title, "Updated");
+
+        assert!(s.remove_jump_history(&JumpHistoryKind::Video, "vid_10"));
+        assert!(!s.remove_jump_history(&JumpHistoryKind::Video, "vid_10"));
+        assert!(s.clear_jump_history());
+        assert!(!s.clear_jump_history());
     }
 }

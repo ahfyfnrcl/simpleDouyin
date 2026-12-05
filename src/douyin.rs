@@ -42,6 +42,22 @@ pub struct MixInfo {
     pub updated: u32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AlbumPhoto {
+    pub url: String,
+    pub fallback_url: String,
+    pub download_url: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PhotoAlbum {
+    pub photos: Vec<AlbumPhoto>,
+    pub music_url: String,
+    pub music_title: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct FeedItem {
     pub id: String,
@@ -66,9 +82,14 @@ pub struct FeedItem {
     pub liked: bool,
     pub saved: bool,
     pub mix: Option<MixInfo>,
+    pub album: Option<PhotoAlbum>,
 }
 
 impl FeedItem {
+    pub fn is_album(&self) -> bool {
+        self.album.as_ref().is_some_and(|a| !a.photos.is_empty())
+    }
+
     /// Resolves the best playable URL for `pref` ("智能", "4K", "2K", "1080P", "720P", "540P")
     /// and returns `(url, active_label)`.
     pub fn resolve_url(&self, pref: &str) -> (&str, &str) {
@@ -153,6 +174,48 @@ pub struct CommentPic {
     pub thumb: String,
     pub origin: String,
     pub is_sticker: bool,
+}
+
+impl CommentPic {
+    /// Preferred URL to render inline inside the comment list.
+    /// Stickers use their animated URL (`origin`) so animated stickers play
+    /// directly in the list; regular images also prefer `origin` when it looks
+    /// animated (e.g. `.gif` / `awebp`) while `thumb` does not.
+    pub fn list_url(&self) -> &str {
+        if self.is_sticker && !self.origin.is_empty() {
+            &self.origin
+        } else if !self.origin.is_empty()
+            && looks_animated_url(&self.origin)
+            && !looks_animated_url(&self.thumb)
+        {
+            &self.origin
+        } else if !self.thumb.is_empty() {
+            &self.thumb
+        } else {
+            &self.origin
+        }
+    }
+
+    /// Alternate URL to fall back to if `list_url()` fails to load.
+    pub fn fallback_url(&self) -> Option<&str> {
+        let primary = self.list_url();
+        if !self.thumb.is_empty() && self.thumb != primary {
+            Some(&self.thumb)
+        } else if !self.origin.is_empty() && self.origin != primary {
+            Some(&self.origin)
+        } else {
+            None
+        }
+    }
+}
+
+fn looks_animated_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    let path = lower.split(['?', '#']).next().unwrap_or("");
+    path.ends_with(".gif")
+        || path.contains(".gif~")
+        || lower.contains("awebp")
+        || lower.contains("animated")
 }
 
 #[derive(Clone, Debug)]
@@ -687,6 +750,18 @@ impl Client {
             max_cursor: parsed.max_cursor,
             has_more,
         })
+    }
+
+    /// Logged-in user's following feed (`GET /aweme/v1/web/follow/feed/`).
+    pub fn follow_feed(&self, cursor: i64) -> Result<AuthorPostsPage, String> {
+        if !self.is_logged_in() {
+            return Err("查看「关注」信息流需要先登录账号".into());
+        }
+        let extra = format!(
+            "cursor={cursor}&level=1&count=20&pull_type=0&aweme_ids=&room_ids=&webcast_sdk_version=170400&webcast_version_code=170400"
+        );
+        let text = self.get_signed("/aweme/v1/web/follow/feed/", &extra, "follow_feed")?;
+        parse_follow_feed_json(&text, cursor)
     }
 
     /// Logged-in user's collected videos (`POST /aweme/v1/web/aweme/listcollection/`).
@@ -1294,6 +1369,7 @@ struct RawEmoji {
 #[derive(Deserialize)]
 struct RawCommentImage {
     medium_url: Option<Addr>,
+    thumb_url: Option<Addr>,
     origin_url: Option<Addr>,
 }
 
@@ -1336,8 +1412,15 @@ impl RawComment {
         if let Some(images) = self.image_list {
             for img in images {
                 let med = best_image_url(img.medium_url.as_ref());
+                let th = best_image_url(img.thumb_url.as_ref());
                 let orig = best_image_url(img.origin_url.as_ref());
-                let thumb = if !med.is_empty() { med } else { orig.clone() };
+                let thumb = if !med.is_empty() {
+                    med
+                } else if !th.is_empty() {
+                    th
+                } else {
+                    orig.clone()
+                };
                 if thumb.is_empty() {
                     continue;
                 }
@@ -1414,13 +1497,67 @@ struct RawMixInfo {
     statis: Option<RawMixStatis>,
 }
 
+const SILENT_ALBUM_MUSIC: &str = "images_no_sound_volume_audio_file";
+
+#[derive(Deserialize)]
+struct FollowFeedEntry {
+    aweme: Option<Aweme>,
+}
+
+#[derive(Deserialize)]
+struct FollowFeedResponse {
+    #[serde(default)]
+    status_code: i32,
+    data: Option<Vec<FollowFeedEntry>>,
+    #[serde(default)]
+    cursor: i64,
+    #[serde(default)]
+    has_more: i32,
+}
+
+fn parse_follow_feed_json(text: &str, prev_cursor: i64) -> Result<AuthorPostsPage, String> {
+    let parsed: FollowFeedResponse = serde_json::from_str(text)
+        .map_err(|e| format!("follow_feed json: {e}: {}", truncate(text, 200)))?;
+    if parsed.status_code != 0 {
+        return Err(format!("关注页加载失败（status_code={}）", parsed.status_code));
+    }
+    let items = parsed
+        .data
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|e| e.aweme.and_then(Aweme::into_item))
+        .collect();
+    let has_more = parsed.has_more != 0 && parsed.cursor != prev_cursor;
+    Ok(AuthorPostsPage {
+        items,
+        max_cursor: parsed.cursor,
+        has_more,
+    })
+}
+
+#[derive(Deserialize)]
+struct RawAlbumImage {
+    url_list: Option<Vec<String>>,
+    #[serde(default)]
+    width: u32,
+    #[serde(default)]
+    height: u32,
+}
+
+#[derive(Deserialize)]
+struct RawMusic {
+    title: Option<String>,
+    play_url: Option<Addr>,
+}
+
 #[derive(Deserialize)]
 struct Aweme {
     aweme_id: Option<String>,
     #[serde(default)]
     aweme_type: i32,
     cell_room: Option<serde_json::Value>,
-    images: Option<Vec<serde_json::Value>>,
+    images: Option<Vec<RawAlbumImage>>,
+    music: Option<RawMusic>,
     desc: Option<String>,
     create_time: Option<i64>,
     #[serde(default)]
@@ -1568,13 +1705,162 @@ fn parse_video_meta_loudness(raw: &str) -> Option<LoudnessMeta> {
 
 impl Aweme {
     fn into_item(self) -> Option<FeedItem> {
-        // Explicitly skip live rooms (cell_room / aweme_type 101) and photo-only album posts.
+        // Explicitly skip live rooms (cell_room / aweme_type 101).
         if self.cell_room.is_some() || self.aweme_type == 101 {
             return None;
         }
-        if self.aweme_type == 68 && self.images.as_ref().is_some_and(|v| !v.is_empty()) {
-            return None;
+
+        let stats = self.statistics.unwrap_or_default();
+        let (author, author_sec_uid, avatar) = match self.author {
+            Some(a) => (
+                a.nickname.unwrap_or_default(),
+                a.sec_uid.unwrap_or_default(),
+                best_image_url(a.avatar_thumb.as_ref()),
+            ),
+            None => (String::new(), String::new(), String::new()),
+        };
+
+        let mix = self.mix_info.and_then(|m| {
+            let id = m.mix_id.filter(|s| !s.is_empty())?;
+            let name = m.mix_name.unwrap_or_default();
+            let (episode, updated) = m
+                .statis
+                .map(|s| (s.current_episode, s.updated_to_episode))
+                .unwrap_or((0, 0));
+            Some(MixInfo {
+                id,
+                name,
+                episode,
+                updated,
+            })
+        });
+
+        // Photo album / 图文 post (aweme_type == 68, legacy 2, or any non-empty images list).
+        if let Some(raw_images) = self.images.filter(|v| !v.is_empty()) {
+            let mut photos = Vec::new();
+            for img in raw_images {
+                let Some(urls) = img.url_list.as_ref().filter(|u| !u.is_empty()) else {
+                    continue;
+                };
+                let addr = Addr {
+                    url_list: Some(urls.clone()),
+                    width: img.width,
+                    height: img.height,
+                    data_size: 0,
+                };
+                let primary = best_image_url(Some(&addr));
+                if primary.is_empty() {
+                    continue;
+                }
+                let jpeg = urls
+                    .iter()
+                    .find(|u| !u.is_empty() && (u.contains(".jpeg") || u.contains(".jpg")))
+                    .cloned();
+                let fallback_url = jpeg
+                    .clone()
+                    .or_else(|| {
+                        urls.iter()
+                            .rev()
+                            .find(|u| !u.is_empty() && u.as_str() != primary)
+                            .cloned()
+                    })
+                    .unwrap_or_else(|| primary.clone());
+                let download_url = jpeg.unwrap_or_else(|| primary.clone());
+                photos.push(AlbumPhoto {
+                    url: primary,
+                    fallback_url,
+                    download_url,
+                    width: img.width,
+                    height: img.height,
+                });
+            }
+            if photos.is_empty() {
+                if self.aweme_type == 68 {
+                    return None;
+                }
+            } else {
+                let music_title = self
+                    .music
+                    .as_ref()
+                    .and_then(|m| m.title.clone())
+                    .unwrap_or_default();
+                let mut music_url = String::new();
+                if let Some(m) = self.music.as_ref() {
+                    if let Some(urls) = m.play_url.as_ref().and_then(|a| a.url_list.as_ref()) {
+                        if let Some(u) = urls
+                            .iter()
+                            .find(|u| !u.is_empty() && !u.contains(SILENT_ALBUM_MUSIC))
+                        {
+                            music_url = u.clone();
+                        }
+                    }
+                    if music_url.is_empty() {
+                        if let Some(urls) = self
+                            .video
+                            .as_ref()
+                            .and_then(|v| v.play_addr.as_ref())
+                            .and_then(|a| a.url_list.as_ref())
+                        {
+                            if let Some(u) = urls
+                                .iter()
+                                .find(|u| !u.is_empty() && !u.contains(SILENT_ALBUM_MUSIC))
+                            {
+                                music_url = u.clone();
+                            }
+                        }
+                    }
+                }
+                let cover = self
+                    .video
+                    .as_ref()
+                    .map(|v| {
+                        let c1 = best_image_url(v.cover.as_ref());
+                        if !c1.is_empty() {
+                            c1
+                        } else {
+                            best_image_url(v.origin_cover.as_ref())
+                        }
+                    })
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| photos[0].url.clone());
+                let (width, height) = (photos[0].width, photos[0].height);
+                let duration_ms = self.video.as_ref().map(|v| v.duration).unwrap_or(0);
+                let loudness = self
+                    .video
+                    .as_ref()
+                    .and_then(|v| v.meta.as_deref())
+                    .and_then(parse_video_meta_loudness);
+
+                return Some(FeedItem {
+                    id: self.aweme_id.unwrap_or_default(),
+                    desc: self.desc.unwrap_or_default(),
+                    author,
+                    author_sec_uid,
+                    play_url: music_url.clone(),
+                    qualities: Vec::new(),
+                    cover,
+                    avatar,
+                    width,
+                    height,
+                    duration_ms,
+                    loudness,
+                    created: self.create_time.unwrap_or(0),
+                    likes: stats.digg_count,
+                    comments: stats.comment_count,
+                    collects: stats.collect_count,
+                    shares: stats.share_count,
+                    liked: self.user_digged == 1,
+                    saved: self.collect_stat == 1,
+                    mix,
+                    album: Some(PhotoAlbum {
+                        photos,
+                        music_url,
+                        music_title,
+                    }),
+                });
+            }
         }
+
         let video = self.video?;
         let top_url = video.play_addr.as_ref().and_then(pick_play_url);
 
@@ -1663,31 +1949,6 @@ impl Aweme {
             }
         };
 
-        let stats = self.statistics.unwrap_or_default();
-        let (author, author_sec_uid, avatar) = match self.author {
-            Some(a) => (
-                a.nickname.unwrap_or_default(),
-                a.sec_uid.unwrap_or_default(),
-                best_image_url(a.avatar_thumb.as_ref()),
-            ),
-            None => (String::new(), String::new(), String::new()),
-        };
-
-        let mix = self.mix_info.and_then(|m| {
-            let id = m.mix_id.filter(|s| !s.is_empty())?;
-            let name = m.mix_name.unwrap_or_default();
-            let (episode, updated) = m
-                .statis
-                .map(|s| (s.current_episode, s.updated_to_episode))
-                .unwrap_or((0, 0));
-            Some(MixInfo {
-                id,
-                name,
-                episode,
-                updated,
-            })
-        });
-
         let loudness = video.meta.as_deref().and_then(parse_video_meta_loudness);
 
         Some(FeedItem {
@@ -1711,6 +1972,7 @@ impl Aweme {
             liked: self.user_digged == 1,
             saved: self.collect_stat == 1,
             mix,
+            album: None,
         })
     }
 }
@@ -1896,6 +2158,17 @@ mod tests {
                 is_sticker: true,
             }
         );
+        assert_eq!(cm.pics[0].list_url(), "https://a/m1.webp");
+        assert_eq!(cm.pics[1].list_url(), "https://a/a1.webp");
+        assert_eq!(cm.pics[1].fallback_url(), Some("https://a/s1.png"));
+
+        let gif_pic = CommentPic {
+            thumb: "https://a/t1.jpg".into(),
+            origin: "https://a/anim.gif?x=1".into(),
+            is_sticker: false,
+        };
+        assert_eq!(gif_pic.list_url(), "https://a/anim.gif?x=1");
+        assert_eq!(gif_pic.fallback_url(), Some("https://a/t1.jpg"));
     }
 
     #[test]
@@ -2012,5 +2285,51 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_photo_album_and_follow_feed() {
+        let json = r#"{
+            "status_code": 0,
+            "cursor": 1700000100,
+            "has_more": 1,
+            "data": [
+                {"aweme": {"aweme_id": "live1", "aweme_type": 101, "cell_room": {}}},
+                {"aweme": {
+                    "aweme_id": "alb1",
+                    "aweme_type": 68,
+                    "desc": "秋日图集",
+                    "author": {"nickname": "摄影师"},
+                    "images": [
+                        {"width": 900, "height": 1200, "url_list": ["https://a/1.webp", "https://a/1.jpeg"]},
+                        {"width": 900, "height": 1200, "url_list": ["https://a/2.webp"]}
+                    ],
+                    "music": {"title": "配乐A", "play_url": {"url_list": ["https://a/bgm.mp3"]}}
+                }},
+                {"aweme": {
+                    "aweme_id": "vid1",
+                    "aweme_type": 0,
+                    "desc": "普通视频",
+                    "video": {"play_addr": {"url_list": ["https://a/v.mp4"]}}
+                }}
+            ]
+        }"#;
+        let page = parse_follow_feed_json(json, 0).expect("follow feed parsed");
+        assert!(page.has_more);
+        assert_eq!(page.max_cursor, 1700000100);
+        assert_eq!(page.items.len(), 2);
+
+        let alb = &page.items[0];
+        assert!(alb.is_album());
+        assert_eq!(alb.id, "alb1");
+        assert_eq!(alb.cover, "https://a/1.webp");
+        let meta = alb.album.as_ref().unwrap();
+        assert_eq!(meta.photos.len(), 2);
+        assert_eq!(meta.photos[0].download_url, "https://a/1.jpeg");
+        assert_eq!(meta.music_url, "https://a/bgm.mp3");
+        assert_eq!(meta.music_title, "配乐A");
+
+        assert!(!page.items[1].is_album());
+        assert_eq!(page.items[1].id, "vid1");
     }
 }

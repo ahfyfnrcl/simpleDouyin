@@ -145,6 +145,66 @@ impl DownloadManager {
             .or(self.last_saved.as_deref())
     }
 
+    /// Queue a single photo from a Douyin album (`photo_index` is 0-based).
+    pub fn start_album_photo(
+        &mut self,
+        item: &FeedItem,
+        photo_index: usize,
+        ctx: egui::Context,
+    ) -> Result<String, String> {
+        let Some(album) = item.album.as_ref() else {
+            return Err("当前作品不是图集".into());
+        };
+        let Some(photo) = album.photos.get(photo_index) else {
+            return Err("图集图片索引无效".into());
+        };
+        let url = if !photo.download_url.is_empty() {
+            photo.download_url.as_str()
+        } else {
+            photo.url.as_str()
+        };
+        if url.is_empty() {
+            return Err("当前图片没有可用的下载地址".into());
+        }
+        let key = format!("{}:p{}", item.id, photo_index + 1);
+        if self.active.contains_key(&key) {
+            return Err("该图片正在下载或排队中…".into());
+        }
+
+        let ext = image_ext_from_url(url);
+        let dir = downloads_dir();
+        let id_tag = format!("{}_p{}", item.id, photo_index + 1);
+        let target = unique_path_with_ext(&dir, &item.author, &item.desc, &id_tag, ext, |path| {
+            path.exists()
+                || part_path_for(path).exists()
+                || self.reserved_paths.contains(path)
+        });
+        let label = format!("图集第 {} 张", photo_index + 1);
+        self.jobs
+            .try_send(DownloadJob {
+                id: key.clone(),
+                url: url.to_owned(),
+                target: target.clone(),
+                quality: label.clone(),
+                ctx,
+            })
+            .map_err(|err| match err {
+                std::sync::mpsc::TrySendError::Full(_) => "下载队列已满，请稍后再试".to_owned(),
+                std::sync::mpsc::TrySendError::Disconnected(_) => "下载服务已停止".to_owned(),
+            })?;
+        self.reserved_paths.insert(target.clone());
+        self.targets.insert(key.clone(), target);
+        self.active.insert(
+            key,
+            DownloadProgress {
+                queued: true,
+                received: 0,
+                total: 0,
+            },
+        );
+        Ok(label)
+    }
+
     /// Queue a download for the two-worker pool. Pending and running jobs both
     /// count as active, preventing duplicate clicks from enqueuing the same video.
     pub fn start(
@@ -270,7 +330,7 @@ fn download_to_file(
     }
 
     let total = resp.content_length().unwrap_or(0);
-    let part_path = target.with_extension("mp4.part");
+    let part_path = part_path_for(target);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -446,11 +506,45 @@ fn build_unique_path(dir: &Path, author: &str, desc: &str, id: &str) -> PathBuf 
     unique_path(dir, author, desc, id, Path::exists)
 }
 
+fn part_path_for(target: &Path) -> PathBuf {
+    let ext = target
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty())
+        .unwrap_or("bin");
+    target.with_extension(format!("{ext}.part"))
+}
+
+fn image_ext_from_url(url: &str) -> &'static str {
+    let lower = url.to_ascii_lowercase();
+    let path = lower.split(['?', '#']).next().unwrap_or("");
+    if path.ends_with(".png") {
+        "png"
+    } else if path.ends_with(".webp") {
+        "webp"
+    } else if path.ends_with(".gif") {
+        "gif"
+    } else {
+        "jpg"
+    }
+}
+
 fn unique_path(
     dir: &Path,
     author: &str,
     desc: &str,
     id: &str,
+    occupied: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    unique_path_with_ext(dir, author, desc, id, "mp4", occupied)
+}
+
+fn unique_path_with_ext(
+    dir: &Path,
+    author: &str,
+    desc: &str,
+    id: &str,
+    ext: &str,
     occupied: impl Fn(&Path) -> bool,
 ) -> PathBuf {
     let a = sanitize_filename_part(author, 20);
@@ -468,18 +562,18 @@ fn unique_path(
         base.push_str(&id_clean);
     }
 
-    let first = dir.join(format!("{base}.mp4"));
+    let first = dir.join(format!("{base}.{ext}"));
     if !occupied(&first) {
         return first;
     }
     for n in 2..=999 {
-        let candidate = dir.join(format!("{base} ({n}).mp4"));
+        let candidate = dir.join(format!("{base} ({n}).{ext}"));
         if !occupied(&candidate) {
             return candidate;
         }
     }
     loop {
-        let candidate = dir.join(format!("{base}_{}.mp4", fastrand::u64(..)));
+        let candidate = dir.join(format!("{base}_{}.{ext}", fastrand::u64(..)));
         if !occupied(&candidate) {
             return candidate;
         }

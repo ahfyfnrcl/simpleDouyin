@@ -648,3 +648,88 @@ pub fn draw_sliders(painter: &egui::Painter, center: Pos2, size: f32, color: Col
     painter.circle_filled(Pos2::new(center.x - half * 0.32, y1), kr, color);
     painter.circle_filled(Pos2::new(center.x + half * 0.34, y2), kr, color);
 }
+
+/// Crisp megaphone / announcement icon for the top-bar notice button.
+pub fn draw_notice(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let s = size * 0.5;
+    let st = Stroke::new((size * 0.105).max(1.35), color);
+    // Horn body (trapezoid pointing right)
+    let horn = vec![
+        Pos2::new(center.x - s * 0.72, center.y - s * 0.24),
+        Pos2::new(center.x - s * 0.15, center.y - s * 0.24),
+        Pos2::new(center.x + s * 0.52, center.y - s * 0.66),
+        Pos2::new(center.x + s * 0.52, center.y + s * 0.46),
+        Pos2::new(center.x - s * 0.15, center.y + s * 0.16),
+        Pos2::new(center.x - s * 0.72, center.y + s * 0.16),
+    ];
+    painter.add(Shape::closed_line(horn, st));
+    // Handle under the horn
+    painter.line_segment(
+        [
+            Pos2::new(center.x - s * 0.42, center.y + s * 0.18),
+            Pos2::new(center.x - s * 0.28, center.y + s * 0.72),
+        ],
+        st,
+    );
+    // Subtle sound wave arc on the right
+    painter.line_segment(
+        [
+            Pos2::new(center.x + s * 0.78, center.y - s * 0.30),
+            Pos2::new(center.x + s * 0.86, center.y - s * 0.10),
+        ],
+        st,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(center.x + s * 0.86, center.y - s * 0.10),
+            Pos2::new(center.x + s * 0.78, center.y + s * 0.14),
+        ],
+        st,
+    );
+}
+
+/// Crisp dual-person / following icon for the dock navigation rail.
+pub fn draw_following(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let s = size * 0.5;
+    let st = Stroke::new((size * 0.095).max(1.45), color);
+    // Primary person on the left
+    let head1 = Pos2::new(center.x - s * 0.22, center.y - s * 0.34);
+    painter.circle_stroke(head1, s * 0.28, st);
+    let body1: Vec<Pos2> = (0..=10)
+        .map(|i| {
+            let t = PI + (i as f32 / 10.0) * PI;
+            Pos2::new(
+                center.x - s * 0.22 + t.cos() * s * 0.54,
+                center.y + s * 0.62 + t.sin() * s * 0.42,
+            )
+        })
+        .collect();
+    painter.add(Shape::line(body1, st));
+
+    // Secondary person slightly behind on the right
+    let head2 = Pos2::new(center.x + s * 0.44, center.y - s * 0.24);
+    painter.circle_stroke(head2, s * 0.21, st);
+    let body2: Vec<Pos2> = (0..=8)
+        .map(|i| {
+            let t = PI * 1.28 + (i as f32 / 8.0) * (PI * 0.72);
+            Pos2::new(
+                center.x + s * 0.42 + t.cos() * s * 0.38,
+                center.y + s * 0.60 + t.sin() * s * 0.34,
+            )
+        })
+        .collect();
+    painter.add(Shape::line(body2, st));
+}
+
+/// Crisp left / right chevron for album photo navigation.
+pub fn draw_chevron_lr(painter: &egui::Painter, center: Pos2, size: f32, left: bool, color: Color32) {
+    let r = size * 0.30;
+    let st = Stroke::new((size * 0.12).max(1.8), color);
+    let dir = if left { -1.0 } else { 1.0 };
+    let pts = vec![
+        Pos2::new(center.x - dir * r * 0.55, center.y - r),
+        Pos2::new(center.x + dir * r * 0.55, center.y),
+        Pos2::new(center.x - dir * r * 0.55, center.y + r),
+    ];
+    painter.add(Shape::line(pts, st));
+}

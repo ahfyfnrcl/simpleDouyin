@@ -27,6 +27,7 @@
   - 合集 `/aweme/v1/web/mix/aweme/`
   - 清晰度提取（`4K / 2K / 1080P / 720P / 540P / 智能`，跳过无音频的 `dash` 与 `adapt*`）与 `video.meta` EBU R128 响度元数据（LUFS / Peak）解析
 - `src/sign.rs`：SM3 哈希与抖音 `a_bogus` 签名实现。
+- `src/browser_login.rs`：安全浏览器扫码登录（调用本机 Edge/Chrome `--app` 独立临时 `--user-data-dir` 与本地环回 CDP `Storage.getCookies` 获取完整 `.douyin.com` Cookie，完成后发 `Browser.close` 并清理临时目录，与手动导入 Cookie 共存，登录态仍保持纯只读）。
 - `src/angle_backend.rs`：Windows ANGLE/EGL 引导（优先从 `SIMPLEDOUYIN_ANGLE_DIR` 或 exe 同目录/`angle/` 预加载 `libGLESv2.dll` / `libEGL.dll` 并通过 `vendor/glutin-winit` 启用 EGL-first，失败无感回退 WGL，支持 `SIMPLEDOUYIN_BACKEND=wgl` 关闭）。
 - `src/mpv_player.rs`：双实例 `libmpv` 播放器（`player` + `standby` 纯内存预热 `cache-on-disk=no`、`MPV_RENDER_API_TYPE_OPENGL` FBO 渲染 + GPU `glBlitFramebuffer` 切屏快照、两阶段帧屏障、断点续播 `load_at`、硬件 D3D11 ANGLE 下默认 `d3d11-egl` 零回拷硬解、1:1 单次视频帧重绘调度、实时 `hwdec-current` 状态与基于 `video.meta` LUFS + `alimiter` / `dynaudnorm` 的音量均衡）。
 - `src/danmaku.rs`：弹幕 32 秒窗口预拉调度、平滑插值时钟与独立位置更新限帧（30/48/60/原生）、多轨道防重叠排布、6 秒同文刷屏合并（`×N`）、弹幕样式/音量均衡/清晰度偏好设置数据结构（持久化见 `settings_store.rs`）。轨道布局仅缓存文字和尺寸，不要跨帧保存 Galley/文字 mesh：egui 字体图集重建后旧 UV 会失效，可见文字每次 UI pass 从 egui 排版缓存重新获取。
@@ -54,7 +55,7 @@
 - 保持 `.cargo/config.toml` 中 `jobs = 2` 与 `CARGO_PROFILE_DEV_DEBUG = "0"`
 - PowerShell 构建前将当前进程优先级设为 `BelowNormal`
 
-### 标准测试 / 构建 / 启动命令（PowerShell 7）
+### 标准测试 / 构建命令（PowerShell 7）
 Windows 下重新编译前**必须先杀掉正在运行的 `simpleDouyin` 进程**（否则链接时报 `os error 5`）：
 ```powershell
 Get-Process simpleDouyin -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
@@ -65,14 +66,8 @@ Set-Location C:\Users\lin\Desktop\test\simpleDouyin
 
 cargo test -j 2
 cargo build -j 2
-
-$p = Start-Process -FilePath "C:\Users\lin\Desktop\test\simpleDouyin\target\debug\simpleDouyin.exe" `
-    -WorkingDirectory "C:\Users\lin\Desktop\test\simpleDouyin\target\debug" `
-    -WindowStyle Normal -PassThru
-Start-Sleep -Seconds 3
-Get-Process -Id $p.Id | Select-Object Id, MainWindowHandle, MainWindowTitle
 ```
-启动后确认 `MainWindowHandle -ne 0` 且标题为 `simpleDouyin`。
+- **不要由 Agent 主动弹出 GUI 窗口**：CLI 终端环境拉起的 GUI 窗口容易被会话/沙箱回收或无法前台弹出。完成 `cargo test -j 2` 与 `cargo build -j 2` 后，直接告知用户构建完成即可，**由用户自行双击运行 `target\debug\simpleDouyin.exe` 验证**（除非用户明确要求启动）。
 
 ## 4. 安全与风控红线（绝不可违反）
 1. **严禁发送任何写请求**：切勿使用导入的浏览器 Cookie 发起点赞、收藏、关注、发评论、发弹幕等写操作 POST。缺少浏览器风控 SDK 生成的 `bd-ticket-guard-*` 和 `x-tt-session-dtrait` 会直接被抖音拒收并**立即踢掉用户全端登录态**。右侧栏的喜欢/收藏图标必须保持**纯只读状态展示**。
@@ -92,4 +87,5 @@ Get-Process -Id $p.Id | Select-Object Id, MainWindowHandle, MainWindowTitle
   - 使用 `ui.make_persistent_id(...)` 替代废弃的 `egui::Id::new(...)`（保持 0 warnings）。
   - 弹窗使用 `Order::Foreground`（不要用 `Order::Tooltip`，否则输入框无法接收键盘/粘贴事件）。
 - **新增图标风格统一**：右侧栏大图标统一使用 1024px 超采样绘制再 Lanczos 缩放到 128×128 的纯白平滑透明 PNG 放在 `assets/icons/` 并通过 `include_bytes!` 纳入 `ui_icons::IconSet`，不要手写锯齿多边形。
-- **验证要求**：每次改完代码后至少执行 `cargo test -j 2` 与 `cargo build -j 2`（保持 0 warnings），涉及 UI/播放改动时重启应用确认窗口正常拉起且无崩溃日志新增。
+- **防 `d3d11va` 硬解绿边与拉伸**：`mpv_player.rs` 必须显式设置 `gpu-dumb-mode=no`（仅删除该项会回退到 `auto`，在 `bilinear` + 无抖动下仍会自动进入 dumb mode），否则 `d3d11-egl` 零回拷硬解在竖屏 2K/HEVC 等存在硬件对齐 padding 的视频上会跳过裁剪，导致右侧出现绿边且画面横向挤压；保留 `bilinear` + `fbo-format=rgba8` + `dither-depth=no` + `deband=no` 即可兼顾低 GPU 负载与正确裁剪。
+- **验证要求**：每次改完代码后至少执行 `cargo test -j 2` 与 `cargo build -j 2`（保持 0 warnings），编译完成后交由用户自行打开 `target\debug\simpleDouyin.exe` 验收，不要自动拉起应用窗口。
