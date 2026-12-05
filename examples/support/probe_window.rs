@@ -88,7 +88,7 @@ pub struct Window {
 impl Window {
     pub unsafe fn new() -> Self {
         unsafe {
-            let name: Vec<u16> = OsStr::new("MeDouyinAngleProbe")
+            let name: Vec<u16> = OsStr::new("SimpleDouyinAngleProbe")
                 .encode_wide()
                 .chain(Some(0))
                 .collect();

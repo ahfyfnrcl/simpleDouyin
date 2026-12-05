@@ -461,7 +461,7 @@ fn unique_path(
         (false, false) => format!("{a} - {d}"),
         (false, true) => a,
         (true, false) => d,
-        (true, true) => "MeDouyin".to_owned(),
+        (true, true) => "simpleDouyin".to_owned(),
     };
     if !id_clean.is_empty() {
         base.push('_');
@@ -542,7 +542,7 @@ mod tests {
             sanitize_filename_part("测试: /作者*?\n名.", 20),
             "测试 作者 名"
         );
-        let dir = Path::new("C:\\nonexistent_medouyin_test_dir");
+        let dir = Path::new("C:\\nonexistent_simpledouyin_test_dir");
         let p = build_unique_path(dir, "张三", "今天天气真好#生活", "7123456");
         assert_eq!(
             p.file_name().unwrap().to_str().unwrap(),

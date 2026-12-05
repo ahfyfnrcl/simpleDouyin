@@ -148,14 +148,14 @@ impl DisplayBuilder {
     }
 }
 
-// MeDouyin experiment: eframe 0.38 hardcodes FallbackEgl. Keep upstream default
+// simpleDouyin experiment: eframe 0.38 hardcodes FallbackEgl. Keep upstream default
 // unless the application explicitly opts in before creating its event loop.
-#[cfg(feature = "medouyin-angle")]
+#[cfg(feature = "simpledouyin-angle")]
 static PREFER_EGL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Opt into EGL-first creation for the isolated MeDouyin ANGLE experiment.
-#[cfg(feature = "medouyin-angle")]
-pub fn medouyin_prefer_egl(enabled: bool) {
+/// Opt into EGL-first creation for the isolated simpleDouyin ANGLE experiment.
+#[cfg(feature = "simpledouyin-angle")]
+pub fn simpledouyin_prefer_egl(enabled: bool) {
     PREFER_EGL.store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -192,7 +192,7 @@ fn create_display(
         ApiPreference::FallbackEgl => DisplayApiPreference::WglThenEgl(_raw_window_handle),
     };
 
-    #[cfg(all(wgl_backend, egl_backend, feature = "medouyin-angle"))]
+    #[cfg(all(wgl_backend, egl_backend, feature = "simpledouyin-angle"))]
     let _preference = if PREFER_EGL.load(std::sync::atomic::Ordering::Relaxed) {
         DisplayApiPreference::EglThenWgl(_raw_window_handle)
     } else {

@@ -1,5 +1,5 @@
 //! Isolated local-video test using exactly the application's eframe/mpv path.
-//! MEDOUYIN_PROBE_HWDEC=d3d11va cargo run --example interop_probe -- <local.mp4> [seconds]
+//! SIMPLEDOUYIN_PROBE_HWDEC=d3d11va cargo run --example interop_probe -- <local.mp4> [seconds]
 #![allow(dead_code)]
 #[cfg(windows)]
 #[path = "../src/angle_backend.rs"]
@@ -159,7 +159,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "MeDouyin isolated interop probe",
+        "simpleDouyin isolated interop probe",
         options,
         Box::new(move |cc| {
             if let Some(gl) = &cc.gl {
@@ -200,7 +200,7 @@ fn main() -> eframe::Result<()> {
             }
             let mut player = mpv_player::Player::spawn(cc.egui_ctx.clone(), cc.gl.clone());
             let seq = player.load_playing("probe", &path, true, 0.0, 1.0, true, false, None);
-            let standby = std::env::var_os("MEDOUYIN_PROBE_DUAL").map(|_| {
+            let standby = std::env::var_os("SIMPLEDOUYIN_PROBE_DUAL").map(|_| {
                 let mut standby = mpv_player::Player::spawn(cc.egui_ctx.clone(), cc.gl.clone());
                 standby.prewarm("standby", &path);
                 standby

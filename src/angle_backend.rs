@@ -1,6 +1,6 @@
 //! Windows ANGLE/EGL bootstrap for direct D3D11 hardware decoding (`d3d11-egl`).
 //!
-//! Loads `libGLESv2.dll` and `libEGL.dll` only from an explicit `MEDOUYIN_ANGLE_DIR`
+//! Loads `libGLESv2.dll` and `libEGL.dll` only from an explicit `SIMPLEDOUYIN_ANGLE_DIR`
 //! or bundled next to the application executable (`<exe_dir>/angle/` or `<exe_dir>/`).
 //! Never discovers DLLs from unrelated user applications. Any failure cleanly falls
 //! back to WGL without blocking application startup.
@@ -37,12 +37,12 @@ fn has_angle_dlls(dir: &Path) -> bool {
 }
 
 fn disabled_by_env() -> bool {
-    if let Ok(backend) = std::env::var("MEDOUYIN_BACKEND") {
+    if let Ok(backend) = std::env::var("SIMPLEDOUYIN_BACKEND") {
         if backend.eq_ignore_ascii_case("wgl") {
             return true;
         }
     }
-    if let Ok(disable) = std::env::var("MEDOUYIN_DISABLE_ANGLE") {
+    if let Ok(disable) = std::env::var("SIMPLEDOUYIN_DISABLE_ANGLE") {
         let trimmed = disable.trim();
         if !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false") {
             return true;
@@ -52,7 +52,7 @@ fn disabled_by_env() -> bool {
 }
 
 fn resolve_angle_dir() -> Option<(PathBuf, bool)> {
-    if let Some(explicit) = std::env::var_os("MEDOUYIN_ANGLE_DIR") {
+    if let Some(explicit) = std::env::var_os("SIMPLEDOUYIN_ANGLE_DIR") {
         if !explicit.is_empty() {
             return Some((PathBuf::from(explicit), true));
         }
@@ -82,7 +82,7 @@ pub fn prepare() {
     };
     if let Err(err) = load_from_dir(&raw_dir) {
         let prefix = if explicit {
-            "angle: MEDOUYIN_ANGLE_DIR load failed; falling back to WGL"
+            "angle: SIMPLEDOUYIN_ANGLE_DIR load failed; falling back to WGL"
         } else {
             "angle: bundled DLL load failed; falling back to WGL"
         };
@@ -126,7 +126,7 @@ fn load_from_dir(directory: &Path) -> Result<(), Box<dyn std::error::Error + Sen
             current: std::mem::transmute::<Ptr, CurrentContext>(current),
         });
     }
-    glutin_winit::medouyin_prefer_egl(true);
+    glutin_winit::simpledouyin_prefer_egl(true);
     Ok(())
 }
 

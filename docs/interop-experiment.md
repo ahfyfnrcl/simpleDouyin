@@ -14,8 +14,8 @@ PowerShell (follow AGENTS.md toolchain setup and BelowNormal priority):
 ```powershell
 cargo build --example interop_probe --features interop-probe -j 2
 $env:PATH = "$PWD\mpv-dev;$env:PATH"
-$env:MEDOUYIN_PROBE_HWDEC = "auto-safe"
-$env:MEDOUYIN_PROBE_INTEROP = "auto"
+$env:SIMPLEDOUYIN_PROBE_HWDEC = "auto-safe"
+$env:SIMPLEDOUYIN_PROBE_INTEROP = "auto"
 .\target\debug\examples\interop_probe.exe "C:\path\sample.mp4" 12
 ```
 
@@ -25,7 +25,7 @@ For INTEROP try `auto`, `d3d11va`, `dxva2-dxinterop`, `cuda`, `no`.
 Clear these environment variables after the experiment. Normal builds do not
 honor them unless explicitly built with `--features interop-probe`.
 
-`MEDOUYIN_PROBE_LEGACY_DIRTY=1` restores the old notification-as-frame render
+`SIMPLEDOUYIN_PROBE_LEGACY_DIRTY=1` restores the old notification-as-frame render
 condition for A/B measurement. It is not a production setting.
 
 ## Observed results on this machine
@@ -114,7 +114,7 @@ specific; engine percentages must not be summed as a whole-GPU percentage.
 Implemented `angle-experiment`, `src/angle_backend.rs`, and a small vendored
 `glutin-winit` 0.5.0 patch. eframe hardcodes WGL-first and exposes no preference
 hook; the patch adds a feature-gated atomic EGL-first opt-in. Its default behavior
-is unchanged (see `vendor/glutin-winit/MEDOUYIN-PATCH.md`). No registry source was
+is unchanged (see `vendor/glutin-winit/SIMPLEDOUYIN-PATCH.md`). No registry source was
 modified. ANGLE modules are loaded from explicit absolute paths and kept alive
 for process lifetime; dependencies search only the specified DLL directory and
 system32. No global PATH, DLL search-directory, environment or graphics setting
@@ -122,10 +122,10 @@ is modified by the app.
 
 ```powershell
 cargo build --features angle-experiment -j 2
-$env:MEDOUYIN_ANGLE_DIR = "C:\path\ANGLE"
-.\target\debug\douyin-gpui.exe
+$env:SIMPLEDOUYIN_ANGLE_DIR = "C:\path\ANGLE"
+.\target\debug\simpleDouyin.exe
 # Remove the variable and restart for WGL, even with this feature compiled:
-Remove-Item Env:MEDOUYIN_ANGLE_DIR
+Remove-Item Env:SIMPLEDOUYIN_ANGLE_DIR
 ```
 
 The normal build does not inspect this environment variable. Explicit missing or
@@ -140,7 +140,7 @@ Validation:
 
 - Full app F8: ANGLE Intel D3D11, actual `d3d11va` on a portrait 1080×1920 H.264
   feed item, and on a different 1920×1080 item after keyboard switching.
-- Minimal same-runner dual-player test (`MEDOUYIN_PROBE_DUAL=1`): prerendered
+- Minimal same-runner dual-player test (`SIMPLEDOUYIN_PROBE_DUAL=1`): prerendered
   standby activation, GPU snapshot/reload, second activation. Both eventually
   report `d3d11va`, no init error; GL error before teardown = 0, exit 0. The
   paused standby's first diagnostic may be unavailable until its next sample;

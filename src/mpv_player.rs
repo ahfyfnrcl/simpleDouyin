@@ -278,7 +278,7 @@ impl GlSurface {
         let dirty = notify.dirty.swap(false, Ordering::AcqRel);
         // Probe-only A/B switch to quantify the old notification-as-frame rule.
         #[cfg(feature = "interop-probe")]
-        let legacy_dirty = std::env::var_os("MEDOUYIN_PROBE_LEGACY_DIRTY").is_some();
+        let legacy_dirty = std::env::var_os("SIMPLEDOUYIN_PROBE_LEGACY_DIRTY").is_some();
         #[cfg(not(feature = "interop-probe"))]
         let legacy_dirty = false;
         notify.update_calls.fetch_add(1, Ordering::Relaxed);
@@ -958,7 +958,7 @@ fn init_mpv_handle(diagnostics: &Mutex<PlaybackDiagnostics>) -> Result<*mut libm
         set("vo", "libmpv");
         // Opt-in experiment only; ordinary launches retain the safe default.
         #[cfg(feature = "interop-probe")]
-        let probe_hwdec = std::env::var("MEDOUYIN_PROBE_HWDEC").ok();
+        let probe_hwdec = std::env::var("SIMPLEDOUYIN_PROBE_HWDEC").ok();
         #[cfg(not(feature = "interop-probe"))]
         let probe_hwdec: Option<String> = None;
         let hwdec = probe_hwdec.as_deref().filter(|value|
@@ -966,7 +966,7 @@ fn init_mpv_handle(diagnostics: &Mutex<PlaybackDiagnostics>) -> Result<*mut libm
         ).unwrap_or("auto-safe");
         set("hwdec", hwdec);
         #[cfg(feature = "interop-probe")]
-        let probe_interop = std::env::var("MEDOUYIN_PROBE_INTEROP").ok();
+        let probe_interop = std::env::var("SIMPLEDOUYIN_PROBE_INTEROP").ok();
         #[cfg(not(feature = "interop-probe"))]
         let probe_interop: Option<String> = None;
         let explicit_interop = probe_interop.as_deref().filter(|value|
@@ -1422,7 +1422,7 @@ fn run_worker(
                         };
                         let text = format!("[{}] {}: {}", read(log.level), read(log.prefix), read(log.text));
                         #[cfg(feature = "interop-probe")]
-                        if std::env::var_os("MEDOUYIN_PROBE_HWDEC").is_some() {
+                        if std::env::var_os("SIMPLEDOUYIN_PROBE_HWDEC").is_some() {
                             let lower = text.to_ascii_lowercase();
                             if !lower.contains("://") && ["hwdec", "hardware", "interop", "d3d", "dxva", "nvdec", "cuda", "angle", "wgl"]
                                 .iter().any(|word| lower.contains(word)) {

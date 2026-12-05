@@ -2409,7 +2409,7 @@ impl PlayerApp {
 
             let title_pos = Pos2::new(mark_rect.right() + 9.0, bar_rect.center().y);
             let title_galley = painter.layout_no_wrap(
-                "MeDouyin".to_owned(),
+                "simpleDouyin".to_owned(),
                 FontId::proportional(15.5),
                 Color32::from_rgba_unmultiplied(255, 255, 255, 240),
             );
@@ -8446,7 +8446,7 @@ fn load_brand_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     let img = image::load_from_memory(APP_ICON_PNG).ok()?.to_rgba8();
     let (w, h) = img.dimensions();
     let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &img);
-    Some(ctx.load_texture("medouyin_brand_icon", color, egui::TextureOptions::LINEAR))
+    Some(ctx.load_texture("simpledouyin_brand_icon", color, egui::TextureOptions::LINEAR))
 }
 
 fn install_crash_logger() {
@@ -8455,14 +8455,14 @@ fn install_crash_logger() {
         let log_path = std::env::var("APPDATA")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .map(|a| std::path::PathBuf::from(a).join("douyin-egui").join("crash.log"))
-            .unwrap_or_else(|| std::path::PathBuf::from("medouyin-crash.log"));
+            .map(|a| std::path::PathBuf::from(a).join("simpleDouyin").join("crash.log"))
+            .unwrap_or_else(|| std::path::PathBuf::from("simpleDouyin-crash.log"));
         if let Some(parent) = log_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
         let bt = std::backtrace::Backtrace::force_capture();
         let entry = format!(
-            "=== MeDouyin Panic ({:?}) ===\n{}\nBacktrace:\n{}\n\n",
+            "=== simpleDouyin Panic ({:?}) ===\n{}\nBacktrace:\n{}\n\n",
             std::time::SystemTime::now(),
             info,
             bt
@@ -8489,7 +8489,7 @@ fn main() -> eframe::Result<()> {
         .with_min_inner_size([520.0, 380.0])
         .with_decorations(false)
         .with_resizable(true)
-        .with_title("MeDouyin");
+        .with_title("simpleDouyin");
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(Arc::new(icon));
     }
@@ -8499,7 +8499,7 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "MeDouyin",
+        "simpleDouyin",
         options,
         Box::new(|cc| Ok(Box::new(PlayerApp::new(cc)))),
     )

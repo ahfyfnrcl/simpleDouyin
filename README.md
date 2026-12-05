@@ -1,4 +1,4 @@
-# MeDouyin (`douyin-egui`)
+# simpleDouyin
 
 用 Rust 写的原生暗色风格 Windows 抖音桌面客户端。界面基于 `egui` / `eframe`，视频播放内核基于 `libmpv`，支持游客开箱即用与浏览器 Cookie 只读增强。
 
@@ -7,7 +7,7 @@
 ## 主要功能
 
 - **无边框桌面体验**：合并 Windows 标题栏与顶部控制区、自定义应用图标（EXE 内嵌多尺寸 Logo，支持桌面快捷方式）、无黑框启动（`windows_subsystem = "windows"`）、平滑竖向滑动切视频、自动过滤直播卡片与纯图文占位。
-- **原生 GPU 零回传硬解 + 纯内存不写盘双引擎**：双 `libmpv` 实例（主播放 + 后台纯 RAM 预热，`cache-on-disk=no`），Windows 默认通过随包内置的 ANGLE D3D11/EGL 运行库 + `libmpv` `d3d11-egl` 实现 **`d3d11va` 零回传硬解直出**，配合轻量单 pass GPU 渲染管线（`gpu-dumb-mode=yes`）与 1:1 视频帧重绘调度，10 代核显亦可流畅播放 4K60 HEVC；若缺失或加载异常则自动无感回退 WGL（也支持通过环境变量 `MEDOUYIN_BACKEND=wgl` 手动切回 WGL，例如在部分 NVIDIA 独显环境下遇到画面异常时使用）。悬停底部清晰度按钮可查看实际解码状态，右键或按 `F8` 打开播放诊断（含约 5s / 30s 丢帧增量）；暂停超过 10 秒、最小化或浏览网格时自动停止下一条预热，恢复后按需重建，配合严格两阶段帧屏障，切视频不闪旧帧、即点即播。
+- **原生 GPU 零回传硬解 + 纯内存不写盘双引擎**：双 `libmpv` 实例（主播放 + 后台纯 RAM 预热，`cache-on-disk=no`），Windows 默认通过随包内置的 ANGLE D3D11/EGL 运行库 + `libmpv` `d3d11-egl` 实现 **`d3d11va` 零回传硬解直出**，配合轻量单 pass GPU 渲染管线（`gpu-dumb-mode=yes`）与 1:1 视频帧重绘调度，10 代核显亦可流畅播放 4K60 HEVC；若缺失或加载异常则自动无感回退 WGL（也支持通过环境变量 `SIMPLEDOUYIN_BACKEND=wgl` 手动切回 WGL，例如在部分 NVIDIA 独显环境下遇到画面异常时使用）。悬停底部清晰度按钮可查看实际解码状态，右键或按 `F8` 打开播放诊断（含约 5s / 30s 丢帧增量）；暂停超过 10 秒、最小化或浏览网格时自动停止下一条预热，恢复后按需重建，配合严格两阶段帧屏障，切视频不闪旧帧、即点即播。
 - **清晰度切换**：支持 `4K` / `2K` / `1080P` / `720P` / `540P` / `智能`（自动保留抖音 H.265 混流 MP4 的 4K / 2K 档位并过滤无音频 DASH），播放中切换清晰度自动断点续播，清晰度偏好本地保存并在重启后恢复；视频缺少所选档位时临时回退，不覆盖偏好。
 - **只读 Cookie 登录与个人内容**：支持粘贴多种格式浏览器 Cookie（Raw Header、JSON 数组、DevTools 表格）及一键读取剪贴板，解锁 **我的喜欢**、**我的收藏**、完整 UP 主主页翻页以及右侧只读喜欢/收藏状态指示。
 - **评论区与合集侧栏**：
@@ -43,9 +43,12 @@
 
 ## 下载与安装（Windows）
 
-前往 [Releases 页面](https://github.com/qq2291482528/douyin-egui/releases) 下载最新 `MeDouyin-v*-windows-x86_64.zip`，解压后直接双击 `MeDouyin.exe` 即可运行（已内置 `libmpv-2.dll` 与 ANGLE D3D11 运行库，免安装、无黑框启动）。
+前往 [Releases 页面](https://github.com/qq2291482528/simpleDouyin/releases) 下载：
 
-> 提示：若在部分独显/驱动环境下遇到画面花屏，可在启动前设置 `MEDOUYIN_BACKEND=wgl` 或在 Windows「图形设置」中将本程序切换为核显/节能模式。
+- **安装版（推荐）**：下载 `simpleDouyin-v*-windows-x86_64-setup.exe`，双击即可自动解压 `simpleDouyin.exe`、`libmpv-2.dll` 与 ANGLE D3D11 运行库到 `%LocalAppData%\Programs\simpleDouyin`（免管理员权限），并自动创建**桌面快捷方式**和**开始菜单快捷方式**，支持系统应用列表干净卸载。
+- **便携版**：下载 `simpleDouyin-v*-windows-x86_64.zip`，解压后直接双击 `simpleDouyin.exe` 运行（免安装、无黑框启动）。
+
+> 提示：若在部分独显/驱动环境下遇到画面花屏，可在启动前设置 `SIMPLEDOUYIN_BACKEND=wgl` 或在 Windows「图形设置」中将本程序切换为核显/节能模式。
 
 ---
 
@@ -65,7 +68,10 @@ $env:ANGLE_DEV_DIR = "$PWD\angle-dev" # 可选
 cargo test -j 2
 cargo build --release -j 2
 # build.rs 会自动把 libmpv-2.dll 与 ANGLE DLL 复制到可执行文件旁
-.\target\release\douyin-gpui.exe
+.\target\release\simpleDouyin.exe
+
+# 本地一键打包安装版 EXE 与便携版 ZIP（需安装 Inno Setup 6 生成 setup.exe）
+.\scripts\package-windows.ps1
 ```
 
 > 提示：项目根目录下的 [AGENTS.md](AGENTS.md) 记录了更完整的本地开发与调试约定。
@@ -79,7 +85,7 @@ cargo build --release -j 2
 | `src/main.rs` | `egui` 主界面、无边框窗口、OpenGL 纹理合成、评论/合集侧栏、链接直达弹窗、UP 主作品/喜欢/收藏视图、大图灯箱、崩溃日志钩子 |
 | `src/douyin.rs` | 抖音 Web 只读客户端：推荐流、评论与配图/表情包、官方表情表、弹幕、合集、短链与链接解析、用户查找、UP 主主页与公开喜欢、Cookie 鉴权与响度解析 |
 | `src/sign.rs` | `a_bogus` 签名实现（SM3 哈希 + RC4 变体） |
-| `src/angle_backend.rs` | Windows ANGLE/EGL 引导（自动预加载同目录 ANGLE 运行库并开启 EGL-first，失败无感回退 WGL，支持 `MEDOUYIN_BACKEND=wgl` 覆盖） |
+| `src/angle_backend.rs` | Windows ANGLE/EGL 引导（自动预加载同目录 ANGLE 运行库并开启 EGL-first，失败无感回退 WGL，支持 `SIMPLEDOUYIN_BACKEND=wgl` 覆盖） |
 | `src/mpv_player.rs` | 双实例 `libmpv` 播放器：ANGLE D3D11 `d3d11-egl` 零回传硬解 + 轻量单 pass GPU 管线 + 1:1 帧重绘调度（`cache-on-disk=no`）、两阶段帧屏障、断点续播与音量均衡滤镜 |
 | `src/danmaku.rs` | 弹幕 32 秒窗口调度、平滑时钟、独立弹幕位置更新限帧、安全文字缓存、防重叠轨道排布与刷屏合并 |
 | `src/download.rs` | 两路并发后台流式下载器、有限排队、Windows 系统「下载」目录识别、文件名清洗与资源管理器定位 |
@@ -89,13 +95,15 @@ cargo build --release -j 2
 | `src/settings_store.rs` | 设置加载、后台 400ms 防抖保存、原子替换与退出补存 |
 | `src/image_cache.rs` | 4 线程异步图片下载解码与 LRU 纹理缓存（封面、头像、表情、表情包、配图） |
 | `src/ui_icons.rs` | 矢量控件图标、渐变原语与嵌入的 128×128 平滑抗锯齿 PNG 图标集 |
+| `installer/simpleDouyin.iss` | Inno Setup 6 安装包脚本（免管理员安装、自动解压运行库、自动创建桌面与开始菜单快捷方式及卸载项） |
+| `scripts/package-windows.ps1` | Windows 一键构建打包脚本（同时产出安装版 `.exe`、便携版 `.zip` 及 `.sha256`） |
 
 ---
 
 ## 本地数据与安全说明
 
 - **纯只读设计**：本客户端**不会**使用导入的 Cookie 发送点赞、收藏、关注、发评论、发弹幕等写请求（无浏览器风控 SDK 签名的写请求容易导致账号掉登录），右侧喜欢/收藏图标仅用于展示当前状态。
-- **本地存储路径**（`%APPDATA%\douyin-egui\`）：
+- **本地存储路径**（`%APPDATA%\simpleDouyin\`，首次启动时自动兼容迁移旧 `%APPDATA%\douyin-egui\` 数据）：
   - `session.json`：已导入的浏览器 Cookie
   - `settings.json`：弹幕样式与音量均衡偏好
   - `crash.log`：发生异常时自动落盘的 panic 堆栈日志

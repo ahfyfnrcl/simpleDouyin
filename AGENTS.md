@@ -1,13 +1,13 @@
-# AGENTS.md — MeDouyin (`douyin-egui`)
+# AGENTS.md — simpleDouyin
 
 本文件面向后续接手修改本项目的 AI Agent，记录项目架构、构建运行规范、核心坑点与安全红线。
 
 ## 1. 项目概览
-- **应用名称**：`MeDouyin`（仓库目录 `douyin-egui`，Cargo 二进制名 `douyin-gpui`）
+- **应用名称**：`simpleDouyin`（仓库目录 `simpleDouyin`，Cargo 二进制名 `simpleDouyin`）
 - **定位**：轻量、原生暗色风格的 Windows 抖音桌面客户端（游客开箱即用 + 导入浏览器 Cookie 只读增强）。
 - **技术栈**：
   - Rust Edition 2024（`stable-x86_64-pc-windows-gnu` + MinGW-w64）
-  - GUI：`eframe` / `egui 0.38`（`glow` 后端，Windows 默认通过同目录 ANGLE `libEGL.dll`/`libGLESv2.dll` 启动 EGL/GLES3 over D3D11，缺失或加载失败自动回退 WGL；可通过 `MEDOUYIN_BACKEND=wgl` 强制回退）
+  - GUI：`eframe` / `egui 0.38`（`glow` 后端，Windows 默认通过同目录 ANGLE `libEGL.dll`/`libGLESv2.dll` 启动 EGL/GLES3 over D3D11，缺失或加载失败自动回退 WGL；可通过 `SIMPLEDOUYIN_BACKEND=wgl` 强制回退）
   - 播放：`libmpv`（`libmpv2-sys`，`MPV_RENDER_API_TYPE_OPENGL` GPU FBO 直出 + `hwdec=auto-safe` + `cache-on-disk=no`，在硬件 D3D11 ANGLE 上默认启用 `gpu-hwdec-interop=d3d11-egl` 实现 `d3d11va` 零回拷硬解，WGL 回退模式下自动使用 `d3d11va-copy`；双实例纯内存预热）
   - 网络：`reqwest 0.12`（`blocking` + `rustls-tls` + `http2`），自实现 SM3 + `a_bogus` 签名
   - 图像：`image 0.25`（`jpeg`, `png`, `webp`, `gif`）
@@ -27,7 +27,7 @@
   - 合集 `/aweme/v1/web/mix/aweme/`
   - 清晰度提取（`4K / 2K / 1080P / 720P / 540P / 智能`，跳过无音频的 `dash` 与 `adapt*`）与 `video.meta` EBU R128 响度元数据（LUFS / Peak）解析
 - `src/sign.rs`：SM3 哈希与抖音 `a_bogus` 签名实现。
-- `src/angle_backend.rs`：Windows ANGLE/EGL 引导（优先从 `MEDOUYIN_ANGLE_DIR` 或 exe 同目录/`angle/` 预加载 `libGLESv2.dll` / `libEGL.dll` 并通过 `vendor/glutin-winit` 启用 EGL-first，失败无感回退 WGL，支持 `MEDOUYIN_BACKEND=wgl` 关闭）。
+- `src/angle_backend.rs`：Windows ANGLE/EGL 引导（优先从 `SIMPLEDOUYIN_ANGLE_DIR` 或 exe 同目录/`angle/` 预加载 `libGLESv2.dll` / `libEGL.dll` 并通过 `vendor/glutin-winit` 启用 EGL-first，失败无感回退 WGL，支持 `SIMPLEDOUYIN_BACKEND=wgl` 关闭）。
 - `src/mpv_player.rs`：双实例 `libmpv` 播放器（`player` + `standby` 纯内存预热 `cache-on-disk=no`、`MPV_RENDER_API_TYPE_OPENGL` FBO 渲染 + GPU `glBlitFramebuffer` 切屏快照、两阶段帧屏障、断点续播 `load_at`、硬件 D3D11 ANGLE 下默认 `d3d11-egl` 零回拷硬解、1:1 单次视频帧重绘调度、实时 `hwdec-current` 状态与基于 `video.meta` LUFS + `alimiter` / `dynaudnorm` 的音量均衡）。
 - `src/danmaku.rs`：弹幕 32 秒窗口预拉调度、平滑插值时钟与独立位置更新限帧（30/48/60/原生）、多轨道防重叠排布、6 秒同文刷屏合并（`×N`）、弹幕样式/音量均衡/清晰度偏好设置数据结构（持久化见 `settings_store.rs`）。轨道布局仅缓存文字和尺寸，不要跨帧保存 Galley/文字 mesh：egui 字体图集重建后旧 UV 会失效，可见文字每次 UI pass 从 egui 排版缓存重新获取。
 - `src/playback_diagnostics.rs`：F8 / 右键清晰度打开实时播放诊断（主/预热播放器、实际硬解/copy-back、编码、分辨率、帧率、丢帧、OpenGL 渲染器）；mpv 属性播放时每 500ms、暂停/预热时每 2s 采样；约 5s/30s 丢帧增量在加载/跳转/暂停等操作或计数回退时重新采样，近期警告/错误只驻留内存并过滤地址/凭据；load_seq 隔离旧状态。不要将 OpenGL 渲染等同于硬解，也不要将非 `*-copy` 后端视为已验证全链路零拷贝。
@@ -42,7 +42,9 @@
   - `assets/icons/{heart,star,comment,share,headphones,download}.png`（1024px 超采样下采样至 128×128 的纯白平滑透明 PNG，绘制时动态着色）
 - `mpv-dev/`：本地 `libmpv-2.dll`、`libmpv.dll.a` 与头文件（构建由 `build.rs` 拷贝 DLL 到输出目录，勿提交至远端）。
 - `angle-dev/`：本地独立 ANGLE D3D11 运行库（`libEGL.dll`、`libGLESv2.dll`、`d3dcompiler_47.dll`，由 `build.rs` 自动拷贝至 `target/{debug,release}`，勿提交至远端）。
-- `vendor/glutin-winit/`：基于 `glutin-winit 0.5.0` 的最小补丁（通过 `[patch.crates-io]` 提供 `medouyin_prefer_egl` 开关以在 Windows 上优先选择 ANGLE/EGL）。
+- `vendor/glutin-winit/`：基于 `glutin-winit 0.5.0` 的最小补丁（通过 `[patch.crates-io]` 提供 `simpledouyin_prefer_egl` 开关以在 Windows 上优先选择 ANGLE/EGL）。
+- `installer/simpleDouyin.iss`：Inno Setup 6 安装包脚本（免 UAC 安装到 `%LocalAppData%\Programs\simpleDouyin`，自动解压运行库并创建桌面与开始菜单快捷方式）。
+- `scripts/package-windows.ps1`：本地一键构建与打包脚本（生成安装版 `.exe`、便携版 `.zip` 及 `.sha256`）。
 - `.cargo/config.toml`：本地构建节流与 MinGW 工具链配置（gitignored）。
 
 ## 3. 构建、测试与启动规范（重要）
@@ -53,32 +55,32 @@
 - PowerShell 构建前将当前进程优先级设为 `BelowNormal`
 
 ### 标准测试 / 构建 / 启动命令（PowerShell 7）
-Windows 下重新编译前**必须先杀掉正在运行的 `douyin-gpui` 进程**（否则链接时报 `os error 5`）：
+Windows 下重新编译前**必须先杀掉正在运行的 `simpleDouyin` 进程**（否则链接时报 `os error 5`）：
 ```powershell
-Get-Process douyin-gpui -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Get-Process simpleDouyin -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'BelowNormal'
 $mingw = "C:\Users\lin\AppData\Local\Microsoft\WinGet\Packages\BrechtSanders.WinLibs.POSIX.MSVCRT_Microsoft.Winget.Source_8wekyb3d8bbwe\mingw64\bin"
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$mingw;$env:PATH"
-Set-Location C:\Users\lin\Desktop\test\douyin-egui
+Set-Location C:\Users\lin\Desktop\test\simpleDouyin
 
 cargo test -j 2
 cargo build -j 2
 
-$p = Start-Process -FilePath "C:\Users\lin\Desktop\test\douyin-egui\target\debug\douyin-gpui.exe" `
-    -WorkingDirectory "C:\Users\lin\Desktop\test\douyin-egui\target\debug" `
+$p = Start-Process -FilePath "C:\Users\lin\Desktop\test\simpleDouyin\target\debug\simpleDouyin.exe" `
+    -WorkingDirectory "C:\Users\lin\Desktop\test\simpleDouyin\target\debug" `
     -WindowStyle Normal -PassThru
 Start-Sleep -Seconds 3
 Get-Process -Id $p.Id | Select-Object Id, MainWindowHandle, MainWindowTitle
 ```
-启动后确认 `MainWindowHandle -ne 0` 且标题为 `MeDouyin`。
+启动后确认 `MainWindowHandle -ne 0` 且标题为 `simpleDouyin`。
 
 ## 4. 安全与风控红线（绝不可违反）
 1. **严禁发送任何写请求**：切勿使用导入的浏览器 Cookie 发起点赞、收藏、关注、发评论、发弹幕等写操作 POST。缺少浏览器风控 SDK 生成的 `bd-ticket-guard-*` 和 `x-tt-session-dtrait` 会直接被抖音拒收并**立即踢掉用户全端登录态**。右侧栏的喜欢/收藏图标必须保持**纯只读状态展示**。
 2. **Argus / 签名头**：所有签名请求必须走 `Client::request_signed` / `get_signed`（自动附加 `a_bogus`、`uifid`、`x-tt-argus: 1` 及 `Referer: https://www.douyin.com/`），否则会触发 `403 ArgusSecurityPlugin Uifid Not Found`。
-3. **敏感信息**：严禁把用户的 Cookie、Token 写入仓库文件或 `.git/config`。本地持久化均放在 `%APPDATA%\douyin-egui\`。
+3. **敏感信息**：严禁把用户的 Cookie、Token 写入仓库文件或 `.git/config`。本地持久化均放在 `%APPDATA%\simpleDouyin\`。
 
 ## 5. 本地数据与排错路径
-运行时数据统一保存在 `%APPDATA%\douyin-egui\`：
+运行时数据统一保存在 `%APPDATA%\simpleDouyin\`（首次启动时若不存在则自动兼容迁移旧 `%APPDATA%\douyin-egui\` 中的 `session.json` 与 `settings.json`）：
 - `session.json`：已导入的登录 Cookie（启动自动恢复登录态）
 - `settings.json`：音量均衡开关、清晰度偏好 `quality_pref`（重启恢复，视频缺少该档位时仅临时回退，不覆盖偏好）与弹幕设置（开关、合并刷屏、区域占比、不透明度、字号、速度、帧率）
 - `crash.log`：panic 崩溃堆栈日志（由 `src/main.rs` 的 `install_crash_logger` 自动追加写入）
