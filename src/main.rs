@@ -727,13 +727,15 @@ impl PlayerApp {
         let _ = fetcher.send(FetchReq::Feed);
         let _ = fetcher.send(FetchReq::Emojis);
 
+        let settings = settings_store::load_settings();
         let player = mpv_player::Player::spawn(cc.egui_ctx.clone(), cc.gl.clone());
-        player.set_loop(true);
+        player.set_loop(!settings.auto_next);
+        player.set_volume(settings.volume);
+        player.set_muted(settings.muted);
         let standby = mpv_player::Player::spawn(cc.egui_ctx.clone(), cc.gl.clone());
         let images = image_cache::ImageCache::spawn(cc.egui_ctx.clone());
         let brand_icon = load_brand_texture(&cc.egui_ctx);
         let icons = ui_icons::IconSet::load(&cc.egui_ctx);
-        let settings = settings_store::load_settings();
 
         Self {
             player,
@@ -764,11 +766,11 @@ impl PlayerApp {
             icons,
             aspect: 16.0 / 9.0,
             slide: None,
-            muted: false,
-            volume: 70.0,
+            muted: settings.muted,
+            volume: settings.volume,
             speed: 1.0,
             quality_pref: settings.quality_pref.clone(),
-            auto_next: false,
+            auto_next: settings.auto_next,
             clear_mode: false,
             listen_mode: false,
             page_fullscreen: false,
@@ -2656,8 +2658,48 @@ impl PlayerApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
     }
 
+    fn persist_audio_settings(&mut self) {
+        self.settings.volume = self.volume;
+        self.settings.muted = self.muted;
+        self.settings_writer.schedule(&self.settings);
+    }
+
+    fn set_volume(&mut self, volume: f64) {
+        let next_vol = volume.clamp(0.0, 100.0);
+        let next_muted = next_vol <= 0.5;
+        let changed = (self.volume - next_vol).abs() > 0.01 || self.muted != next_muted;
+        self.volume = next_vol;
+        self.muted = next_muted;
+        self.player.set_muted(self.muted);
+        self.player.set_volume(self.volume);
+        if self.album_play.live_seq != 0 {
+            self.standby.set_volume(self.volume);
+        }
+        if changed {
+            self.persist_audio_settings();
+        }
+    }
+
+    fn toggle_muted(&mut self, show_toast: bool) {
+        if self.muted && self.volume < 1.0 {
+            self.volume = 50.0;
+            self.player.set_volume(self.volume);
+            if self.album_play.live_seq != 0 {
+                self.standby.set_volume(self.volume);
+            }
+        }
+        self.muted = !self.muted;
+        self.player.set_muted(self.muted);
+        self.persist_audio_settings();
+        if show_toast {
+            self.show_toast(if self.muted { "已静音" } else { "已取消静音" });
+        }
+    }
+
     fn toggle_auto_next(&mut self) {
         self.auto_next = !self.auto_next;
+        self.settings.auto_next = self.auto_next;
+        self.settings_writer.schedule(&self.settings);
         let is_album = self.current().is_some_and(douyin::FeedItem::is_album);
         self.player.set_loop(is_album || !self.auto_next);
         self.show_toast(if self.auto_next {
@@ -2851,9 +2893,7 @@ impl PlayerApp {
                 }
             }
             if mute {
-                self.muted = !self.muted;
-                self.player.set_muted(self.muted);
-                self.show_toast(if self.muted { "已静音" } else { "已取消静音" });
+                self.toggle_muted(true);
             }
             if page_full_key {
                 self.toggle_page_fullscreen();
@@ -5946,9 +5986,12 @@ impl PlayerApp {
                             ui.add_space(6.0);
 
                             let candidates = self.jump_modal.candidates.clone();
+                            let max_list_h = (screen.height() * 0.48).clamp(240.0, 380.0);
+                            let cand_h = (candidates.len() as f32 * 60.0).clamp(54.0, max_list_h);
                             egui::ScrollArea::vertical()
                                 .id_salt("jump_candidates_scroll")
-                                .max_height(250.0)
+                                .min_scrolled_height(cand_h)
+                                .max_height(max_list_h)
                                 .show(ui, |ui| {
                                     ui.spacing_mut().item_spacing.y = 6.0;
                                     for (idx, u) in candidates.iter().enumerate() {
@@ -6102,9 +6145,12 @@ impl PlayerApp {
                             ui.add_space(6.0);
 
                             let history = self.settings.jump_history.clone();
+                            let max_list_h = (screen.height() * 0.48).clamp(240.0, 380.0);
+                            let hist_h = (history.len() as f32 * 58.0).clamp(52.0, max_list_h);
                             egui::ScrollArea::vertical()
                                 .id_salt("jump_history_scroll")
-                                .max_height(246.0)
+                                .min_scrolled_height(hist_h)
+                                .max_height(max_list_h)
                                 .show(ui, |ui| {
                                     ui.spacing_mut().item_spacing.y = 6.0;
                                     for (idx, h) in history.iter().enumerate() {
@@ -8810,8 +8856,7 @@ impl PlayerApp {
                 self.volume_open = next;
             }
             if vol_resp.secondary_clicked() {
-                self.muted = !self.muted;
-                self.player.set_muted(self.muted);
+                self.toggle_muted(false);
             }
 
             // Quality selector (智能 / 4K / 2K / 1080P / 720P / 540P)
@@ -9123,13 +9168,7 @@ impl PlayerApp {
                             if sl_resp.clicked() || sl_resp.dragged() {
                                 if let Some(p) = sl_resp.interact_pointer_pos() {
                                     let frac = ((bot_y - p.y) / (bot_y - top_y)).clamp(0.0, 1.0);
-                                    self.volume = (frac as f64) * 100.0;
-                                    self.muted = self.volume <= 0.5;
-                                    self.player.set_muted(self.muted);
-                                    self.player.set_volume(self.volume);
-                                    if self.album_play.live_seq != 0 {
-                                        self.standby.set_volume(self.volume);
-                                    }
+                                    self.set_volume((frac as f64) * 100.0);
                                 }
                             }
                             let frac = if self.muted {
@@ -9176,15 +9215,7 @@ impl PlayerApp {
                                 Color32::WHITE,
                             );
                             if m_resp.on_hover_text("静音切换 (M)").clicked() {
-                                if self.volume < 1.0 && self.muted {
-                                    self.volume = 50.0;
-                                    self.player.set_volume(self.volume);
-                                    if self.album_play.live_seq != 0 {
-                                        self.standby.set_volume(self.volume);
-                                    }
-                                }
-                                self.muted = !self.muted;
-                                self.player.set_muted(self.muted);
+                                self.toggle_muted(false);
                             }
 
                             ui.add_space(4.0);
