@@ -73,6 +73,7 @@ impl DanmakuSettings {
 }
 
 pub const MAX_JUMP_HISTORY: usize = 30;
+pub const DEFAULT_VOLUME: f64 = 70.0;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -99,6 +100,9 @@ pub struct AppSettings {
     pub loudness_norm: bool,
     pub danmaku: DanmakuSettings,
     pub quality_pref: String,
+    pub volume: f64,
+    pub muted: bool,
+    pub auto_next: bool,
     #[serde(default)]
     pub jump_history: Vec<JumpHistoryEntry>,
 }
@@ -109,6 +113,9 @@ impl Default for AppSettings {
             loudness_norm: true,
             danmaku: DanmakuSettings::default(),
             quality_pref: "智能".to_owned(),
+            volume: DEFAULT_VOLUME,
+            muted: false,
+            auto_next: false,
             jump_history: Vec::new(),
         }
     }
@@ -120,6 +127,10 @@ impl AppSettings {
         if !matches!(self.quality_pref.as_str(), "智能" | "4K" | "2K" | "1080P" | "720P" | "540P") {
             self.quality_pref = "智能".to_owned();
         }
+        if !self.volume.is_finite() {
+            self.volume = DEFAULT_VOLUME;
+        }
+        self.volume = self.volume.clamp(0.0, 100.0);
         self.jump_history.retain(|e| !e.target_id.trim().is_empty());
         if self.jump_history.len() > MAX_JUMP_HISTORY {
             self.jump_history.truncate(MAX_JUMP_HISTORY);
@@ -726,5 +737,29 @@ mod tests {
         assert!(!s.remove_jump_history(&JumpHistoryKind::Video, "vid_10"));
         assert!(s.clear_jump_history());
         assert!(!s.clear_jump_history());
+    }
+
+    #[test]
+    fn playback_settings_default_clamp_and_backward_compat() {
+        // Legacy settings.json without volume / muted / auto_next must deserialize cleanly.
+        let mut legacy: AppSettings = serde_json::from_str(r#"{"quality_pref":"1080P"}"#).unwrap();
+        legacy.clamp();
+        assert_eq!(legacy.quality_pref, "1080P");
+        assert_eq!(legacy.volume, DEFAULT_VOLUME);
+        assert!(!legacy.muted);
+        assert!(!legacy.auto_next);
+
+        let mut s = AppSettings::default();
+        s.volume = 180.0;
+        s.clamp();
+        assert_eq!(s.volume, 100.0);
+
+        s.volume = -10.0;
+        s.clamp();
+        assert_eq!(s.volume, 0.0);
+
+        s.volume = f64::NAN;
+        s.clamp();
+        assert_eq!(s.volume, DEFAULT_VOLUME);
     }
 }
