@@ -130,6 +130,8 @@ struct GlSurface {
     snap_h: u32,
     snap_valid: bool,
     pending_snapshot: bool,
+    shrink_snap_requested: bool,
+    shrink_tex_requested: bool,
 }
 
 #[cfg(target_os = "windows")]
@@ -200,6 +202,8 @@ impl GlSurface {
                 snap_h: 2,
                 snap_valid: false,
                 pending_snapshot: false,
+                shrink_snap_requested: false,
+                shrink_tex_requested: false,
             })
         }
     }
@@ -235,10 +239,26 @@ impl GlSurface {
             return;
         };
 
+        // 0) Reclaim idle FBO storage on the GL thread when requested.
+        if self.shrink_snap_requested && !self.pending_snapshot {
+            self.shrink_snap_requested = false;
+            self.snap_valid = false;
+            if let Some(stex) = self.snap_tex {
+                if self.snap_w > 2 || self.snap_h > 2 {
+                    unsafe {
+                        resize_rgba_tex(gl, stex, 2, 2);
+                    }
+                    self.snap_w = 2;
+                    self.snap_h = 2;
+                }
+            }
+        }
+
         // 1) If a video-switch snapshot was requested, GPU-blit the previous live frame
         //    into `snap_fbo` before rendering the incoming video into `fbo`.
         if self.pending_snapshot {
             self.pending_snapshot = false;
+            self.shrink_snap_requested = false;
             if let (Some(sfbo), Some(stex)) = (self.snap_fbo, self.snap_tex) {
                 let prev_rendered = gate.lock().map(|g| g.rendered_seq).unwrap_or(0);
                 if prev_rendered != 0 && self.tex_w > 2 && self.tex_h > 2 {
@@ -275,6 +295,16 @@ impl GlSurface {
 
         // 2) Gate on `START_FILE` -> `PLAYBACK_RESTART` so stale frames are never rendered.
         let g = gate.lock().map(|g| *g).unwrap_or_default();
+        if self.shrink_tex_requested {
+            self.shrink_tex_requested = false;
+            if g.ready_seq == 0 && (self.tex_w > 2 || self.tex_h > 2) {
+                unsafe {
+                    resize_rgba_tex(gl, tex, 2, 2);
+                }
+                self.tex_w = 2;
+                self.tex_h = 2;
+            }
+        }
         if g.ready_seq == 0 || g.src_w == 0 || g.src_h == 0 {
             return;
         }
@@ -646,8 +676,37 @@ impl Player {
         if let Ok(mut guard) = self.surface.lock() {
             if let Some(s) = guard.as_mut() {
                 s.pending_snapshot = true;
+                s.shrink_snap_requested = false;
             }
         }
+    }
+
+    /// Marks the snapshot FBO unused and schedules a 2x2 shrink on the next GL pass.
+    pub fn release_snapshot(&self) {
+        #[cfg(target_os = "windows")]
+        if let Ok(mut guard) = self.surface.lock() {
+            if let Some(s) = guard.as_mut() {
+                s.pending_snapshot = false;
+                s.snap_valid = false;
+                if s.snap_w > 2 || s.snap_h > 2 {
+                    s.shrink_snap_requested = true;
+                }
+            }
+        }
+    }
+
+    /// True when this player has deferred FBO shrink work waiting for a GL pass.
+    pub fn needs_gl_maintenance(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            self.surface
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|s| s.shrink_snap_requested || s.shrink_tex_requested))
+                .unwrap_or(false)
+        }
+        #[cfg(not(target_os = "windows"))]
+        false
     }
 
     /// Returns the `egui::TextureId` of this player's live GPU FBO texture.
@@ -838,6 +897,12 @@ impl Player {
             g.src_w = 0;
             g.src_h = 0;
         }
+        #[cfg(target_os = "windows")]
+        if let Ok(mut guard) = self.surface.lock() {
+            if let Some(s) = guard.as_mut() {
+                s.shrink_tex_requested = false;
+            }
+        }
         let _ = self.commands.send(Command::Load {
             url: url.to_string(),
             seq,
@@ -882,6 +947,20 @@ impl Player {
             g.ready_seq = 0;
             g.src_w = 0;
             g.src_h = 0;
+            g.rendered_seq = 0;
+        }
+        #[cfg(target_os = "windows")]
+        if let Ok(mut guard) = self.surface.lock() {
+            if let Some(s) = guard.as_mut() {
+                s.pending_snapshot = false;
+                s.snap_valid = false;
+                if s.snap_w > 2 || s.snap_h > 2 {
+                    s.shrink_snap_requested = true;
+                }
+                if s.tex_w > 2 || s.tex_h > 2 {
+                    s.shrink_tex_requested = true;
+                }
+            }
         }
         let _ = self.commands.send(Command::Stop);
     }
@@ -1015,8 +1094,9 @@ fn init_mpv_handle(diagnostics: &Mutex<PlaybackDiagnostics>) -> Result<*mut libm
         set("osc", "no");
         set("cache", "yes");
         set("cache-on-disk", "no");
-        set("demuxer-max-bytes", "24MiB");
-        set("demuxer-readahead-secs", "12");
+        set("demuxer-max-bytes", "20MiB");
+        set("demuxer-max-back-bytes", "8MiB");
+        set("demuxer-readahead-secs", "10");
         set(
             "http-header-fields",
             "Referer: https://www.douyin.com/,User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -1102,10 +1182,30 @@ fn run_worker(
         let c_loop = prop("loop-file");
         let c_af = prop("af");
         let c_path = prop("path");
+        let c_demux_max = prop("demuxer-max-bytes");
+        let c_demux_back = prop("demuxer-max-back-bytes");
+        let c_demux_ahead = prop("demuxer-readahead-secs");
+        let c_active_max = prop("20MiB");
+        let c_active_back = prop("8MiB");
+        let c_active_ahead = prop("10");
+        let c_standby_max = prop("12MiB");
+        let c_standby_back = prop("2MiB");
+        let c_standby_ahead = prop("5");
         let c_yes = prop("yes");
         let c_no = prop("no");
         let c_inf = prop("inf");
         let c_empty = prop("");
+
+        let apply_demuxer_budget = |standby_mode: bool| {
+            let (max_b, back_b, ahead_s) = if standby_mode {
+                (&c_standby_max, &c_standby_back, &c_standby_ahead)
+            } else {
+                (&c_active_max, &c_active_back, &c_active_ahead)
+            };
+            let _ = sys::mpv_set_property_string(handle, c_demux_max.as_ptr(), max_b.as_ptr());
+            let _ = sys::mpv_set_property_string(handle, c_demux_back.as_ptr(), back_b.as_ptr());
+            let _ = sys::mpv_set_property_string(handle, c_demux_ahead.as_ptr(), ahead_s.as_ptr());
+        };
 
         let apply_loudness = |enabled: bool, meta: Option<LoudnessMeta>| {
             if !enabled {
@@ -1189,6 +1289,7 @@ fn run_worker(
                             sys::mpv_format_MPV_FORMAT_FLAG,
                             &mut pflag as *mut i32 as *mut c_void,
                         );
+                        apply_demuxer_budget(start_paused);
                         if !start_paused {
                             let _ = sys::mpv_set_property(
                                 handle,
@@ -1260,6 +1361,7 @@ fn run_worker(
                         is_standby = false;
                         paused_for_poll = false;
                         loaded_at = Instant::now();
+                        apply_demuxer_budget(false);
                         let _ = sys::mpv_set_property_string(
                             handle,
                             c_mute.as_ptr(),

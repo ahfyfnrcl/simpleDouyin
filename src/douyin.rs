@@ -49,6 +49,15 @@ pub struct AlbumPhoto {
     pub download_url: String,
     pub width: u32,
     pub height: u32,
+    /// Optional short clip for a Douyin 实况 (Live Photo) picture.
+    pub live_video_url: String,
+    pub live_duration_ms: u64,
+}
+
+impl AlbumPhoto {
+    pub fn is_live(&self) -> bool {
+        !self.live_video_url.is_empty()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,6 +65,12 @@ pub struct PhotoAlbum {
     pub photos: Vec<AlbumPhoto>,
     pub music_url: String,
     pub music_title: String,
+}
+
+impl PhotoAlbum {
+    pub fn has_live_photo(&self) -> bool {
+        self.photos.iter().any(AlbumPhoto::is_live)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -936,9 +951,6 @@ impl Client {
         if aweme.cell_room.is_some() || aweme.aweme_type == 101 {
             return Err("该链接指向直播间，当前暂不支持播放直播".into());
         }
-        if aweme.aweme_type == 68 && aweme.images.as_ref().is_some_and(|v| !v.is_empty()) {
-            return Err("该链接是图文作品，当前暂不支持图文播放".into());
-        }
         aweme
             .into_item()
             .ok_or_else(|| format!("视频 {aweme_id} 缺少可播放地址"))
@@ -1536,12 +1548,31 @@ fn parse_follow_feed_json(text: &str, prev_cursor: i64) -> Result<AuthorPostsPag
 }
 
 #[derive(Deserialize)]
+struct RawLivePhotoGear {
+    #[serde(default)]
+    is_h265: i32,
+    #[serde(default)]
+    is_bytevc1: i32,
+    play_addr: Option<Addr>,
+}
+
+#[derive(Deserialize)]
+struct RawLivePhotoVideo {
+    play_addr: Option<Addr>,
+    #[serde(default)]
+    duration: u64,
+    bit_rate: Option<Vec<RawLivePhotoGear>>,
+}
+
+#[derive(Deserialize)]
 struct RawAlbumImage {
     url_list: Option<Vec<String>>,
+    watermark_free_download_url_list: Option<Vec<String>>,
     #[serde(default)]
     width: u32,
     #[serde(default)]
     height: u32,
+    video: Option<RawLivePhotoVideo>,
 }
 
 #[derive(Deserialize)]
@@ -1628,6 +1659,16 @@ fn pick_play_url(addr: &Addr) -> Option<String> {
         .find(|u| u.contains("aweme/v1/play"))
         .or_else(|| urls.first())
         .filter(|u| !u.is_empty())
+        .cloned()
+}
+
+/// Prefers a direct CDN URL over the `/aweme/v1/play` 302-redirect endpoint so
+/// short 实况 (Live Photo) clips start playing without an extra redirect RTT.
+fn pick_direct_play_url(addr: &Addr) -> Option<String> {
+    let urls = addr.url_list.as_ref()?;
+    urls.iter()
+        .find(|u| !u.is_empty() && !u.contains("aweme/v1/play"))
+        .or_else(|| urls.iter().find(|u| !u.is_empty()))
         .cloned()
 }
 
@@ -1765,13 +1806,47 @@ impl Aweme {
                             .cloned()
                     })
                     .unwrap_or_else(|| primary.clone());
-                let download_url = jpeg.unwrap_or_else(|| primary.clone());
+                let download_url = img
+                    .watermark_free_download_url_list
+                    .as_ref()
+                    .and_then(|list| list.iter().find(|u| !u.is_empty()).cloned())
+                    .or(jpeg)
+                    .unwrap_or_else(|| primary.clone());
+                let (live_video_url, live_duration_ms) = match img.video.as_ref() {
+                    Some(v) => {
+                        let mut live_url = v
+                            .play_addr
+                            .as_ref()
+                            .and_then(pick_direct_play_url)
+                            .unwrap_or_default();
+                        if let Some(gears) = v.bit_rate.as_ref() {
+                            if let Some(h264) = gears.iter().find_map(|g| {
+                                (g.is_h265 == 0 && g.is_bytevc1 == 0)
+                                    .then(|| g.play_addr.as_ref().and_then(pick_direct_play_url))
+                                    .flatten()
+                            }) {
+                                live_url = h264;
+                            } else if live_url.is_empty() {
+                                if let Some(any) = gears
+                                    .iter()
+                                    .find_map(|g| g.play_addr.as_ref().and_then(pick_direct_play_url))
+                                {
+                                    live_url = any;
+                                }
+                            }
+                        }
+                        (live_url, v.duration)
+                    }
+                    None => (String::new(), 0),
+                };
                 photos.push(AlbumPhoto {
                     url: primary,
                     fallback_url,
                     download_url,
                     width: img.width,
                     height: img.height,
+                    live_video_url,
+                    live_duration_ms,
                 });
             }
             if photos.is_empty() {
@@ -2301,7 +2376,20 @@ mod tests {
                     "desc": "秋日图集",
                     "author": {"nickname": "摄影师"},
                     "images": [
-                        {"width": 900, "height": 1200, "url_list": ["https://a/1.webp", "https://a/1.jpeg"]},
+                        {
+                            "width": 900,
+                            "height": 1200,
+                            "url_list": ["https://a/1.webp", "https://a/1.jpeg"],
+                            "watermark_free_download_url_list": ["https://a/1_clean.jpeg"],
+                            "video": {
+                                "duration": 4200,
+                                "play_addr": {"url_list": ["https://a/live1_h265.mp4"]},
+                                "bit_rate": [
+                                    {"is_h265": 1, "play_addr": {"url_list": ["https://a/live1_hevc.mp4"]}},
+                                    {"is_h265": 0, "is_bytevc1": 0, "play_addr": {"url_list": ["https://a/live1_h264.mp4"]}}
+                                ]
+                            }
+                        },
                         {"width": 900, "height": 1200, "url_list": ["https://a/2.webp"]}
                     ],
                     "music": {"title": "配乐A", "play_url": {"url_list": ["https://a/bgm.mp3"]}}
@@ -2325,7 +2413,12 @@ mod tests {
         assert_eq!(alb.cover, "https://a/1.webp");
         let meta = alb.album.as_ref().unwrap();
         assert_eq!(meta.photos.len(), 2);
-        assert_eq!(meta.photos[0].download_url, "https://a/1.jpeg");
+        assert!(meta.has_live_photo());
+        assert_eq!(meta.photos[0].download_url, "https://a/1_clean.jpeg");
+        assert!(meta.photos[0].is_live());
+        assert_eq!(meta.photos[0].live_video_url, "https://a/live1_h264.mp4");
+        assert_eq!(meta.photos[0].live_duration_ms, 4200);
+        assert!(!meta.photos[1].is_live());
         assert_eq!(meta.music_url, "https://a/bgm.mp3");
         assert_eq!(meta.music_title, "配乐A");
 
