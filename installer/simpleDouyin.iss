@@ -17,7 +17,7 @@
   #define MyAppPublisher "simpleDouyin"
 #endif
 #ifndef MyAppURL
-  #define MyAppURL "https://github.com/qq2291482528/simpleDouyin"
+  #define MyAppURL "https://github.com/ahfyfnrcl/simpleDouyin"
 #endif
 #ifndef StageDir
   #define StageDir "..\dist\simpleDouyin-v0.1.7-windows-x86_64"
