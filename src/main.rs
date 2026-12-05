@@ -1032,6 +1032,7 @@ impl PlayerApp {
                     }
                 }
             }
+            self.prewarm_policy.on_playback_started(self.mode.is_grid());
             self.prewarm_next();
             self.dragging_progress = false;
             self.scroll = 0.0;
@@ -1107,6 +1108,7 @@ impl PlayerApp {
                 }
             }
         }
+        self.prewarm_policy.on_playback_started(self.mode.is_grid());
         self.prewarm_next();
         self.dragging_progress = false;
         self.scroll = 0.0;
@@ -1482,8 +1484,13 @@ impl PlayerApp {
 
     fn sync_prewarm_policy(&mut self, ctx: &egui::Context, status: mpv_player::Status) {
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let effectively_paused = if self.current().is_some_and(douyin::FeedItem::is_album) {
+            self.album_play.paused
+        } else {
+            status.paused
+        };
         let resume = self.prewarm_policy.update(
-            Instant::now(), status.paused, minimized, self.mode.is_grid(),
+            Instant::now(), effectively_paused, minimized, self.mode.is_grid(),
         );
         if self.is_live_photo_active() {
             return;
