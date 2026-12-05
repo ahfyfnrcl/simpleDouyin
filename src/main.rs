@@ -2,6 +2,7 @@
 
 #[cfg(target_os = "windows")]
 mod angle_backend;
+mod browser_login;
 mod danmaku;
 mod douyin;
 mod download;
@@ -50,6 +51,7 @@ enum FetchReq {
     },
     Emojis,
     Jump { seq: u64, raw: String },
+    FollowFeed { cursor: i64 },
 }
 
 enum FetchMsg {
@@ -111,6 +113,10 @@ enum FetchMsg {
         page: douyin::AuthorPostsPage,
     },
     CollectedPostsErr(String),
+    FollowFeed {
+        page: douyin::AuthorPostsPage,
+    },
+    FollowFeedErr(String),
     MixPosts {
         mix_id: String,
         page: douyin::AuthorPostsPage,
@@ -319,6 +325,10 @@ fn spawn_fetcher(ctx: egui::Context) -> (Fetcher, Receiver<FetchResponse>) {
                     Ok(outcome) => FetchMsg::JumpOk { seq, outcome },
                     Err(err) => FetchMsg::JumpErr { seq, err },
                 },
+                FetchReq::FollowFeed { cursor } => match c.follow_feed(cursor) {
+                    Ok(page) => FetchMsg::FollowFeed { page },
+                    Err(err) => FetchMsg::FollowFeedErr(err),
+                },
             };
             if msg_tx.send(FetchResponse { token, msg }).is_err() {
                 break;
@@ -348,6 +358,7 @@ impl CollectionKind {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
     Feed,
+    Following,
     AuthorGrid,
     AuthorPlayer,
     CollectionGrid(CollectionKind),
@@ -412,13 +423,50 @@ impl VideoListState {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum LoginTab {
+    #[default]
+    BrowserQr,
+    PasteCookie,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingLoginAction {
+    Collection(CollectionKind),
+    Following,
+}
+
+const ALBUM_SLIDE_INTERVAL: Duration = Duration::from_millis(3500);
+
+struct AlbumPlayState {
+    aweme_id: String,
+    index: usize,
+    paused: bool,
+    last_advance: Instant,
+}
+
+impl Default for AlbumPlayState {
+    fn default() -> Self {
+        Self {
+            aweme_id: String::new(),
+            index: 0,
+            paused: false,
+            last_advance: Instant::now(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct LoginModalState {
     open: bool,
+    tab: LoginTab,
     cookie_input: String,
     submitting: bool,
     error: Option<String>,
-    pending_after_login: Option<CollectionKind>,
+    browser_status: Option<String>,
+    browser_session: Option<browser_login::BrowserLoginSession>,
+    browser_cancel_requested: bool,
+    pending_after_login: Option<PendingLoginAction>,
 }
 
 #[derive(Default)]
@@ -578,6 +626,8 @@ struct PlayerApp {
     author_page: AuthorPageState,
     liked_list: VideoListState,
     collected_list: VideoListState,
+    following_list: VideoListState,
+    album_play: AlbumPlayState,
     feed_paused_by_subview: bool,
     prewarm_policy: playback_idle::PrewarmPolicy,
 
@@ -617,6 +667,7 @@ struct PlayerApp {
     speed_open: bool,
     quality_open: bool,
     diagnostics_open: bool,
+    notice_modal_open: bool,
     volume_open: bool,
     danmaku_open: bool,
     scroll: f32,
@@ -676,6 +727,8 @@ impl PlayerApp {
             author_page: AuthorPageState::default(),
             liked_list: VideoListState::default(),
             collected_list: VideoListState::default(),
+            following_list: VideoListState::default(),
+            album_play: AlbumPlayState::default(),
             feed_paused_by_subview: false,
             prewarm_policy: playback_idle::PrewarmPolicy::default(),
             me: None,
@@ -707,6 +760,7 @@ impl PlayerApp {
             speed_open: false,
             quality_open: false,
             diagnostics_open: false,
+            notice_modal_open: false,
             volume_open: false,
             danmaku_open: false,
             scroll: 0.0,
@@ -751,6 +805,7 @@ impl PlayerApp {
     fn current(&self) -> Option<&douyin::FeedItem> {
         match self.mode {
             ViewMode::Feed => self.items.get(self.index),
+            ViewMode::Following => self.following_list.items.get(self.following_list.index),
             ViewMode::AuthorPlayer => self
                 .author_page
                 .active_items()
@@ -765,7 +820,100 @@ impl PlayerApp {
         }
     }
 
+    fn toggle_playback(&mut self) {
+        if let Some(item) = self.current().cloned() {
+            if item.is_album() {
+                self.album_play.paused = !self.album_play.paused;
+                self.album_play.last_advance = Instant::now();
+                if item
+                    .album
+                    .as_ref()
+                    .is_some_and(|a| !a.music_url.is_empty())
+                {
+                    self.player.set_paused(self.album_play.paused);
+                }
+                return;
+            }
+        }
+        self.player.toggle_pause();
+    }
+
+    fn step_album_photo(&mut self, delta: isize) {
+        let Some(len) = self
+            .current()
+            .and_then(|it| it.album.as_ref())
+            .map(|a| a.photos.len())
+            .filter(|&n| n > 1)
+        else {
+            return;
+        };
+        let cur = self.album_play.index.min(len - 1);
+        let next = if delta >= 0 {
+            (cur + delta as usize) % len
+        } else {
+            let back = (-delta) as usize % len;
+            (cur + len - back) % len
+        };
+        self.album_play.index = next;
+        self.album_play.last_advance = Instant::now();
+    }
+
     fn load_video_item(&mut self, item: &douyin::FeedItem, slide_dir: f32) {
+        self.eof_handled_seq = 0;
+        self.album_play = AlbumPlayState {
+            aweme_id: item.id.clone(),
+            index: 0,
+            paused: false,
+            last_advance: Instant::now(),
+        };
+
+        if let Some(album) = &item.album {
+            self.slide = None;
+            if let Some(first) = album.photos.first() {
+                if first.width > 0 && first.height > 0 {
+                    self.aspect = first.width as f32 / first.height as f32;
+                }
+                let _ = self.images.get(&first.url, 1280);
+                let _ = self.images.get_blurred(&first.url);
+            }
+            if let Some(second) = album.photos.get(1) {
+                let _ = self.images.get(&second.url, 1280);
+            }
+            if !album.music_url.is_empty() {
+                self.current_load_seq = self.player.load_playing(
+                    &item.id,
+                    &album.music_url,
+                    self.muted,
+                    self.volume,
+                    1.0,
+                    true,
+                    self.settings.loudness_norm,
+                    item.loudness,
+                );
+            } else {
+                self.player.stop();
+            }
+            self.danmaku_overlay.reset_for_video(&item.id, 0);
+            if self.comments.open && self.drawer_tab == DrawerTab::Comments {
+                self.load_comments_for(item, true);
+            } else if self.comments.open && self.drawer_tab == DrawerTab::Mix {
+                if self.mode != ViewMode::MixPlayer {
+                    if let Some(m) = &item.mix {
+                        if m.id != self.mix_state.mix_id {
+                            self.load_mix(m.clone(), true);
+                        }
+                    } else {
+                        self.drawer_tab = DrawerTab::Comments;
+                        self.load_comments_for(item, true);
+                    }
+                }
+            }
+            self.prewarm_next();
+            self.dragging_progress = false;
+            self.scroll = 0.0;
+            return;
+        }
+
         let (target_url, _) = item.resolve_url(&self.quality_pref);
         let hit_standby = self.standby.current_url() == target_url;
 
@@ -975,6 +1123,14 @@ impl PlayerApp {
     fn return_from_mix(&mut self) {
         let prev = self.mix_state.return_mode.take().unwrap_or(ViewMode::Feed);
         match prev {
+            ViewMode::Following => {
+                if !self.following_list.items.is_empty() {
+                    let idx = self.following_list.index;
+                    self.play_following_index(idx, 0.0);
+                } else {
+                    self.return_to_feed();
+                }
+            }
             ViewMode::AuthorPlayer => {
                 let idx = self.author_page.active_index();
                 self.play_author_index(idx, 0.0);
@@ -1017,6 +1173,14 @@ impl PlayerApp {
     fn return_from_direct(&mut self) {
         let prev = self.direct_return_mode.take().unwrap_or(ViewMode::Feed);
         match prev {
+            ViewMode::Following => {
+                if !self.following_list.items.is_empty() {
+                    let idx = self.following_list.index;
+                    self.play_following_index(idx, 0.0);
+                } else {
+                    self.return_to_feed();
+                }
+            }
             ViewMode::AuthorPlayer => {
                 let idx = self.author_page.active_index();
                 self.play_author_index(idx, 0.0);
@@ -1036,6 +1200,62 @@ impl PlayerApp {
             ViewMode::AuthorGrid => self.return_to_author_grid(),
             ViewMode::CollectionGrid(kind) => self.return_to_collection_grid(kind),
             _ => self.return_to_feed(),
+        }
+    }
+
+    fn record_video_jump(&mut self, item: &douyin::FeedItem) {
+        let clean_desc: String = item
+            .desc
+            .replace(['\r', '\n'], " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let title = if !clean_desc.is_empty() {
+            if clean_desc.chars().count() > 32 {
+                format!("{}…", clean_desc.chars().take(32).collect::<String>())
+            } else {
+                clean_desc
+            }
+        } else if !item.author.is_empty() {
+            format!("@{} 的视频", item.author)
+        } else {
+            "分享视频".to_owned()
+        };
+        let subtitle = if !item.author.is_empty() {
+            format!("@{}  ·  ID {}", item.author, item.id)
+        } else {
+            format!("视频 ID {}", item.id)
+        };
+        if self.settings.record_jump_history(danmaku::JumpHistoryEntry {
+            kind: danmaku::JumpHistoryKind::Video,
+            target_id: item.id.clone(),
+            title,
+            subtitle,
+            image_url: item.cover.clone(),
+        }) {
+            self.settings_writer.schedule(&self.settings);
+        }
+    }
+
+    fn record_author_jump(&mut self, sec_uid: &str, name: &str, handle: &str, avatar: &str) {
+        let title = if name.trim().is_empty() {
+            "抖音用户".to_owned()
+        } else {
+            name.to_owned()
+        };
+        let subtitle = if !handle.trim().is_empty() {
+            format!("抖音号 {}", handle.trim())
+        } else {
+            "作者主页".to_owned()
+        };
+        if self.settings.record_jump_history(danmaku::JumpHistoryEntry {
+            kind: danmaku::JumpHistoryKind::Author,
+            target_id: sec_uid.to_owned(),
+            title,
+            subtitle,
+            image_url: avatar.to_owned(),
+        }) {
+            self.settings_writer.schedule(&self.settings);
         }
     }
 
@@ -1070,6 +1290,11 @@ impl PlayerApp {
         }
         let next_item = match self.mode {
             ViewMode::Feed => self.items.get(self.index + 1).cloned(),
+            ViewMode::Following => self
+                .following_list
+                .items
+                .get(self.following_list.index + 1)
+                .cloned(),
             ViewMode::AuthorPlayer => self
                 .author_page
                 .active_items()
@@ -1085,9 +1310,24 @@ impl PlayerApp {
 
         match next_item {
             Some(next) => {
-                let (next_url, _) = next.resolve_url(&self.quality_pref);
-                if self.standby.current_url() != next_url {
-                    self.standby.prewarm(&next.id, next_url);
+                if next.is_album() {
+                    if !self.standby.current_url().is_empty() {
+                        self.standby.stop();
+                    }
+                    if let Some(first) = next.album.as_ref().and_then(|a| a.photos.first()) {
+                        let _ = self.images.get(&first.url, 1280);
+                        let _ = self.images.get_blurred(&first.url);
+                    }
+                } else {
+                    let (next_url, _) = next.resolve_url(&self.quality_pref);
+                    if self.standby.current_url() != next_url {
+                        self.standby.prewarm(&next.id, next_url);
+                    }
+                    if !next.cover.is_empty()
+                        && (next.height == 0 || (next.width as f32 / next.height as f32) < 1.35)
+                    {
+                        let _ = self.images.get_blurred(&next.cover);
+                    }
                 }
             }
             None => {
@@ -1259,12 +1499,111 @@ impl PlayerApp {
         }
     }
 
+    fn open_following(&mut self) {
+        self.account_menu_open = false;
+        if self.me.is_none() {
+            self.login_modal.pending_after_login = Some(PendingLoginAction::Following);
+            self.open_login_modal();
+            self.show_toast("请先登录账号以查看关注页信息流");
+            return;
+        }
+        self.close_control_popovers();
+        self.page_fullscreen = false;
+        self.comments.open = false;
+
+        if self.mode == ViewMode::Feed {
+            self.feed_paused_by_subview = !self.player.status().paused;
+        }
+        self.mode = ViewMode::Following;
+        if !self.following_list.items.is_empty() {
+            let idx = self.following_list.index.min(self.following_list.items.len() - 1);
+            self.play_following_index(idx, 0.0);
+        } else {
+            self.player.stop();
+            self.standby.stop();
+            if !self.following_list.loading {
+                self.request_more_following(true);
+            }
+        }
+    }
+
+    fn request_more_following(&mut self, reset: bool) {
+        if self.me.is_none() {
+            return;
+        }
+        if reset {
+            self.following_list.clear();
+        }
+        if self.following_list.loading {
+            return;
+        }
+        let cursor = self.following_list.cursor;
+        self.following_list.loading = true;
+        self.following_list.error = None;
+        let _ = self.fetcher.send(FetchReq::FollowFeed { cursor });
+    }
+
+    fn play_following_index(&mut self, index: usize, slide_dir: f32) {
+        if self.following_list.items.is_empty() {
+            return;
+        }
+        let target = index.min(self.following_list.items.len() - 1);
+        let dir = if self.mode == ViewMode::Following && target != self.following_list.index {
+            slide_dir
+        } else {
+            0.0
+        };
+        self.mode = ViewMode::Following;
+        self.following_list.index = target;
+        if let Some(item) = self.following_list.items.get(target).cloned() {
+            self.load_video_item(&item, dir);
+        }
+        if self.following_list.has_more
+            && !self.following_list.loading
+            && self.following_list.items.len() < self.following_list.index + 5
+        {
+            self.request_more_following(false);
+        }
+    }
+
+    fn apply_following_page(&mut self, page: douyin::AuthorPostsPage) {
+        let was_empty = self.following_list.items.is_empty();
+        let old_len = self.following_list.items.len();
+        self.following_list.loading = false;
+        self.following_list.loaded_once = true;
+        self.following_list.error = None;
+        self.following_list.cursor = page.max_cursor;
+        self.following_list.has_more = page.has_more;
+        for item in page.items {
+            if item.id.is_empty() || self.following_list.seen_ids.insert(item.id.clone()) {
+                self.following_list.items.push(item);
+            }
+        }
+        let added = self.following_list.items.len() > old_len;
+        let pending_adv = self.following_list.pending_advance;
+        self.following_list.pending_advance = false;
+
+        if self.mode == ViewMode::Following {
+            if was_empty && !self.following_list.items.is_empty() {
+                self.play_following_index(0, 0.0);
+            } else if pending_adv && added {
+                let next = (self.following_list.index + 1).min(self.following_list.items.len() - 1);
+                self.play_following_index(next, 1.0);
+            } else if !added && self.following_list.has_more && self.following_list.items.is_empty() {
+                // Current page contained only live rooms; transparently fetch the next cursor.
+                self.request_more_following(false);
+            } else {
+                self.prewarm_next();
+            }
+        }
+    }
+
     fn open_collection(&mut self, kind: CollectionKind) {
         self.account_menu_open = false;
         if self.me.is_none() {
-            self.login_modal.pending_after_login = Some(kind);
+            self.login_modal.pending_after_login = Some(PendingLoginAction::Collection(kind));
             self.open_login_modal();
-            self.show_toast(format!("请先导入 Cookie 登录以查看{}", kind.title()));
+            self.show_toast(format!("请先登录账号以查看{}", kind.title()));
             return;
         }
         self.close_control_popovers();
@@ -1328,6 +1667,80 @@ impl PlayerApp {
         self.login_modal.error = None;
     }
 
+    fn close_login_modal(&mut self) {
+        self.cancel_browser_login(true);
+        self.login_modal.open = false;
+        self.login_modal.error = None;
+        self.login_modal.browser_status = None;
+        self.login_modal.pending_after_login = None;
+    }
+
+    fn start_browser_login(&mut self, ctx: egui::Context) {
+        if self.login_modal.submitting || self.login_modal.browser_session.is_some() {
+            return;
+        }
+        self.login_modal.error = None;
+        self.login_modal.browser_cancel_requested = false;
+        match browser_login::BrowserLoginSession::start(ctx) {
+            Ok(session) => {
+                self.login_modal.browser_status = Some("正在启动独立浏览器登录窗口…".into());
+                self.login_modal.browser_session = Some(session);
+            }
+            Err(err) => {
+                self.login_modal.browser_status = None;
+                self.login_modal.error = Some(err);
+            }
+        }
+    }
+
+    fn cancel_browser_login(&mut self, silent: bool) {
+        if let Some(session) = self.login_modal.browser_session.take() {
+            self.login_modal.browser_cancel_requested = silent;
+            session.cancel();
+            drop(session);
+        }
+        self.login_modal.browser_status = None;
+    }
+
+    fn pump_browser_login(&mut self) {
+        let mut events = Vec::new();
+        if let Some(session) = &self.login_modal.browser_session {
+            while let Some(ev) = session.try_recv() {
+                events.push(ev);
+            }
+        }
+        for ev in events {
+            match ev {
+                browser_login::BrowserLoginEvent::Status(msg) => {
+                    self.login_modal.browser_status = Some(msg);
+                    self.login_modal.error = None;
+                }
+                browser_login::BrowserLoginEvent::CookiesReady(raw) => {
+                    self.login_modal.browser_session = None;
+                    self.login_modal.browser_status = Some("已获取登录凭据，正在验证账号…".into());
+                    self.login_modal.submitting = true;
+                    self.login_modal.error = None;
+                    let _ = self.fetcher.send(FetchReq::LoginCookie { raw });
+                }
+                browser_login::BrowserLoginEvent::Cancelled => {
+                    self.login_modal.browser_session = None;
+                    self.login_modal.browser_status = None;
+                    if !self.login_modal.browser_cancel_requested && self.login_modal.open {
+                        self.login_modal.error =
+                            Some("登录窗口已关闭，可重新点击打开或切换「手动导入 Cookie」".into());
+                    }
+                    self.login_modal.browser_cancel_requested = false;
+                }
+                browser_login::BrowserLoginEvent::Error(err) => {
+                    self.login_modal.browser_session = None;
+                    self.login_modal.browser_status = None;
+                    self.login_modal.browser_cancel_requested = false;
+                    self.login_modal.error = Some(err);
+                }
+            }
+        }
+    }
+
     fn submit_login_cookie(&mut self) {
         if self.login_modal.submitting {
             return;
@@ -1337,6 +1750,7 @@ impl PlayerApp {
             self.login_modal.error = Some("请先粘贴浏览器 Cookie".into());
             return;
         }
+        self.cancel_browser_login(true);
         self.login_modal.submitting = true;
         self.login_modal.error = None;
         let _ = self.fetcher.send(FetchReq::LoginCookie { raw });
@@ -1438,6 +1852,22 @@ impl PlayerApp {
                 }
                 self.maybe_fetch_more();
             }
+            ViewMode::Following => {
+                if self.following_list.items.is_empty() {
+                    self.request_more_following(true);
+                    return;
+                }
+                if self.following_list.index + 1 < self.following_list.items.len() {
+                    self.following_list.pending_advance = false;
+                    self.play_following_index(self.following_list.index + 1, 1.0);
+                } else if self.following_list.has_more {
+                    self.following_list.pending_advance = true;
+                    self.request_more_following(false);
+                    self.show_toast("正在加载更多关注动态…");
+                } else {
+                    self.show_toast("已经是最后一条关注动态了");
+                }
+            }
             ViewMode::AuthorPlayer => {
                 let idx = self.author_page.active_index();
                 let len = self.author_page.active_items().len();
@@ -1497,6 +1927,13 @@ impl PlayerApp {
                 }
                 self.play_feed_index(self.index - 1, -1.0);
             }
+            ViewMode::Following => {
+                if self.following_list.index == 0 {
+                    self.show_toast("已经是第一条关注动态了");
+                    return;
+                }
+                self.play_following_index(self.following_list.index - 1, -1.0);
+            }
             ViewMode::AuthorPlayer => {
                 let idx = self.author_page.active_index();
                 if idx == 0 {
@@ -1550,6 +1987,7 @@ impl PlayerApp {
     }
 
     fn pump_network(&mut self) {
+        self.pump_browser_login();
         while let Ok(FetchResponse { token, msg }) = self.responses.try_recv() {
             if !self.fetcher.is_current(token) {
                 continue;
@@ -1566,11 +2004,15 @@ impl PlayerApp {
                     let name = profile.nickname.clone();
                     self.me = Some(profile);
                     self.login_modal.submitting = false;
+                    self.login_modal.browser_session = None;
+                    self.login_modal.browser_status = None;
+                    self.login_modal.browser_cancel_requested = false;
                     self.login_modal.open = false;
                     self.login_modal.error = None;
                     self.login_modal.cookie_input.clear();
                     self.liked_list.clear();
                     self.collected_list.clear();
+                    self.following_list.clear();
 
                     // If the user hit the guest pagination wall on an author's page,
                     // immediately refresh that author's posts with logged-in pagination.
@@ -1588,22 +2030,29 @@ impl PlayerApp {
                         });
                     }
 
-                    if let Some(kind) = self.login_modal.pending_after_login.take() {
-                        self.open_collection(kind);
+                    if let Some(action) = self.login_modal.pending_after_login.take() {
+                        match action {
+                            PendingLoginAction::Collection(kind) => self.open_collection(kind),
+                            PendingLoginAction::Following => self.open_following(),
+                        }
                     }
                     self.show_toast(format!("登录成功：{}", name));
                 }
                 FetchMsg::LoginErr(err) => {
                     self.login_modal.submitting = false;
+                    self.login_modal.browser_status = None;
                     self.login_modal.error = Some(err);
                 }
                 FetchMsg::LoggedOut => {
                     self.me = None;
                     self.liked_list.clear();
                     self.collected_list.clear();
+                    self.following_list.clear();
                     if matches!(
                         self.mode,
-                        ViewMode::CollectionGrid(_) | ViewMode::CollectionPlayer(_)
+                        ViewMode::CollectionGrid(_)
+                            | ViewMode::CollectionPlayer(_)
+                            | ViewMode::Following
                     ) {
                         self.return_to_feed();
                     }
@@ -1815,6 +2264,15 @@ impl PlayerApp {
                     eprintln!("collected posts: {err}");
                     self.collected_list.error = Some(err);
                 }
+                FetchMsg::FollowFeed { page } => {
+                    self.apply_following_page(page);
+                }
+                FetchMsg::FollowFeedErr(err) => {
+                    self.following_list.loading = false;
+                    self.following_list.pending_advance = false;
+                    eprintln!("follow feed: {err}");
+                    self.following_list.error = Some(err);
+                }
                 FetchMsg::MixPosts { mix_id, page } => {
                     if mix_id == self.mix_state.mix_id {
                         self.mix_state.loading = false;
@@ -1883,6 +2341,7 @@ impl PlayerApp {
                             } else {
                                 format!("已直达 @{} 的视频", item.author)
                             };
+                            self.record_video_jump(&item);
                             self.jump_modal.open = false;
                             self.jump_modal.candidates.clear();
                             self.open_direct_video(item);
@@ -1894,6 +2353,12 @@ impl PlayerApp {
                             } else {
                                 profile.nickname.clone()
                             };
+                            self.record_author_jump(
+                                &profile.sec_uid,
+                                &name,
+                                &profile.handle,
+                                &profile.avatar,
+                            );
                             self.jump_modal.open = false;
                             self.jump_modal.candidates.clear();
                             self.open_author_page(
@@ -2047,7 +2512,8 @@ impl PlayerApp {
 
     fn toggle_auto_next(&mut self) {
         self.auto_next = !self.auto_next;
-        self.player.set_loop(!self.auto_next);
+        let is_album = self.current().is_some_and(douyin::FeedItem::is_album);
+        self.player.set_loop(is_album || !self.auto_next);
         self.show_toast(if self.auto_next {
             "连播：已开启"
         } else {
@@ -2158,6 +2624,7 @@ impl PlayerApp {
         });
 
         if jump_key && !self.login_modal.open && self.lightbox_url.is_none() {
+            self.notice_modal_open = false;
             if self.jump_modal.open {
                 self.jump_modal.open = false;
             } else {
@@ -2169,11 +2636,14 @@ impl PlayerApp {
         if esc {
             if self.lightbox_url.is_some() {
                 self.lightbox_url = None;
+            } else if self.notice_modal_open {
+                self.notice_modal_open = false;
             } else if self.jump_modal.open {
                 self.jump_modal.open = false;
             } else if self.login_modal.open {
-                self.login_modal.open = false;
-                self.login_modal.pending_after_login = None;
+                if !self.login_modal.submitting {
+                    self.close_login_modal();
+                }
             } else if self.account_menu_open {
                 self.account_menu_open = false;
             } else if self.any_control_popover_open() {
@@ -2182,6 +2652,8 @@ impl PlayerApp {
                 self.page_fullscreen = false;
             } else if self.comments.open {
                 self.comments.open = false;
+            } else if self.mode == ViewMode::Following {
+                self.return_to_feed();
             } else if self.mode == ViewMode::AuthorPlayer {
                 self.return_to_author_grid();
             } else if let ViewMode::CollectionPlayer(kind) = self.mode {
@@ -2199,6 +2671,7 @@ impl PlayerApp {
 
         // Suppress player hotkeys/wheel while modal, lightbox, or grid views are active.
         if self.lightbox_url.is_some()
+            || self.notice_modal_open
             || self.jump_modal.open
             || self.login_modal.open
             || self.account_menu_open
@@ -2215,13 +2688,21 @@ impl PlayerApp {
                 self.prev();
             }
             if space {
-                self.player.toggle_pause();
+                self.toggle_playback();
             }
             if left {
-                self.player.seek_relative(-5.0);
+                if self.current().is_some_and(douyin::FeedItem::is_album) {
+                    self.step_album_photo(-1);
+                } else {
+                    self.player.seek_relative(-5.0);
+                }
             }
             if right {
-                self.player.seek_relative(5.0);
+                if self.current().is_some_and(douyin::FeedItem::is_album) {
+                    self.step_album_photo(1);
+                } else {
+                    self.player.seek_relative(5.0);
+                }
             }
             if mute {
                 self.muted = !self.muted;
@@ -2331,7 +2812,10 @@ impl PlayerApp {
                 ViewMode::CollectionPlayer(CollectionKind::Liked) => "我的喜欢",
                 ViewMode::CollectionPlayer(CollectionKind::Collected) => "我的收藏",
                 ViewMode::MixPlayer | ViewMode::DirectPlayer => "返回上页",
-                ViewMode::AuthorGrid | ViewMode::CollectionGrid(_) | ViewMode::Feed => "返回推荐",
+                ViewMode::Following
+                | ViewMode::AuthorGrid
+                | ViewMode::CollectionGrid(_)
+                | ViewMode::Feed => "返回推荐",
             };
             painter.text(
                 Pos2::new(back_rect.left() + 30.0, back_rect.center().y),
@@ -2351,6 +2835,13 @@ impl PlayerApp {
             }
 
             let author_heading = match self.mode {
+                ViewMode::Following => {
+                    if self.following_list.items.is_empty() {
+                        "关注页信息流".to_owned()
+                    } else {
+                        format!("关注 · 第 {} 条", self.following_list.index + 1)
+                    }
+                }
                 ViewMode::AuthorGrid => format!("@{} 的主页", self.author_page.display_name()),
                 ViewMode::AuthorPlayer => format!(
                     "@{} · {} · 第 {} 条",
@@ -2384,13 +2875,52 @@ impl PlayerApp {
                 }
                 ViewMode::Feed => String::new(),
             };
-            painter.text(
-                Pos2::new(back_rect.right() + 14.0, bar_rect.center().y),
-                Align2::LEFT_CENTER,
+            let heading_galley = painter.layout_no_wrap(
                 author_heading,
                 FontId::proportional(14.5),
                 Color32::from_rgba_unmultiplied(255, 255, 255, 235),
             );
+            let heading_w = heading_galley.size().x;
+            painter.galley(
+                Pos2::new(
+                    back_rect.right() + 14.0,
+                    bar_rect.center().y - heading_galley.size().y * 0.5,
+                ),
+                heading_galley,
+                Color32::WHITE,
+            );
+            if self.mode == ViewMode::Following {
+                let ref_rect = Rect::from_min_size(
+                    Pos2::new(back_rect.right() + 14.0 + heading_w + 12.0, bar_rect.center().y - 12.0),
+                    Vec2::new(50.0, 24.0),
+                );
+                let ref_resp = ui
+                    .interact(ref_rect, ui.make_persistent_id("top_follow_refresh"), Sense::click())
+                    .on_hover_text("刷新最新关注动态");
+                if ref_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                painter.rect_filled(
+                    ref_rect,
+                    CornerRadius::same(12),
+                    if ref_resp.hovered() {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 14)
+                    },
+                );
+                painter.text(
+                    ref_rect.center(),
+                    Align2::CENTER_CENTER,
+                    if self.following_list.loading { "…" } else { "刷新" },
+                    FontId::proportional(11.2),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 220),
+                );
+                if ref_resp.clicked() && !self.following_list.loading {
+                    self.request_more_following(true);
+                    self.show_toast("正在刷新关注动态…");
+                }
+            }
         } else {
             let mark_rect = Rect::from_min_size(
                 Pos2::new(bar_rect.left() + 18.0, bar_rect.center().y - 14.0),
@@ -2455,93 +2985,8 @@ impl PlayerApp {
 
         // Far right: Native-style window controls (Minimize / Maximize / Close)
         let cy = bar_rect.center().y;
-        let win_btn_w = 32.0;
-        let win_btn_h = 28.0;
-        let win_gap = 4.0;
-        let close_rect = Rect::from_min_size(
-            Pos2::new(bar_rect.right() - 10.0 - win_btn_w, cy - win_btn_h * 0.5),
-            Vec2::new(win_btn_w, win_btn_h),
-        );
-        let max_rect = Rect::from_min_size(
-            Pos2::new(close_rect.left() - win_gap - win_btn_w, cy - win_btn_h * 0.5),
-            Vec2::new(win_btn_w, win_btn_h),
-        );
-        let min_rect = Rect::from_min_size(
-            Pos2::new(max_rect.left() - win_gap - win_btn_w, cy - win_btn_h * 0.5),
-            Vec2::new(win_btn_w, win_btn_h),
-        );
-
-        let is_maximized = ui
-            .ctx()
-            .input(|i| i.viewport().maximized.unwrap_or(false));
-
-        // Minimize button
-        let min_resp = ui
-            .interact(min_rect, ui.make_persistent_id("win_btn_min"), Sense::click())
-            .on_hover_text("最小化");
-        if min_resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            painter.rect_filled(
-                min_rect,
-                CornerRadius::same(7),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 24),
-            );
-        }
-        ui_icons::draw_win_minimize(
-            &painter,
-            min_rect.center(),
-            12.0,
-            Color32::from_rgba_unmultiplied(255, 255, 255, if min_resp.hovered() { 245 } else { 195 }),
-        );
-        if min_resp.clicked() {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-        }
-
-        // Maximize / Restore button
-        let max_resp = ui
-            .interact(max_rect, ui.make_persistent_id("win_btn_max"), Sense::click())
-            .on_hover_text(if is_maximized { "还原窗口" } else { "最大化" });
-        if max_resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            painter.rect_filled(
-                max_rect,
-                CornerRadius::same(7),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 24),
-            );
-        }
-        ui_icons::draw_win_maximize(
-            &painter,
-            max_rect.center(),
-            12.0,
-            is_maximized,
-            Color32::from_rgba_unmultiplied(255, 255, 255, if max_resp.hovered() { 245 } else { 195 }),
-        );
-        if max_resp.clicked() {
-            ui.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
-        }
-
-        // Close button
-        let close_resp = ui
-            .interact(close_rect, ui.make_persistent_id("win_btn_close"), Sense::click())
-            .on_hover_text("关闭");
-        if close_resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            painter.rect_filled(
-                close_rect,
-                CornerRadius::same(7),
-                Color32::from_rgb(0xe8, 0x11, 0x23),
-            );
-        }
-        ui_icons::draw_close(
-            &painter,
-            close_rect.center(),
-            11.5,
-            Color32::from_rgba_unmultiplied(255, 255, 255, if close_resp.hovered() { 255 } else { 195 }),
-        );
-        if close_resp.clicked() {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-        }
+        let (min_rect, max_rect, close_rect) = window_control_rects(bar_rect.right(), cy);
+        draw_window_controls(ui, &painter, min_rect, max_rect, close_rect, "win_btn", 195);
 
         // Hairline separator between account pill and window controls
         let div_x = min_rect.left() - 10.0;
@@ -2638,7 +3083,7 @@ impl PlayerApp {
             );
             let resp = ui
                 .interact(login_rect, ui.make_persistent_id("top_login_btn"), Sense::click())
-                .on_hover_text("导入浏览器 Cookie 登录，解锁全部作品翻页、我的喜欢与收藏");
+                .on_hover_text("扫码或导入浏览器 Cookie 登录，解锁全部作品翻页、我的喜欢与收藏");
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
@@ -2727,17 +3172,86 @@ impl PlayerApp {
             );
         }
         if jump_resp.clicked() {
+            self.notice_modal_open = false;
             if self.jump_modal.open {
                 self.jump_modal.open = false;
             } else {
                 self.open_jump_modal();
             }
         }
+
+        // Notice / Help pill button immediately to the left of the jump button
+        let compact_notice = bar_rect.width() < 640.0;
+        let notice_w = if compact_notice { 30.0 } else { 64.0 };
+        let notice_rect = Rect::from_min_size(
+            Pos2::new(jump_rect.left() - 8.0 - notice_w, cy - 14.0),
+            Vec2::new(notice_w, 28.0),
+        );
+        let notice_resp = ui
+            .interact(
+                notice_rect,
+                ui.make_persistent_id("top_notice_btn"),
+                Sense::click(),
+            )
+            .on_hover_text("公告、应用说明与快捷键");
+        if notice_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        painter.rect_filled(
+            notice_rect,
+            CornerRadius::same(14),
+            if self.notice_modal_open || notice_resp.hovered() {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 14)
+            },
+        );
+        painter.rect_stroke(
+            notice_rect,
+            CornerRadius::same(14),
+            Stroke::new(
+                1.0,
+                if self.notice_modal_open {
+                    Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 150)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        let notice_icon_center = if compact_notice {
+            notice_rect.center()
+        } else {
+            Pos2::new(notice_rect.left() + 15.0, notice_rect.center().y)
+        };
+        ui_icons::draw_notice(
+            &painter,
+            notice_icon_center,
+            13.5,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 225),
+        );
+        if !compact_notice {
+            painter.text(
+                Pos2::new(notice_rect.left() + 26.0, notice_rect.center().y),
+                Align2::LEFT_CENTER,
+                "公告",
+                FontId::proportional(11.8),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 228),
+            );
+        }
+        if notice_resp.clicked() {
+            self.notice_modal_open = !self.notice_modal_open;
+            if self.notice_modal_open {
+                self.account_menu_open = false;
+                self.jump_modal.open = false;
+                self.close_control_popovers();
+            }
+        }
     }
 
     /// Floating vertical navigation capsule on the left (matching MyDouyin's dock).
     fn draw_dock(&mut self, ui: &mut egui::Ui, area: Rect) -> bool {
-        let item_count = 7;
+        let item_count = 8;
         let btn_size = 38.0;
         let gap = 6.0;
         let pad_y = 10.0;
@@ -2820,6 +3334,32 @@ impl PlayerApp {
             } else if !self.items.is_empty() && self.index > 0 {
                 self.play_feed_index(0, -1.0);
                 self.show_toast("回到第一条推荐");
+            }
+        }
+        y += btn_size + gap;
+
+        // 2. Following feed (关注)
+        let in_following = self.mode == ViewMode::Following;
+        let (r, resp) = dock_btn(ui, "dock_following", y, in_following, true, "关注页信息流");
+        ui_icons::draw_following(
+            ui.painter(),
+            r.center(),
+            19.0,
+            if in_following {
+                ui_icons::ACCENT
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 195)
+            },
+        );
+        if resp.clicked() {
+            if !in_following {
+                self.open_following();
+            } else if !self.following_list.items.is_empty() && self.following_list.index > 0 {
+                self.play_following_index(0, -1.0);
+                self.show_toast("回到最新一条关注动态");
+            } else if !self.following_list.loading {
+                self.request_more_following(true);
+                self.show_toast("正在刷新关注动态…");
             }
         }
         y += btn_size + gap;
@@ -3454,6 +3994,24 @@ impl PlayerApp {
                                 FontId::proportional(11.0),
                                 Color32::from_rgba_unmultiplied(255, 255, 255, 220),
                             );
+                            if let Some(alb) = &post.album {
+                                let badge_r = Rect::from_min_size(
+                                    Pos2::new(thumb_rect.left() + 8.0, thumb_rect.bottom() - 24.0),
+                                    Vec2::new(46.0, 17.0),
+                                );
+                                p.rect_filled(
+                                    badge_r,
+                                    CornerRadius::same(5),
+                                    Color32::from_black_alpha(165),
+                                );
+                                p.text(
+                                    badge_r.center(),
+                                    Align2::CENTER_CENTER,
+                                    format!("图集 {}", alb.photos.len()),
+                                    FontId::proportional(10.0),
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 235),
+                                );
+                            }
                             if let Some(d) = format_date(post.created) {
                                 p.text(
                                     Pos2::new(thumb_rect.right() - 9.0, thumb_rect.top() + 9.0),
@@ -3585,7 +4143,7 @@ impl PlayerApp {
                                 .color(Color32::from_rgba_unmultiplied(255, 255, 255, 115)),
                             );
                             ui.add_space(8.0);
-                            if pill_button(ui, "导入 Cookie 登录看全部") {
+                            if pill_button(ui, "登录后看全部") {
                                 want_login = true;
                             }
                         } else {
@@ -3888,6 +4446,7 @@ impl PlayerApp {
                             let post_created = post.created;
                             let post_likes = post.likes;
                             let post_comments = post.comments;
+                            let post_album_len = post.album.as_ref().map(|a| a.photos.len()).unwrap_or(0);
 
                             let (card_rect, resp) = ui.allocate_exact_size(
                                 Vec2::new(card_w, card_h),
@@ -3989,6 +4548,24 @@ impl PlayerApp {
                                 FontId::proportional(11.0),
                                 Color32::from_rgba_unmultiplied(255, 255, 255, 220),
                             );
+                            if post_album_len > 0 {
+                                let badge_r = Rect::from_min_size(
+                                    Pos2::new(thumb_rect.left() + 8.0, thumb_rect.bottom() - 24.0),
+                                    Vec2::new(46.0, 17.0),
+                                );
+                                p.rect_filled(
+                                    badge_r,
+                                    CornerRadius::same(5),
+                                    Color32::from_black_alpha(165),
+                                );
+                                p.text(
+                                    badge_r.center(),
+                                    Align2::CENTER_CENTER,
+                                    format!("图集 {post_album_len}"),
+                                    FontId::proportional(10.0),
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 235),
+                                );
+                            }
                             if let Some(d) = format_date(post_created) {
                                 p.text(
                                     Pos2::new(thumb_rect.right() - 9.0, thumb_rect.top() + 9.0),
@@ -4143,7 +4720,7 @@ impl PlayerApp {
         } else if want_more {
             self.request_more_collection(kind, false);
         } else if want_relogin {
-            self.login_modal.pending_after_login = Some(kind);
+            self.login_modal.pending_after_login = Some(PendingLoginAction::Collection(kind));
             self.open_login_modal();
         }
     }
@@ -4315,6 +4892,7 @@ impl PlayerApp {
 
         let screen = ctx.content_rect();
         // Dark backdrop catching clicks outside the modal
+        let mut want_close = false;
         egui::Area::new(backdrop_id)
             .order(egui::Order::Foreground)
             .fixed_pos(screen.min)
@@ -4323,16 +4901,18 @@ impl PlayerApp {
                 ui.painter()
                     .rect_filled(rect, 0.0, Color32::from_black_alpha(175));
                 if resp.clicked() && !self.login_modal.submitting {
-                    self.login_modal.open = false;
-                    self.login_modal.pending_after_login = None;
+                    want_close = true;
                 }
             });
 
-        let mut want_close = false;
         let mut want_submit = false;
         let mut want_clear = false;
         let mut want_paste_btn = false;
+        let mut want_start_browser = false;
+        let mut want_cancel_browser = false;
+        let mut switch_tab: Option<LoginTab> = None;
 
+        let browser_active = self.login_modal.browser_session.is_some();
         let modal_w = (screen.width() - 48.0).clamp(340.0, 540.0);
         egui::Area::new(card_id)
             .order(egui::Order::Foreground)
@@ -4350,12 +4930,11 @@ impl PlayerApp {
                         ui.horizontal(|ui| {
                             ui.label(
                                 egui::RichText::new(if self.me.is_some() {
-                                    "更新登录 Cookie"
+                                    "更新抖音登录状态"
                                 } else {
-                                    "导入浏览器 Cookie 登录"
+                                    "登录抖音账号（只读模式）"
                                 })
-                                .font(FontId::proportional(17.0))
-                                .strong()
+                                .font(bold_font(17.0))
                                 .color(Color32::WHITE),
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -4382,97 +4961,49 @@ impl PlayerApp {
 
                         ui.add_space(10.0);
 
-                        // Concise 3-step guide
-                        egui::Frame::NONE
-                            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 10))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(egui::Margin::symmetric(12, 10))
-                            .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 4.0;
-                                for line in [
-                                    "1. 在 Chrome / Edge 打开 www.douyin.com 并登录账号",
-                                    "2. 按 F12 → 网络 (Network) → 刷新页面 → 点开任意 www.douyin.com 请求",
-                                    "3. 复制请求标头里整段 cookie 值粘贴到下方（也支持 Cookie-Editor JSON）",
-                                ] {
-                                    ui.label(
-                                        egui::RichText::new(line)
-                                            .font(FontId::proportional(12.0))
-                                            .color(Color32::from_rgba_unmultiplied(255, 255, 255, 185)),
-                                    );
-                                }
-                            });
-
-                        ui.add_space(12.0);
-
-                        // Multiline scrollable Cookie box
-                        egui::Frame::NONE
-                            .fill(Color32::from_rgb(0x0d, 0x0e, 0x13))
-                            .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 36)))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(egui::Margin::same(8))
-                            .show(ui, |ui| {
-                                egui::ScrollArea::vertical()
-                                    .id_salt("cookie_input_scroll")
-                                    .max_height(130.0)
-                                    .show(ui, |ui| {
-                                        ui.add(
-                                            egui::TextEdit::multiline(&mut self.login_modal.cookie_input)
-                                                .id(ui.make_persistent_id("cookie_text_edit"))
-                                                .frame(egui::Frame::NONE)
-                                                .desired_rows(5)
-                                                .desired_width(f32::INFINITY)
-                                                .font(FontId::monospace(11.5))
-                                                .hint_text("在此粘贴 Cookie（如：ttwid=...; sessionid=...; UIFID=...）")
-                                                .text_color(Color32::from_rgba_unmultiplied(255, 255, 255, 230)),
-                                        );
-                                    });
-                            });
-
-                        if let Some(err) = &self.login_modal.error {
-                            ui.add_space(8.0);
-                            ui.label(
-                                egui::RichText::new(err)
-                                    .font(FontId::proportional(12.0))
-                                    .color(Color32::from_rgb(0xff, 0x7b, 0x89)),
-                            );
-                        }
-
-                        ui.add_space(12.0);
-
-                        // Action buttons
+                        // Mode tabs: Browser QR Login vs Manual Cookie Import
                         ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("仅保存在本机，不上传第三方")
-                                    .font(FontId::proportional(11.0))
-                                    .color(Color32::from_rgba_unmultiplied(255, 255, 255, 105)),
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                // Primary submit button
-                                let submit_label = if self.login_modal.submitting {
-                                    "验证中…"
-                                } else {
-                                    "验证并登录"
-                                };
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            for (tab, label) in [
+                                (LoginTab::BrowserQr, "扫码登录（推荐）"),
+                                (LoginTab::PasteCookie, "手动导入 Cookie"),
+                            ] {
+                                let active = self.login_modal.tab == tab;
                                 let g = ui.painter().layout_no_wrap(
-                                    submit_label.to_owned(),
-                                    FontId::proportional(12.5),
-                                    Color32::WHITE,
+                                    label.to_owned(),
+                                    FontId::proportional(13.0),
+                                    if active {
+                                        Color32::WHITE
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 160)
+                                    },
                                 );
                                 let (r, resp) = ui.allocate_exact_size(
-                                    Vec2::new(g.size().x + 26.0, 30.0),
+                                    Vec2::new(g.size().x + 24.0, 30.0),
                                     Sense::click(),
                                 );
                                 if resp.hovered() && !self.login_modal.submitting {
                                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                 }
-                                let bg = if self.login_modal.submitting {
-                                    ui_icons::ACCENT.linear_multiply(0.55)
+                                let bg = if active {
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 28)
                                 } else if resp.hovered() {
-                                    Color32::from_rgb(0xff, 0x42, 0x67)
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 16)
                                 } else {
-                                    ui_icons::ACCENT
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 8)
                                 };
                                 ui.painter().rect_filled(r, CornerRadius::same(15), bg);
+                                if active {
+                                    ui.painter().rect_stroke(
+                                        r,
+                                        CornerRadius::same(15),
+                                        Stroke::new(
+                                            1.0,
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 55),
+                                        ),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
                                 ui.painter().galley(
                                     Pos2::new(
                                         r.center().x - g.size().x * 0.5,
@@ -4481,30 +5012,280 @@ impl PlayerApp {
                                     g,
                                     Color32::WHITE,
                                 );
-                                if resp.clicked() && !self.login_modal.submitting {
-                                    want_submit = true;
+                                if resp.clicked() && !active && !self.login_modal.submitting {
+                                    switch_tab = Some(tab);
+                                }
+                            }
+                        });
+
+                        ui.add_space(12.0);
+
+                        match self.login_modal.tab {
+                            LoginTab::BrowserQr => {
+                                egui::Frame::NONE
+                                    .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 10))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(egui::Margin::symmetric(12, 10))
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 5.0;
+                                        for line in [
+                                            "1. 点击下方按钮，将使用系统自带 Edge / Chrome 打开独立临时抖音官网窗口",
+                                            "2. 在官网页面用手机抖音扫码确认（支持原版安全验证，不碰你日常浏览器数据）",
+                                            "3. 检测到登录成功后自动保存 Cookie、关闭登录窗口并清理临时目录（纯只读不发写请求）",
+                                        ] {
+                                            ui.label(
+                                                egui::RichText::new(line)
+                                                    .font(FontId::proportional(12.5))
+                                                    .color(Color32::from_rgba_unmultiplied(255, 255, 255, 195)),
+                                            );
+                                        }
+                                    });
+
+                                if let Some(status) = &self.login_modal.browser_status {
+                                    ui.add_space(10.0);
+                                    egui::Frame::NONE
+                                        .fill(Color32::from_rgba_unmultiplied(69, 217, 232, 22))
+                                        .stroke(Stroke::new(
+                                            1.0,
+                                            Color32::from_rgba_unmultiplied(69, 217, 232, 80),
+                                        ))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .inner_margin(egui::Margin::symmetric(12, 8))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(status)
+                                                    .font(FontId::proportional(12.5))
+                                                    .color(Color32::from_rgb(0x88, 0xe8, 0xf2)),
+                                            );
+                                        });
                                 }
 
-                                ui.add_space(8.0);
-                                if pill_button(ui, "从剪贴板粘贴") {
-                                    want_paste_btn = true;
+                                if let Some(err) = &self.login_modal.error {
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        egui::RichText::new(err)
+                                            .font(FontId::proportional(12.0))
+                                            .color(Color32::from_rgb(0xff, 0x7b, 0x89)),
+                                    );
                                 }
-                                ui.add_space(4.0);
-                                if !self.login_modal.cookie_input.is_empty() && pill_button(ui, "清空") {
-                                    want_clear = true;
+
+                                ui.add_space(14.0);
+
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("仅保存在本机，不上传第三方")
+                                            .font(FontId::proportional(11.0))
+                                            .color(Color32::from_rgba_unmultiplied(255, 255, 255, 105)),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let primary_label = if self.login_modal.submitting {
+                                                "验证中…"
+                                            } else if browser_active {
+                                                "取消扫码"
+                                            } else {
+                                                "打开抖音官网扫码登录"
+                                            };
+                                            let g = ui.painter().layout_no_wrap(
+                                                primary_label.to_owned(),
+                                                FontId::proportional(12.5),
+                                                Color32::WHITE,
+                                            );
+                                            let (r, resp) = ui.allocate_exact_size(
+                                                Vec2::new(g.size().x + 28.0, 32.0),
+                                                Sense::click(),
+                                            );
+                                            if resp.hovered() && !self.login_modal.submitting {
+                                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                            }
+                                            let bg = if self.login_modal.submitting {
+                                                ui_icons::ACCENT.linear_multiply(0.55)
+                                            } else if browser_active {
+                                                if resp.hovered() {
+                                                    Color32::from_rgba_unmultiplied(255, 255, 255, 42)
+                                                } else {
+                                                    Color32::from_rgba_unmultiplied(255, 255, 255, 26)
+                                                }
+                                            } else if resp.hovered() {
+                                                Color32::from_rgb(0xff, 0x42, 0x67)
+                                            } else {
+                                                ui_icons::ACCENT
+                                            };
+                                            ui.painter().rect_filled(r, CornerRadius::same(16), bg);
+                                            ui.painter().galley(
+                                                Pos2::new(
+                                                    r.center().x - g.size().x * 0.5,
+                                                    r.center().y - g.size().y * 0.5,
+                                                ),
+                                                g,
+                                                Color32::WHITE,
+                                            );
+                                            if resp.clicked() && !self.login_modal.submitting {
+                                                if browser_active {
+                                                    want_cancel_browser = true;
+                                                } else {
+                                                    want_start_browser = true;
+                                                }
+                                            }
+
+                                            ui.add_space(8.0);
+                                            if pill_button(ui, "关闭") && !self.login_modal.submitting {
+                                                want_close = true;
+                                            }
+                                        },
+                                    );
+                                });
+                            }
+                            LoginTab::PasteCookie => {
+                                // Concise 3-step guide
+                                egui::Frame::NONE
+                                    .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 10))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(egui::Margin::symmetric(12, 10))
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 4.0;
+                                        for line in [
+                                            "1. 在 Chrome / Edge 打开 www.douyin.com 并登录账号",
+                                            "2. 按 F12 → 网络 (Network) → 刷新页面 → 点开任意 www.douyin.com 请求",
+                                            "3. 复制请求标头里整段 cookie 值粘贴到下方（也支持 Cookie-Editor JSON）",
+                                        ] {
+                                            ui.label(
+                                                egui::RichText::new(line)
+                                                    .font(FontId::proportional(12.0))
+                                                    .color(Color32::from_rgba_unmultiplied(255, 255, 255, 185)),
+                                            );
+                                        }
+                                    });
+
+                                ui.add_space(12.0);
+
+                                // Multiline scrollable Cookie box
+                                egui::Frame::NONE
+                                    .fill(Color32::from_rgb(0x0d, 0x0e, 0x13))
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 36),
+                                    ))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(egui::Margin::same(8))
+                                    .show(ui, |ui| {
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("cookie_input_scroll")
+                                            .max_height(130.0)
+                                            .show(ui, |ui| {
+                                                ui.add(
+                                                    egui::TextEdit::multiline(
+                                                        &mut self.login_modal.cookie_input,
+                                                    )
+                                                    .id(ui.make_persistent_id("cookie_text_edit"))
+                                                    .frame(egui::Frame::NONE)
+                                                    .desired_rows(5)
+                                                    .desired_width(f32::INFINITY)
+                                                    .font(FontId::monospace(11.5))
+                                                    .hint_text(
+                                                        "在此粘贴 Cookie（如：ttwid=...; sessionid=...; UIFID=...）",
+                                                    )
+                                                    .text_color(Color32::from_rgba_unmultiplied(
+                                                        255, 255, 255, 230,
+                                                    )),
+                                                );
+                                            });
+                                    });
+
+                                if let Some(err) = &self.login_modal.error {
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        egui::RichText::new(err)
+                                            .font(FontId::proportional(12.0))
+                                            .color(Color32::from_rgb(0xff, 0x7b, 0x89)),
+                                    );
                                 }
-                                ui.add_space(4.0);
-                                if pill_button(ui, "取消") && !self.login_modal.submitting {
-                                    want_close = true;
-                                }
-                            });
-                        });
+
+                                ui.add_space(12.0);
+
+                                // Action buttons
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("仅保存在本机，不上传第三方")
+                                            .font(FontId::proportional(11.0))
+                                            .color(Color32::from_rgba_unmultiplied(255, 255, 255, 105)),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            // Primary submit button
+                                            let submit_label = if self.login_modal.submitting {
+                                                "验证中…"
+                                            } else {
+                                                "验证并登录"
+                                            };
+                                            let g = ui.painter().layout_no_wrap(
+                                                submit_label.to_owned(),
+                                                FontId::proportional(12.5),
+                                                Color32::WHITE,
+                                            );
+                                            let (r, resp) = ui.allocate_exact_size(
+                                                Vec2::new(g.size().x + 26.0, 30.0),
+                                                Sense::click(),
+                                            );
+                                            if resp.hovered() && !self.login_modal.submitting {
+                                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                            }
+                                            let bg = if self.login_modal.submitting {
+                                                ui_icons::ACCENT.linear_multiply(0.55)
+                                            } else if resp.hovered() {
+                                                Color32::from_rgb(0xff, 0x42, 0x67)
+                                            } else {
+                                                ui_icons::ACCENT
+                                            };
+                                            ui.painter().rect_filled(r, CornerRadius::same(15), bg);
+                                            ui.painter().galley(
+                                                Pos2::new(
+                                                    r.center().x - g.size().x * 0.5,
+                                                    r.center().y - g.size().y * 0.5,
+                                                ),
+                                                g,
+                                                Color32::WHITE,
+                                            );
+                                            if resp.clicked() && !self.login_modal.submitting {
+                                                want_submit = true;
+                                            }
+
+                                            ui.add_space(8.0);
+                                            if pill_button(ui, "从剪贴板粘贴") {
+                                                want_paste_btn = true;
+                                            }
+                                            ui.add_space(4.0);
+                                            if !self.login_modal.cookie_input.is_empty()
+                                                && pill_button(ui, "清空")
+                                            {
+                                                want_clear = true;
+                                            }
+                                            ui.add_space(4.0);
+                                            if pill_button(ui, "取消") && !self.login_modal.submitting {
+                                                want_close = true;
+                                            }
+                                        },
+                                    );
+                                });
+                            }
+                        }
                     });
             });
 
         if want_close {
-            self.login_modal.open = false;
-            self.login_modal.pending_after_login = None;
+            self.close_login_modal();
+        } else if let Some(tab) = switch_tab {
+            if tab != LoginTab::BrowserQr {
+                self.cancel_browser_login(true);
+            }
+            self.login_modal.tab = tab;
+            self.login_modal.error = None;
+        } else if want_start_browser {
+            self.start_browser_login(ctx.clone());
+        } else if want_cancel_browser {
+            self.cancel_browser_login(true);
         } else if want_paste_btn {
             match read_windows_clipboard() {
                 Some(text) if !text.trim().is_empty() => {
@@ -4520,6 +5301,254 @@ impl PlayerApp {
             self.login_modal.error = None;
         } else if want_submit {
             self.submit_login_cookie();
+        }
+    }
+
+    fn draw_notice_modal(
+        &mut self,
+        ctx: &egui::Context,
+        backdrop_id: egui::Id,
+        card_id: egui::Id,
+    ) {
+        if !self.notice_modal_open {
+            return;
+        }
+
+        let screen = ctx.content_rect();
+        egui::Area::new(backdrop_id)
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(175));
+                if resp.clicked() {
+                    self.notice_modal_open = false;
+                }
+            });
+
+        let mut want_close = false;
+        let modal_w = (screen.width() - 48.0).clamp(380.0, 580.0);
+        let max_body_h = (screen.height() - 180.0).max(220.0);
+
+        egui::Area::new(card_id)
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(0x18, 0x19, 0x20))
+                    .stroke(Stroke::new(
+                        1.0,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 32),
+                    ))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(egui::Margin::same(20))
+                    .show(ui, |ui| {
+                        let inner_w = modal_w - 40.0;
+                        ui.set_width(inner_w);
+
+                        // Header row
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("公告与使用说明")
+                                    .font(bold_font(17.0))
+                                    .color(Color32::WHITE),
+                            );
+                            ui.add_space(4.0);
+                            egui::Frame::NONE
+                                .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 16))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(egui::Margin::symmetric(6, 2))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                                            .font(FontId::proportional(11.0))
+                                            .color(Color32::from_rgba_unmultiplied(
+                                                255, 255, 255, 175,
+                                            )),
+                                    );
+                                });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let (r, resp) =
+                                    ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    ui.painter().rect_filled(
+                                        r,
+                                        CornerRadius::same(8),
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+                                    );
+                                }
+                                ui_icons::draw_close(
+                                    ui.painter(),
+                                    r.center(),
+                                    13.0,
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 200),
+                                );
+                                if resp.clicked() {
+                                    want_close = true;
+                                }
+                            });
+                        });
+
+                        ui.add_space(12.0);
+
+                        egui::ScrollArea::vertical()
+                            .max_height(max_body_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.set_width(inner_w);
+
+                                // Highlighted core statement: read-only viewer
+                                let card_resp = egui::Frame::NONE
+                                    .fill(Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 24))
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 95),
+                                    ))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(egui::Margin {
+                                        left: 14,
+                                        right: 12,
+                                        top: 10,
+                                        bottom: 10,
+                                    })
+                                    .show(ui, |ui| {
+                                        ui.set_width(inner_w - 28.0);
+                                        ui.label(
+                                            egui::RichText::new("核心声明 · 本应用仅提供只读观看")
+                                                .font(bold_font(14.0))
+                                                .color(Color32::from_rgb(0xff, 0x75, 0x8f)),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "• 本应用定位为轻量级纯观看桌面播放器，不提供、不发送点赞、收藏、关注、发评论、发弹幕等任何写操作请求，从根源保护你的账号安全。\n• 登录态（Cookie）与设置仅保存在本机，所有数据仅在本地运行，不上传任何第三方服务器、不收集遥测信息。\n• 个人开源项目，与抖音（Douyin）及字节跳动无任何官方关联，请使用个人账号合理浏览并遵守平台服务条款。",
+                                            )
+                                            .font(FontId::proportional(12.5))
+                                            .color(Color32::from_rgba_unmultiplied(
+                                                255, 255, 255, 225,
+                                            )),
+                                        );
+                                    });
+                                // Accent left bar inside the notice highlight card
+                                let bar_r = Rect::from_min_max(
+                                    Pos2::new(
+                                        card_resp.response.rect.left() + 1.0,
+                                        card_resp.response.rect.top() + 8.0,
+                                    ),
+                                    Pos2::new(
+                                        card_resp.response.rect.left() + 4.0,
+                                        card_resp.response.rect.bottom() - 8.0,
+                                    ),
+                                );
+                                ui.painter().rect_filled(
+                                    bar_r,
+                                    CornerRadius::same(2),
+                                    ui_icons::ACCENT,
+                                );
+
+                                ui.add_space(12.0);
+
+                                // App overview
+                                ui.label(
+                                    egui::RichText::new("应用说明")
+                                        .font(bold_font(13.5))
+                                        .color(Color32::from_rgba_unmultiplied(255, 255, 255, 238)),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "simpleDouyin 基于 egui + libmpv 原生硬件加速直出，支持精选推荐、关注页信息流、我的喜欢 / 我的收藏、作者主页与合集、抖音图集（含配乐与存图）、分享链接 / 抖音号直达、多档画质（最高 4K/2K）、实时弹幕、评论区（含动态表情包）以及听抖音与本地下载。",
+                                    )
+                                    .font(FontId::proportional(12.2))
+                                    .color(Color32::from_rgba_unmultiplied(255, 255, 255, 185)),
+                                );
+
+                                ui.add_space(14.0);
+
+                                // Keyboard shortcuts
+                                ui.label(
+                                    egui::RichText::new("快捷键一览")
+                                        .font(bold_font(13.5))
+                                        .color(Color32::from_rgba_unmultiplied(255, 255, 255, 238)),
+                                );
+                                ui.add_space(6.0);
+
+                                let shortcuts: [(&str, &str); 12] = [
+                                    ("↓ / J / 滚轮下", "下一个视频"),
+                                    ("↑ / K / 滚轮上", "上一个视频"),
+                                    ("Space", "播放 / 暂停"),
+                                    ("← / →", "快退/快进 5 秒 · 图集切图"),
+                                    ("M", "静音 / 取消静音"),
+                                    ("Y", "网页全屏"),
+                                    ("F / F11", "系统全屏"),
+                                    ("C", "清屏模式"),
+                                    ("D", "开启 / 关闭弹幕"),
+                                    ("Ctrl + K", "链接直达 / 找人"),
+                                    ("F8", "性能诊断面板"),
+                                    ("Esc", "返回 / 关闭弹窗"),
+                                ];
+
+                                let col_w = ((inner_w - 14.0) * 0.5).max(150.0);
+                                for pair in shortcuts.chunks(2) {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 14.0;
+                                        for &(key, desc) in pair {
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(col_w, 26.0),
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    egui::Frame::NONE
+                                                        .fill(Color32::from_rgba_unmultiplied(
+                                                            255, 255, 255, 16,
+                                                        ))
+                                                        .stroke(Stroke::new(
+                                                            1.0,
+                                                            Color32::from_rgba_unmultiplied(
+                                                                255, 255, 255, 34,
+                                                            ),
+                                                        ))
+                                                        .corner_radius(CornerRadius::same(5))
+                                                        .inner_margin(egui::Margin::symmetric(6, 2))
+                                                        .show(ui, |ui| {
+                                                            ui.label(
+                                                                egui::RichText::new(key)
+                                                                    .font(FontId::proportional(
+                                                                        11.2,
+                                                                    ))
+                                                                    .color(Color32::from_rgba_unmultiplied(
+                                                                        255, 255, 255, 235,
+                                                                    )),
+                                                            );
+                                                        });
+                                                    ui.add_space(4.0);
+                                                    ui.label(
+                                                        egui::RichText::new(desc)
+                                                            .font(FontId::proportional(12.0))
+                                                            .color(Color32::from_rgba_unmultiplied(
+                                                                255, 255, 255, 190,
+                                                            )),
+                                                    );
+                                                },
+                                            );
+                                        }
+                                    });
+                                    ui.add_space(2.0);
+                                }
+                            });
+
+                        ui.add_space(12.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if pill_button(ui, "我知道了") {
+                                want_close = true;
+                            }
+                        });
+                    });
+            });
+
+        if want_close {
+            self.notice_modal_open = false;
         }
     }
 
@@ -4551,6 +5580,9 @@ impl PlayerApp {
         let mut want_paste_go = false;
         let mut want_clear = false;
         let mut picked_user: Option<douyin::AuthorProfile> = None;
+        let mut picked_history: Option<danmaku::JumpHistoryEntry> = None;
+        let mut delete_history: Option<(danmaku::JumpHistoryKind, String)> = None;
+        let mut want_clear_history = false;
 
         let modal_w = (screen.width() - 48.0).clamp(360.0, 560.0);
         egui::Area::new(card_id)
@@ -4856,6 +5888,243 @@ impl PlayerApp {
                                         let _ = idx;
                                     }
                                 });
+                        } else if !self.settings.jump_history.is_empty() {
+                            // Recent successful jump history
+                            ui.add_space(12.0);
+                            ui.painter().line_segment(
+                                [
+                                    Pos2::new(ui.min_rect().left(), ui.cursor().top()),
+                                    Pos2::new(ui.min_rect().right(), ui.cursor().top()),
+                                ],
+                                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
+                            );
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "最近跳转（{}）",
+                                        self.settings.jump_history.len()
+                                    ))
+                                    .font(FontId::proportional(12.0))
+                                    .color(Color32::from_rgba_unmultiplied(255, 255, 255, 175)),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let clear_resp = ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new("清空记录")
+                                                .font(FontId::proportional(11.5))
+                                                .color(Color32::from_rgba_unmultiplied(
+                                                    255, 255, 255, 140,
+                                                )),
+                                        )
+                                        .sense(Sense::click()),
+                                    );
+                                    if clear_resp.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if clear_resp.clicked() {
+                                        want_clear_history = true;
+                                    }
+                                });
+                            });
+                            ui.add_space(6.0);
+
+                            let history = self.settings.jump_history.clone();
+                            egui::ScrollArea::vertical()
+                                .id_salt("jump_history_scroll")
+                                .max_height(246.0)
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 6.0;
+                                    for (idx, h) in history.iter().enumerate() {
+                                        let row_w = ui.available_width().max(260.0);
+                                        let (row_rect, _) = ui.allocate_exact_size(
+                                            Vec2::new(row_w, 52.0),
+                                            Sense::hover(),
+                                        );
+                                        let del_rect = Rect::from_center_size(
+                                            Pos2::new(row_rect.right() - 18.0, row_rect.center().y),
+                                            Vec2::splat(22.0),
+                                        );
+                                        let hit_rect = Rect::from_min_max(
+                                            row_rect.min,
+                                            Pos2::new(del_rect.left() - 4.0, row_rect.bottom()),
+                                        );
+                                        let row_resp = ui.interact(
+                                            hit_rect,
+                                            ui.make_persistent_id(("jump_hist_row", idx, &h.target_id)),
+                                            Sense::click(),
+                                        );
+                                        let del_resp = ui
+                                            .interact(
+                                                del_rect,
+                                                ui.make_persistent_id(("jump_hist_del", idx, &h.target_id)),
+                                                Sense::click(),
+                                            )
+                                            .on_hover_text("删除此条记录");
+
+                                        let hovered = row_resp.hovered() || del_resp.hovered();
+                                        if hovered {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        ui.painter().rect_filled(
+                                            row_rect,
+                                            CornerRadius::same(10),
+                                            if row_resp.hovered() {
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+                                            } else {
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+                                            },
+                                        );
+
+                                        let is_author = matches!(h.kind, danmaku::JumpHistoryKind::Author);
+                                        let thumb_rect = Rect::from_center_size(
+                                            Pos2::new(row_rect.left() + 26.0, row_rect.center().y),
+                                            Vec2::splat(36.0),
+                                        );
+                                        let thumb_rad = if is_author {
+                                            CornerRadius::same(18)
+                                        } else {
+                                            CornerRadius::same(7)
+                                        };
+                                        if let Some(tex) = self.images.get(&h.image_url, 96) {
+                                            image_cache::paint_cover_image(
+                                                ui.painter(),
+                                                thumb_rect,
+                                                thumb_rad,
+                                                tex,
+                                                Color32::WHITE,
+                                            );
+                                        } else if is_author {
+                                            ui.painter().circle_filled(
+                                                thumb_rect.center(),
+                                                18.0,
+                                                author_color(&h.title),
+                                            );
+                                            let ch = h
+                                                .title
+                                                .chars()
+                                                .next()
+                                                .map(|c| c.to_uppercase().to_string())
+                                                .unwrap_or_else(|| "抖".into());
+                                            ui.painter().text(
+                                                thumb_rect.center(),
+                                                Align2::CENTER_CENTER,
+                                                ch,
+                                                FontId::proportional(13.5),
+                                                Color32::WHITE,
+                                            );
+                                        } else {
+                                            ui.painter().rect_filled(
+                                                thumb_rect,
+                                                thumb_rad,
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+                                            );
+                                            ui_icons::draw_play(
+                                                ui.painter(),
+                                                thumb_rect.center() + Vec2::new(1.0, 0.0),
+                                                13.0,
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 190),
+                                            );
+                                        }
+
+                                        let text_left = thumb_rect.right() + 10.0;
+                                        let text_right = (del_rect.left() - 52.0).max(text_left + 40.0);
+
+                                        // Kind badge ("作者" / "视频")
+                                        let (badge_text, badge_bg, badge_fg) = if is_author {
+                                            (
+                                                "作者",
+                                                Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 42),
+                                                Color32::from_rgb(0xff, 0x7c, 0x95),
+                                            )
+                                        } else {
+                                            (
+                                                "视频",
+                                                Color32::from_rgba_unmultiplied(0x25, 0xf4, 0xee, 34),
+                                                Color32::from_rgb(0x6c, 0xf5, 0xf0),
+                                            )
+                                        };
+                                        let badge_rect = Rect::from_min_size(
+                                            Pos2::new(text_left, row_rect.top() + 9.0),
+                                            Vec2::new(30.0, 16.0),
+                                        );
+                                        ui.painter().rect_filled(
+                                            badge_rect,
+                                            CornerRadius::same(4),
+                                            badge_bg,
+                                        );
+                                        ui.painter().text(
+                                            badge_rect.center(),
+                                            Align2::CENTER_CENTER,
+                                            badge_text,
+                                            FontId::proportional(10.0),
+                                            badge_fg,
+                                        );
+
+                                        let title_left = badge_rect.right() + 6.0;
+                                        let clip_painter = ui.painter().with_clip_rect(
+                                            Rect::from_min_max(
+                                                Pos2::new(text_left, row_rect.top()),
+                                                Pos2::new(text_right, row_rect.bottom()),
+                                            ),
+                                        );
+                                        clip_painter.text(
+                                            Pos2::new(title_left, row_rect.top() + 17.0),
+                                            Align2::LEFT_CENTER,
+                                            &h.title,
+                                            FontId::proportional(12.8),
+                                            Color32::WHITE,
+                                        );
+                                        if !h.subtitle.is_empty() {
+                                            clip_painter.text(
+                                                Pos2::new(text_left, row_rect.top() + 36.5),
+                                                Align2::LEFT_CENTER,
+                                                &h.subtitle,
+                                                FontId::proportional(11.0),
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 140),
+                                            );
+                                        }
+
+                                        ui.painter().text(
+                                            Pos2::new(del_rect.left() - 8.0, row_rect.center().y),
+                                            Align2::RIGHT_CENTER,
+                                            if is_author { "主页 ›" } else { "播放 ›" },
+                                            FontId::proportional(11.2),
+                                            if row_resp.hovered() {
+                                                ui_icons::ACCENT
+                                            } else {
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 118)
+                                            },
+                                        );
+
+                                        if del_resp.hovered() {
+                                            ui.painter().rect_filled(
+                                                del_rect,
+                                                CornerRadius::same(6),
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+                                            );
+                                        }
+                                        ui_icons::draw_close(
+                                            ui.painter(),
+                                            del_rect.center(),
+                                            9.5,
+                                            Color32::from_rgba_unmultiplied(
+                                                255,
+                                                255,
+                                                255,
+                                                if del_resp.hovered() { 235 } else { 115 },
+                                            ),
+                                        );
+
+                                        if del_resp.clicked() {
+                                            delete_history =
+                                                Some((h.kind.clone(), h.target_id.clone()));
+                                        } else if row_resp.clicked() && !self.jump_modal.submitting
+                                        {
+                                            picked_history = Some(h.clone());
+                                        }
+                                    }
+                                });
                         }
                     });
             });
@@ -4866,10 +6135,41 @@ impl PlayerApp {
             } else {
                 u.nickname
             };
+            self.record_author_jump(&u.sec_uid, &name, &u.handle, &u.avatar);
             self.jump_modal.open = false;
             self.jump_modal.candidates.clear();
             self.open_author_page(u.sec_uid, name.clone(), u.avatar);
             self.show_toast(format!("已进入 @{name} 的主页"));
+        } else if let Some(h) = picked_history {
+            match h.kind {
+                danmaku::JumpHistoryKind::Author => {
+                    let name = if h.title.is_empty() {
+                        "抖音用户".to_owned()
+                    } else {
+                        h.title.clone()
+                    };
+                    if self.settings.record_jump_history(h.clone()) {
+                        self.settings_writer.schedule(&self.settings);
+                    }
+                    self.jump_modal.open = false;
+                    self.jump_modal.candidates.clear();
+                    self.open_author_page(h.target_id, name.clone(), h.image_url);
+                    self.show_toast(format!("已进入 @{name} 的主页"));
+                }
+                danmaku::JumpHistoryKind::Video => {
+                    self.jump_modal.input = h.target_id;
+                    self.jump_modal.error = None;
+                    self.submit_jump();
+                }
+            }
+        } else if let Some((kind, target_id)) = delete_history {
+            if self.settings.remove_jump_history(&kind, &target_id) {
+                self.settings_writer.schedule(&self.settings);
+            }
+        } else if want_clear_history {
+            if self.settings.clear_jump_history() {
+                self.settings_writer.schedule(&self.settings);
+            }
         } else if want_close {
             self.jump_modal.open = false;
         } else if want_paste_go {
@@ -4910,6 +6210,11 @@ impl PlayerApp {
                 .hover_pos()
                 .is_some_and(|p| stage.contains(p) && p.y >= stage.bottom() - 56.0)
         });
+        let pointer_at_top = ui.ctx().input(|i| {
+            i.pointer
+                .hover_pos()
+                .is_some_and(|p| stage.contains(p) && p.y <= stage.top() + 56.0)
+        });
         let show_controls = !self.page_fullscreen
             || pointer_at_bottom
             || self.dragging_progress
@@ -4917,9 +6222,17 @@ impl PlayerApp {
         let show_overlays = !self.page_fullscreen && !self.clear_mode;
 
         let controls_h = if show_controls { 62.0 } else { 0.0 };
+        let has_page_win_controls_zone =
+            self.page_fullscreen && !self.fullscreen && stage.width() > 140.0 && stage.height() > 46.0;
+        let show_page_win_controls = has_page_win_controls_zone && pointer_at_top;
         let page_drag = page_fullscreen_drag_rect(stage, self.page_fullscreen, self.fullscreen);
+        let top_reserved = if has_page_win_controls_zone {
+            stage.top() + 42.0
+        } else {
+            page_drag.map_or(stage.top(), |r| r.bottom())
+        };
         let video_hit = Rect::from_min_max(
-            Pos2::new(stage.left(), page_drag.map_or(stage.top(), |r| r.bottom())),
+            Pos2::new(stage.left(), top_reserved),
             Pos2::new(stage.right(), (stage.bottom() - controls_h).max(stage.top())),
         );
 
@@ -4943,13 +6256,107 @@ impl PlayerApp {
             .unwrap_or(0.0);
 
         // Execute mpv OpenGL FBO render callbacks strictly BEFORE painting the FBO textures.
-        if !self.listen_mode {
+        let current_album = self
+            .current()
+            .and_then(|it| it.album.as_ref().map(|a| (it.id.clone(), a.clone())));
+        let is_album = current_album.is_some();
+
+        // Advance album slideshow timer when playing
+        let mut album_auto_next = false;
+        if let Some((ref alb_id, ref alb)) = current_album {
+            if self.album_play.aweme_id != *alb_id {
+                self.album_play = AlbumPlayState {
+                    aweme_id: alb_id.clone(),
+                    index: 0,
+                    paused: false,
+                    last_advance: Instant::now(),
+                };
+            }
+            let total = alb.photos.len();
+            if total > 0 && self.album_play.index >= total {
+                self.album_play.index = 0;
+            }
+            if !self.album_play.paused && total > 1 {
+                let elapsed = self.album_play.last_advance.elapsed();
+                if elapsed >= ALBUM_SLIDE_INTERVAL {
+                    if self.album_play.index + 1 < total {
+                        self.album_play.index += 1;
+                        self.album_play.last_advance = Instant::now();
+                    } else if self.auto_next {
+                        self.album_play.last_advance = Instant::now();
+                        album_auto_next = true;
+                    } else {
+                        self.album_play.index = 0;
+                        self.album_play.last_advance = Instant::now();
+                    }
+                    ui.ctx().request_repaint();
+                } else {
+                    ui.ctx().request_repaint_after(
+                        ALBUM_SLIDE_INTERVAL
+                            .saturating_sub(elapsed)
+                            .min(Duration::from_millis(80)),
+                    );
+                }
+            }
+        }
+
+        if !self.listen_mode && !is_album {
             if let Some(cb) = self.player.paint_callback(stage) {
                 painter.add(cb);
             }
             if self.slide.is_none() && self.standby.needs_standby_pre_render() {
                 if let Some(cb) = self.standby.paint_callback(stage) {
                     painter.add(cb);
+                }
+            }
+        }
+
+        let ready_aspect = if is_album {
+            None
+        } else {
+            self.player.ready_aspect(self.current_load_seq)
+        };
+        if let Some(a) = ready_aspect {
+            self.aspect = a;
+        }
+        let active_album_photo = current_album.as_ref().and_then(|(_, alb)| {
+            alb.photos
+                .get(self.album_play.index.min(alb.photos.len().saturating_sub(1)))
+                .cloned()
+        });
+        let backdrop_aspect = if let Some(ref p) = active_album_photo {
+            if p.width > 0 && p.height > 0 {
+                p.width as f32 / p.height as f32
+            } else {
+                self.images
+                    .peek_resolution(&p.url, 1280)
+                    .filter(|s| s.x > 0.0 && s.y > 0.0)
+                    .map(|s| s.x / s.y)
+                    .unwrap_or(0.75)
+            }
+        } else {
+            ready_aspect
+                .or_else(|| {
+                    self.current().and_then(|it| {
+                        (it.width > 0 && it.height > 0).then(|| it.width as f32 / it.height as f32)
+                    })
+                })
+                .unwrap_or(self.aspect)
+        };
+        if !self.listen_mode && fit_contain(stage, backdrop_aspect).width() + 8.0 < stage.width() {
+            let blur_src = active_album_photo
+                .as_ref()
+                .map(|p| p.url.clone())
+                .or_else(|| self.current().map(|it| it.cover.clone()));
+            if let Some(cover_url) = blur_src {
+                if let Some(blur_tex) = self.images.get_blurred(&cover_url) {
+                    image_cache::paint_ambient_backdrop(
+                        &painter,
+                        stage,
+                        radius,
+                        blur_tex,
+                        Color32::from_rgb(138, 138, 138),
+                    );
                 }
             }
         }
@@ -4970,12 +6377,8 @@ impl PlayerApp {
             }
         }
 
-        // 2) Incoming / current video
+        // 2) Incoming / current video or photo album
         let in_rect = stage.translate(Vec2::new(0.0, incoming_offset_y));
-        let ready_aspect = self.player.ready_aspect(self.current_load_seq);
-        if let Some(a) = ready_aspect {
-            self.aspect = a;
-        }
         let video_tex_id = ready_aspect.and_then(|_| self.player.texture_id());
         if self.listen_mode {
             ui_icons::vertical_gradient(
@@ -5019,6 +6422,43 @@ impl PlayerApp {
                     Color32::from_rgba_unmultiplied(255, 255, 255, 150),
                 );
             }
+        } else if let Some((_, ref alb)) = current_album {
+            let total = alb.photos.len();
+            let cur_idx = self.album_play.index.min(total.saturating_sub(1));
+            if let Some(photo) = alb.photos.get(cur_idx) {
+                let show_url = if self.images.is_failed(&photo.url, 1280) {
+                    photo.fallback_url.as_str()
+                } else {
+                    photo.url.as_str()
+                };
+                if let Some(tex) = self.images.get(show_url, 1280) {
+                    image_cache::paint_contain_image(
+                        &painter,
+                        in_rect,
+                        CornerRadius::ZERO,
+                        tex,
+                        Color32::WHITE,
+                    );
+                } else {
+                    let msg = if self.images.is_failed(show_url, 1280) {
+                        "图集图片加载失败".to_owned()
+                    } else {
+                        format!("正在载入图集第 {} / {} 张…", cur_idx + 1, total)
+                    };
+                    painter.text(
+                        in_rect.center(),
+                        Align2::CENTER_CENTER,
+                        msg,
+                        FontId::proportional(14.0),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 170),
+                    );
+                }
+                // Preload the next photo in the album for instant transitions
+                if total > 1 {
+                    let next_p = &alb.photos[(cur_idx + 1) % total];
+                    let _ = self.images.get(&next_p.url, 1280);
+                }
+            }
         } else if let Some(tex_id) = video_tex_id {
             let placed = fit_contain(in_rect, self.aspect);
             painter.image(
@@ -5028,7 +6468,15 @@ impl PlayerApp {
                 Color32::WHITE,
             );
         } else {
-            let loading_msg = if let Some(err) = &self.last_error {
+            let loading_msg = if self.mode == ViewMode::Following && self.following_list.items.is_empty() {
+                if let Some(err) = &self.following_list.error {
+                    format!("关注页加载失败：{err}")
+                } else if self.following_list.loading {
+                    "正在载入关注动态…".to_owned()
+                } else {
+                    "暂时没有新的关注动态（可点击左上角「刷新」重试）".to_owned()
+                }
+            } else if let Some(err) = &self.last_error {
                 format!("加载失败：{err}")
             } else if let Some(item) = self.current() {
                 format!("正在载入 @{} …", item.author)
@@ -5059,7 +6507,7 @@ impl PlayerApp {
         }
 
         // 3) Scrolling danmaku overlay (rendered above video, below popovers/controls)
-        if !self.listen_mode {
+        if !self.listen_mode && !is_album {
             self.sync_danmaku_fetches(status);
             if slide_state.is_none() {
                 self.danmaku_overlay.paint(
@@ -5088,9 +6536,48 @@ impl PlayerApp {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
             }
         }
+        if show_page_win_controls {
+            let cy = stage.top() + 24.0;
+            let (min_rect, max_rect, close_rect) = window_control_rects(stage.right(), cy);
+            let pill_rect = Rect::from_min_max(
+                Pos2::new(min_rect.left() - 3.0, min_rect.top() - 3.0),
+                Pos2::new(close_rect.right() + 3.0, close_rect.bottom() + 3.0),
+            );
+            let pill_hovered = ui
+                .ctx()
+                .input(|i| i.pointer.hover_pos().is_some_and(|p| pill_rect.contains(p)));
+            painter.rect_filled(
+                pill_rect,
+                CornerRadius::same(10),
+                Color32::from_rgba_unmultiplied(12, 12, 16, if pill_hovered { 195 } else { 155 }),
+            );
+            painter.rect_stroke(
+                pill_rect,
+                CornerRadius::same(10),
+                Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, if pill_hovered { 48 } else { 30 }),
+                ),
+                egui::StrokeKind::Inside,
+            );
+            draw_window_controls(
+                ui,
+                &painter,
+                min_rect,
+                max_rect,
+                close_rect,
+                "pf_win_btn",
+                if pill_hovered { 235 } else { 210 },
+            );
+        }
 
         // Center pause indicator
-        if status.paused && self.current().is_some() && slide_state.is_none() {
+        let is_paused = if is_album {
+            self.album_play.paused
+        } else {
+            status.paused
+        };
+        if is_paused && self.current().is_some() && slide_state.is_none() {
             let c = stage.center();
             painter.circle_filled(c, 34.0, Color32::from_black_alpha(120));
             painter.circle_stroke(
@@ -5110,6 +6597,116 @@ impl PlayerApp {
         let mut overlay_clicked = false;
         let mut open_author_req: Option<(String, String, String)> = None;
         let mut open_mix_req: Option<douyin::MixInfo> = None;
+
+        // Album photo left/right navigation arrows & top-right counter pill
+        if let Some((_, ref alb)) = current_album {
+            let total = alb.photos.len();
+            if total > 1 && !self.listen_mode {
+                let cur_idx = self.album_play.index.min(total - 1);
+                let left_pad = if !edge_to_edge && ui.max_rect().width() >= 580.0 {
+                    DOCK_W + 26.0
+                } else {
+                    20.0
+                };
+                let right_pad = if show_overlays { 92.0 } else { 20.0 };
+                let prev_rect = Rect::from_center_size(
+                    Pos2::new(stage.left() + left_pad + 18.0, stage.center().y),
+                    Vec2::splat(38.0),
+                );
+                let next_rect = Rect::from_center_size(
+                    Pos2::new(stage.right() - right_pad - 18.0, stage.center().y),
+                    Vec2::splat(38.0),
+                );
+                let prev_resp = ui
+                    .interact(prev_rect, ui.make_persistent_id("album_prev_btn"), Sense::click())
+                    .on_hover_text("上一张 (←)");
+                let next_resp = ui
+                    .interact(next_rect, ui.make_persistent_id("album_next_btn"), Sense::click())
+                    .on_hover_text("下一张 (→)");
+                for (btn_r, resp, is_left) in [
+                    (prev_rect, &prev_resp, true),
+                    (next_rect, &next_resp, false),
+                ] {
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    painter.circle_filled(
+                        btn_r.center(),
+                        19.0,
+                        Color32::from_black_alpha(if resp.hovered() { 155 } else { 88 }),
+                    );
+                    painter.circle_stroke(
+                        btn_r.center(),
+                        19.0,
+                        Stroke::new(
+                            1.0,
+                            Color32::from_rgba_unmultiplied(
+                                255,
+                                255,
+                                255,
+                                if resp.hovered() { 90 } else { 32 },
+                            ),
+                        ),
+                    );
+                    ui_icons::draw_chevron_lr(
+                        &painter,
+                        btn_r.center(),
+                        15.0,
+                        is_left,
+                        Color32::from_rgba_unmultiplied(
+                            255,
+                            255,
+                            255,
+                            if resp.hovered() { 255 } else { 215 },
+                        ),
+                    );
+                }
+                if prev_resp.clicked() {
+                    overlay_clicked = true;
+                    self.step_album_photo(-1);
+                } else if next_resp.clicked() {
+                    overlay_clicked = true;
+                    self.step_album_photo(1);
+                }
+
+                // Counter badge top-right (avoiding page-fullscreen window controls)
+                let badge_y = if show_page_win_controls {
+                    stage.top() + 50.0
+                } else {
+                    stage.top() + 14.0
+                };
+                let badge_txt = format!("图集 {} / {}", cur_idx + 1, total);
+                let g = painter.layout_no_wrap(
+                    badge_txt,
+                    FontId::proportional(11.5),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 235),
+                );
+                let bw = g.size().x + 18.0;
+                let badge_rect = Rect::from_min_size(
+                    Pos2::new(stage.right() - bw - 16.0, badge_y),
+                    Vec2::new(bw, 24.0),
+                );
+                painter.rect_filled(
+                    badge_rect,
+                    CornerRadius::same(12),
+                    Color32::from_black_alpha(125),
+                );
+                painter.rect_stroke(
+                    badge_rect,
+                    CornerRadius::same(12),
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 26)),
+                    egui::StrokeKind::Inside,
+                );
+                painter.galley(
+                    Pos2::new(
+                        badge_rect.center().x - g.size().x * 0.5,
+                        badge_rect.center().y - g.size().y * 0.5,
+                    ),
+                    g,
+                    Color32::WHITE,
+                );
+            }
+        }
         if show_overlays {
             if let Some(item) = self.current().cloned() {
                 let caption_shift = slide_state
@@ -5162,7 +6759,9 @@ impl PlayerApp {
             }
         }
 
-        if let Some((sec_uid, name, avatar)) = open_author_req {
+        if album_auto_next {
+            self.next();
+        } else if let Some((sec_uid, name, avatar)) = open_author_req {
             self.open_author_page(sec_uid, name, avatar);
         } else if let Some(mix) = open_mix_req {
             self.open_mix(mix);
@@ -5170,7 +6769,7 @@ impl PlayerApp {
             if self.any_control_popover_open() {
                 self.close_control_popovers();
             } else {
-                self.player.toggle_pause();
+                self.toggle_playback();
             }
         }
 
@@ -5507,13 +7106,20 @@ impl PlayerApp {
         let default_txt_col = Color32::from_rgba_unmultiplied(255, 255, 255, 238);
 
         // 0 (bottom): Download to local Downloads folder
-        let dl_key = if !item.id.is_empty() {
-            item.id.as_str()
+        let album_photo_idx = if let Some(alb) = &item.album {
+            Some(self.album_play.index.min(alb.photos.len().saturating_sub(1)))
         } else {
-            item.play_url.as_str()
+            None
         };
-        let dl_prog = self.downloads.active_progress(dl_key);
-        let dl_saved = self.downloads.is_saved(dl_key);
+        let dl_key = if let Some(pidx) = album_photo_idx {
+            format!("{}:p{}", item.id, pidx + 1)
+        } else if !item.id.is_empty() {
+            item.id.clone()
+        } else {
+            item.play_url.clone()
+        };
+        let dl_prog = self.downloads.active_progress(&dl_key);
+        let dl_saved = self.downloads.is_saved(&dl_key);
         let dl_cyan = Color32::from_rgb(0x45, 0xd9, 0xe8);
         let (dl_label, dl_col, dl_txt_col, dl_tip) = if let Some(p) = dl_prog {
             let txt = if p.queued {
@@ -5534,6 +7140,13 @@ impl PlayerApp {
                 dl_cyan,
                 "已保存到「下载」文件夹（左键重新下载，右键定位文件）",
             )
+        } else if album_photo_idx.is_some() {
+            (
+                "存图".to_owned(),
+                Color32::WHITE,
+                default_txt_col,
+                "保存当前图集高清原图到「下载」文件夹（右键打开目录）",
+            )
         } else {
             (
                 "下载".to_owned(),
@@ -5548,12 +7161,17 @@ impl PlayerApp {
             });
         if dl_left {
             let ctx = ui.ctx().clone();
-            match self.downloads.start(item, &self.quality_pref, ctx) {
+            let res = if let Some(pidx) = album_photo_idx {
+                self.downloads.start_album_photo(item, pidx, ctx)
+            } else {
+                self.downloads.start(item, &self.quality_pref, ctx)
+            };
+            match res {
                 Ok(q) => self.show_toast(format!("已加入下载队列（{q}），保存到「下载」文件夹…")),
                 Err(msg) => self.show_toast(msg),
             }
         } else if dl_right {
-            let saved = self.downloads.saved_path(dl_key);
+            let saved = self.downloads.saved_path(&dl_key);
             download::open_in_explorer(saved);
         }
 
@@ -5606,7 +7224,9 @@ impl PlayerApp {
             self.show_toast("已复制视频链接");
         }
 
-        // 3: Comments
+        // 3/4/5: Comments & (when logged in) read-only Collect / Like status indicators
+        // Order from top to bottom when logged in: Avatar -> Like -> Comments -> Collect -> Share -> Listen -> Download
+        let comment_slot = if logged_in { 4 } else { 3 };
         let comment_txt = short_count(item.comments);
         let comment_col = if self.comments.open && self.drawer_tab == DrawerTab::Comments {
             ui_icons::ACCENT
@@ -5614,7 +7234,7 @@ impl PlayerApp {
             Color32::WHITE
         };
         if rail_slot_ex(
-            3,
+            comment_slot,
             "rail_comment",
             &comment_txt,
             default_txt_col,
@@ -5628,7 +7248,6 @@ impl PlayerApp {
             self.toggle_comments();
         }
 
-        // 4 & 5 (when logged in): Read-only Collect & Like status indicators (no write requests)
         let avatar_slot = if logged_in {
             let collect_txt = short_count(item.collects);
             let collect_col = if item.saved {
@@ -5642,7 +7261,7 @@ impl PlayerApp {
                 "未收藏（仅查看状态，不发写请求）"
             };
             if rail_slot_ex(
-                4,
+                3,
                 "rail_collect_ro",
                 &collect_txt,
                 default_txt_col,
@@ -5801,7 +7420,7 @@ impl PlayerApp {
             } else {
                 Color32::from_rgba_unmultiplied(255, 255, 255, 130)
             };
-            let g = clipped.layout_no_wrap(comments_title, FontId::proportional(14.0), col);
+            let g = clipped.layout_no_wrap(comments_title, bold_font(15.0), col);
             let gw = g.size().x;
             let gh = g.size().y;
             let tab_rect = Rect::from_min_size(
@@ -6033,13 +7652,13 @@ impl PlayerApp {
                         let body_w = (inner_w - 42.0).max(80.0);
                         ui.vertical(|ui| {
                             ui.set_max_width(body_w);
-                            ui.spacing_mut().item_spacing.y = 4.0;
+                            ui.spacing_mut().item_spacing.y = 5.0;
 
                             let name_resp = ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(&cm.author)
-                                        .font(FontId::proportional(12.0))
-                                        .color(Color32::from_rgba_unmultiplied(255, 255, 255, 165)),
+                                        .font(FontId::proportional(13.0))
+                                        .color(Color32::from_rgba_unmultiplied(255, 255, 255, 185)),
                                 )
                                 .sense(if has_profile { Sense::click() } else { Sense::hover() }),
                             );
@@ -6071,10 +7690,18 @@ impl PlayerApp {
                                     ui.spacing_mut().item_spacing = Vec2::splat(6.0);
                                     let single_pic = cm.pics.len() == 1;
                                     for pic in &cm.pics {
-                                        let tex = self.images.get(&pic.thumb, 320);
+                                        let max_dim = if pic.is_sticker { 240 } else { 320 };
+                                        let primary_url = pic.list_url();
+                                        let display_url =
+                                            if self.images.is_failed(primary_url, max_dim) {
+                                                pic.fallback_url().unwrap_or(primary_url)
+                                            } else {
+                                                primary_url
+                                            };
+                                        let peek_size =
+                                            self.images.peek_resolution(display_url, max_dim);
                                         let box_size = if pic.is_sticker {
-                                            if let Some(t) = tex {
-                                                let ts = t.resolution_vec2();
+                                            if let Some(ts) = peek_size {
                                                 let max_side = 104.0;
                                                 let scale = (max_side / ts.x.max(1.0))
                                                     .min(max_side / ts.y.max(1.0))
@@ -6087,8 +7714,7 @@ impl PlayerApp {
                                                 Vec2::splat(88.0)
                                             }
                                         } else if single_pic {
-                                            if let Some(t) = tex {
-                                                let ts = t.resolution_vec2();
+                                            if let Some(ts) = peek_size {
                                                 let max_w = (body_w * 0.72).clamp(64.0, 168.0);
                                                 let max_h = 168.0;
                                                 let scale = (max_w / ts.x.max(1.0))
@@ -6106,6 +7732,25 @@ impl PlayerApp {
 
                                         let (pr, presp) =
                                             ui.allocate_exact_size(box_size, Sense::click());
+                                        let is_visible = ui.is_rect_visible(pr);
+                                        let near_visible =
+                                            ui.clip_rect().expand(260.0).intersects(pr);
+                                        let tex = if is_visible {
+                                            self.images.get_with_animate(display_url, max_dim, true)
+                                        } else if near_visible {
+                                            self.images.get_with_animate(
+                                                display_url,
+                                                max_dim,
+                                                false,
+                                            );
+                                            None
+                                        } else {
+                                            None
+                                        };
+                                        if !is_visible {
+                                            continue;
+                                        }
+
                                         let rad = CornerRadius::same(8);
                                         if presp.hovered() {
                                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -6183,29 +7828,29 @@ impl PlayerApp {
                                 if !meta.is_empty() {
                                     ui.label(
                                         egui::RichText::new(meta)
-                                            .font(FontId::proportional(11.5))
+                                            .font(FontId::proportional(12.0))
                                             .color(Color32::from_rgba_unmultiplied(
-                                                255, 255, 255, 105,
+                                                255, 255, 255, 135,
                                             )),
                                     );
                                 }
 
                                 if cm.likes > 0 {
                                     let (hr, _) =
-                                        ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+                                        ui.allocate_exact_size(Vec2::splat(13.5), Sense::hover());
                                     ui_icons::paint_icon(
                                         ui.painter(),
                                         &self.icons.heart,
                                         hr.center(),
-                                        12.5,
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 130),
+                                        13.0,
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 150),
                                         false,
                                     );
                                     ui.label(
                                         egui::RichText::new(short_count(cm.likes))
-                                            .font(FontId::proportional(11.5))
+                                            .font(FontId::proportional(12.0))
                                             .color(Color32::from_rgba_unmultiplied(
-                                                255, 255, 255, 120,
+                                                255, 255, 255, 145,
                                             )),
                                     );
                                 }
@@ -6213,9 +7858,9 @@ impl PlayerApp {
                                 if cm.replies > 0 {
                                     ui.label(
                                         egui::RichText::new(format!("{} 条回复", cm.replies))
-                                            .font(FontId::proportional(11.5))
+                                            .font(FontId::proportional(12.0))
                                             .color(Color32::from_rgba_unmultiplied(
-                                                255, 255, 255, 110,
+                                                255, 255, 255, 135,
                                             )),
                                     );
                                 }
@@ -6552,11 +8197,6 @@ impl PlayerApp {
             ui.make_persistent_id("progress_bar"),
             Sense::click_and_drag(),
         );
-        let hovered = prog_resp.hovered();
-        if hovered || self.dragging_progress {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-
         let frac_from_x = |x: f32| -> f32 {
             if prog_rect.width() <= 0.0 {
                 0.0
@@ -6565,108 +8205,173 @@ impl PlayerApp {
             }
         };
 
-        if status.dur > 0.0 {
-            if prog_resp.drag_started() {
-                self.dragging_progress = true;
+        let album_meta = self.current().and_then(|it| {
+            it.album
+                .as_ref()
+                .map(|a| (a.photos.len(), a.music_title.clone()))
+        });
+
+        if let Some((total_photos, _)) = &album_meta {
+            let total = (*total_photos).max(1);
+            let cur = self.album_play.index.min(total - 1);
+            let hovered = prog_resp.hovered();
+            if hovered {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if prog_resp.clicked() {
                 if let Some(p) = prog_resp.interact_pointer_pos() {
-                    self.drag_ratio = frac_from_x(p.x);
-                }
-            } else if prog_resp.dragged() && self.dragging_progress {
-                if let Some(p) = prog_resp.interact_pointer_pos() {
-                    self.drag_ratio = frac_from_x(p.x);
-                }
-            } else if prog_resp.drag_stopped() && self.dragging_progress {
-                self.dragging_progress = false;
-                self.player.seek_absolute(status.dur * self.drag_ratio as f64);
-            } else if prog_resp.clicked() {
-                if let Some(p) = prog_resp.interact_pointer_pos() {
-                    let r = frac_from_x(p.x);
-                    self.player.seek_absolute(status.dur * r as f64);
+                    let frac = frac_from_x(p.x);
+                    let picked = ((frac * total as f32).floor() as usize).min(total - 1);
+                    self.album_play.index = picked;
+                    self.album_play.last_advance = Instant::now();
                 }
             }
-        }
 
-        let live_ratio = if status.dur > 0.0 {
-            (status.pos / status.dur).clamp(0.0, 1.0) as f32
-        } else {
-            0.0
-        };
-        let shown_ratio = if self.dragging_progress {
-            self.drag_ratio
-        } else {
-            live_ratio
-        };
+            let seg_gap = if total > 12 { 3.0_f32 } else { 5.0_f32 };
+            let seg_h: f32 = if hovered { 5.0 } else { 3.0 };
+            let seg_rad = CornerRadius::same((seg_h * 0.5).ceil() as u8);
+            let seg_w = ((prog_rect.width() - seg_gap * (total.saturating_sub(1) as f32))
+                / total as f32)
+                .max(4.0);
+            let cur_frac = if self.album_play.paused || total == 1 {
+                1.0
+            } else {
+                (self.album_play.last_advance.elapsed().as_secs_f32()
+                    / ALBUM_SLIDE_INTERVAL.as_secs_f32())
+                .clamp(0.0, 1.0)
+            };
 
-        let hot = hovered || self.dragging_progress;
-        let track_h = if hot { 5.0 } else { 3.0 };
-        let track_rect = Rect::from_min_max(
-            Pos2::new(prog_rect.left(), prog_rect.center().y - track_h * 0.5),
-            Pos2::new(prog_rect.right(), prog_rect.center().y + track_h * 0.5),
-        );
-        let track_rad = CornerRadius::same((track_h * 0.5).ceil() as u8);
-
-        painter.rect_filled(
-            track_rect.expand(1.0),
-            CornerRadius::same(track_rad.nw + 1),
-            Color32::from_black_alpha(70),
-        );
-        painter.rect_filled(
-            track_rect,
-            track_rad,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 76),
-        );
-
-        let hover_ratio = prog_resp.hover_pos().map(|p| frac_from_x(p.x));
-        if let Some(hr) = hover_ratio {
-            if !self.dragging_progress && hr > shown_ratio {
-                let pre = Rect::from_min_max(
-                    track_rect.min,
-                    Pos2::new(track_rect.left() + track_rect.width() * hr, track_rect.bottom()),
+            for i in 0..total {
+                let sx = prog_rect.left() + (seg_w + seg_gap) * i as f32;
+                let sr = Rect::from_min_size(
+                    Pos2::new(sx, prog_rect.center().y - seg_h * 0.5),
+                    Vec2::new(seg_w, seg_h),
                 );
                 painter.rect_filled(
-                    pre,
-                    track_rad,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 128),
+                    sr,
+                    seg_rad,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 72),
                 );
+                if i < cur {
+                    painter.rect_filled(sr, seg_rad, Color32::WHITE);
+                } else if i == cur && cur_frac > 0.01 {
+                    let fill = Rect::from_min_size(sr.min, Vec2::new(sr.width() * cur_frac, seg_h));
+                    painter.rect_filled(fill, seg_rad, Color32::WHITE);
+                }
             }
-        }
-
-        let filled_w = track_rect.width() * shown_ratio;
-        if filled_w > 0.5 {
-            let filled = Rect::from_min_max(
-                track_rect.min,
-                Pos2::new(track_rect.left() + filled_w, track_rect.bottom()),
-            );
-            painter.rect_filled(filled, track_rad, Color32::WHITE);
-        }
-
-        if hot {
-            let knob_x = track_rect.left() + filled_w;
-            painter.circle_filled(Pos2::new(knob_x, track_rect.center().y), 6.5, Color32::WHITE);
+        } else {
+            let hovered = prog_resp.hovered();
+            if hovered || self.dragging_progress {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
 
             if status.dur > 0.0 {
-                let tip_r = if self.dragging_progress {
-                    self.drag_ratio
-                } else {
-                    hover_ratio.unwrap_or(shown_ratio)
-                };
-                let tip_secs = status.dur * tip_r as f64;
-                let min_tip_x = track_rect.left() + 28.0;
-                let max_tip_x = (track_rect.right() - 28.0).max(min_tip_x);
-                let tip_x = (track_rect.left() + track_rect.width() * tip_r)
-                    .clamp(min_tip_x, max_tip_x);
-                let tip_rect = Rect::from_center_size(
-                    Pos2::new(tip_x, prog_rect.top() - 12.0),
-                    Vec2::new(54.0, 22.0),
+                if prog_resp.drag_started() {
+                    self.dragging_progress = true;
+                    if let Some(p) = prog_resp.interact_pointer_pos() {
+                        self.drag_ratio = frac_from_x(p.x);
+                    }
+                } else if prog_resp.dragged() && self.dragging_progress {
+                    if let Some(p) = prog_resp.interact_pointer_pos() {
+                        self.drag_ratio = frac_from_x(p.x);
+                    }
+                } else if prog_resp.drag_stopped() && self.dragging_progress {
+                    self.dragging_progress = false;
+                    self.player.seek_absolute(status.dur * self.drag_ratio as f64);
+                } else if prog_resp.clicked() {
+                    if let Some(p) = prog_resp.interact_pointer_pos() {
+                        let r = frac_from_x(p.x);
+                        self.player.seek_absolute(status.dur * r as f64);
+                    }
+                }
+            }
+
+            let live_ratio = if status.dur > 0.0 {
+                (status.pos / status.dur).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            let shown_ratio = if self.dragging_progress {
+                self.drag_ratio
+            } else {
+                live_ratio
+            };
+
+            let hot = hovered || self.dragging_progress;
+            let track_h = if hot { 5.0 } else { 3.0 };
+            let track_rect = Rect::from_min_max(
+                Pos2::new(prog_rect.left(), prog_rect.center().y - track_h * 0.5),
+                Pos2::new(prog_rect.right(), prog_rect.center().y + track_h * 0.5),
+            );
+            let track_rad = CornerRadius::same((track_h * 0.5).ceil() as u8);
+
+            painter.rect_filled(
+                track_rect.expand(1.0),
+                CornerRadius::same(track_rad.nw + 1),
+                Color32::from_black_alpha(70),
+            );
+            painter.rect_filled(
+                track_rect,
+                track_rad,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 76),
+            );
+
+            let hover_ratio = prog_resp.hover_pos().map(|p| frac_from_x(p.x));
+            if let Some(hr) = hover_ratio {
+                if !self.dragging_progress && hr > shown_ratio {
+                    let pre = Rect::from_min_max(
+                        track_rect.min,
+                        Pos2::new(track_rect.left() + track_rect.width() * hr, track_rect.bottom()),
+                    );
+                    painter.rect_filled(
+                        pre,
+                        track_rad,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 128),
+                    );
+                }
+            }
+
+            let filled_w = track_rect.width() * shown_ratio;
+            if filled_w > 0.5 {
+                let filled = Rect::from_min_max(
+                    track_rect.min,
+                    Pos2::new(track_rect.left() + filled_w, track_rect.bottom()),
                 );
-                painter.rect_filled(tip_rect, CornerRadius::same(6), Color32::from_black_alpha(190));
-                painter.text(
-                    tip_rect.center(),
-                    Align2::CENTER_CENTER,
-                    format_clock(tip_secs),
-                    FontId::proportional(11.5),
-                    Color32::WHITE,
-                );
+                painter.rect_filled(filled, track_rad, Color32::WHITE);
+            }
+
+            if hot {
+                let knob_x = track_rect.left() + filled_w;
+                painter.circle_filled(Pos2::new(knob_x, track_rect.center().y), 6.5, Color32::WHITE);
+
+                if status.dur > 0.0 {
+                    let tip_r = if self.dragging_progress {
+                        self.drag_ratio
+                    } else {
+                        hover_ratio.unwrap_or(shown_ratio)
+                    };
+                    let tip_secs = status.dur * tip_r as f64;
+                    let min_tip_x = track_rect.left() + 28.0;
+                    let max_tip_x = (track_rect.right() - 28.0).max(min_tip_x);
+                    let tip_x = (track_rect.left() + track_rect.width() * tip_r)
+                        .clamp(min_tip_x, max_tip_x);
+                    let tip_rect = Rect::from_center_size(
+                        Pos2::new(tip_x, prog_rect.top() - 12.0),
+                        Vec2::new(54.0, 22.0),
+                    );
+                    painter.rect_filled(
+                        tip_rect,
+                        CornerRadius::same(6),
+                        Color32::from_black_alpha(190),
+                    );
+                    painter.text(
+                        tip_rect.center(),
+                        Align2::CENTER_CENTER,
+                        format_clock(tip_secs),
+                        FontId::proportional(11.5),
+                        Color32::WHITE,
+                    );
+                }
             }
         }
 
@@ -6696,7 +8401,12 @@ impl PlayerApp {
                 Color32::from_rgba_unmultiplied(255, 255, 255, 24),
             );
         }
-        if status.paused {
+        let ctrl_paused = if album_meta.is_some() {
+            self.album_play.paused
+        } else {
+            status.paused
+        };
+        if ctrl_paused {
             ui_icons::draw_play(
                 row_ui.painter(),
                 play_r.center() + Vec2::new(1.0, 0.0),
@@ -6707,22 +8417,33 @@ impl PlayerApp {
             ui_icons::draw_pause(row_ui.painter(), play_r.center(), 15.0, Color32::WHITE);
         }
         if play_resp.clicked() {
-            self.player.toggle_pause();
+            self.toggle_playback();
         }
 
-        let shown_secs = if self.dragging_progress && status.dur > 0.0 {
-            status.dur * self.drag_ratio as f64
+        let status_label = if let Some((total, ref music_title)) = album_meta {
+            let cur = self.album_play.index.min(total.saturating_sub(1)) + 1;
+            if music_title.is_empty() {
+                format!("图集 {cur} / {total}")
+            } else {
+                let short_music: String = if music_title.chars().count() > 12 {
+                    format!("{}…", music_title.chars().take(12).collect::<String>())
+                } else {
+                    music_title.clone()
+                };
+                format!("图集 {cur} / {total}  ·  ♪ {short_music}")
+            }
         } else {
-            status.pos
+            let shown_secs = if self.dragging_progress && status.dur > 0.0 {
+                status.dur * self.drag_ratio as f64
+            } else {
+                status.pos
+            };
+            format!("{} / {}", format_clock(shown_secs), format_clock(status.dur))
         };
         row_ui.label(
-            egui::RichText::new(format!(
-                "{} / {}",
-                format_clock(shown_secs),
-                format_clock(status.dur)
-            ))
-            .font(FontId::proportional(12.5))
-            .color(Color32::from_rgba_unmultiplied(255, 255, 255, 224)),
+            egui::RichText::new(status_label)
+                .font(FontId::proportional(12.5))
+                .color(Color32::from_rgba_unmultiplied(255, 255, 255, 224)),
         );
 
         row_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -7503,10 +9224,15 @@ impl PlayerApp {
                         Color32::WHITE,
                     );
                 } else {
+                    let msg = if self.images.is_failed(&url, 1280) {
+                        "图片加载失败"
+                    } else {
+                        "正在加载原图…"
+                    };
                     ui.painter().text(
                         bg_rect.center(),
                         Align2::CENTER_CENTER,
-                        "正在加载原图…",
+                        msg,
                         FontId::proportional(14.0),
                         Color32::from_rgba_unmultiplied(255, 255, 255, 190),
                     );
@@ -7623,8 +9349,8 @@ fn draw_comment_rich_text(
     emojis: &HashMap<String, String>,
     images: &mut image_cache::ImageCache,
 ) {
-    let font = FontId::proportional(13.5);
-    let fg = Color32::from_rgba_unmultiplied(255, 255, 255, 236);
+    let font = bold_font(15.0);
+    let fg = Color32::from_rgba_unmultiplied(255, 255, 255, 248);
 
     let tokens = split_emoji_tokens(text, emojis);
     let has_emoji = tokens
@@ -7642,8 +9368,8 @@ fn draw_comment_rich_text(
         Emoji { line: usize, x: f32, name: &'a str, url: &'a str },
     }
 
-    let line_h = 20.5f32;
-    let emoji_size = 18.0f32;
+    let line_h = 23.5f32;
+    let emoji_size = 20.0f32;
     let emoji_advance = emoji_size + 2.0;
     let painter = ui.painter();
     let mut char_w_cache: HashMap<char, f32> = HashMap::new();
@@ -7821,6 +9547,8 @@ mod emoji_tests {
         assert!(drag.contains(Pos2::new(500.0, 20.0)));
         assert!(!drag.contains(Pos2::new(500.0, 2.0)));
         assert!(!drag.contains(Pos2::new(500.0, 100.0)));
+        // Leaves space on the top-right for the minimize / maximize / close controls.
+        assert!(!drag.contains(Pos2::new(960.0, 20.0)));
         assert!(page_fullscreen_drag_rect(stage, false, false).is_none());
         assert!(page_fullscreen_drag_rect(stage, true, true).is_none());
         assert!(page_fullscreen_drag_rect(Rect::NOTHING, true, false).is_none());
@@ -7945,6 +9673,7 @@ impl eframe::App for PlayerApp {
 
         if !self.mode.is_grid()
             && self.auto_next
+            && !self.current().is_some_and(douyin::FeedItem::is_album)
             && status.eof_reached
             && status.load_seq == self.current_load_seq
             && self.eof_handled_seq != self.current_load_seq
@@ -8056,6 +9785,7 @@ impl eframe::App for PlayerApp {
                 self.draw_collection_grid(ui, stage_rect, kind);
             }
             ViewMode::Feed
+            | ViewMode::Following
             | ViewMode::AuthorPlayer
             | ViewMode::CollectionPlayer(_)
             | ViewMode::MixPlayer
@@ -8091,6 +9821,11 @@ impl eframe::App for PlayerApp {
             ui.make_persistent_id("jump_modal_backdrop"),
             ui.make_persistent_id("jump_modal_card"),
         );
+        self.draw_notice_modal(
+            &ctx,
+            ui.make_persistent_id("notice_modal_backdrop"),
+            ui.make_persistent_id("notice_modal_card"),
+        );
         self.draw_image_lightbox(&ctx, ui.make_persistent_id("comment_image_lightbox"));
         if self.diagnostics_open {
             playback_diagnostics::draw_window(
@@ -8113,6 +9848,9 @@ impl eframe::App for PlayerApp {
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let Some(session) = self.login_modal.browser_session.take() {
+            session.cancel_and_join();
+        }
         self.settings_writer.flush();
         self.player.destroy_gl(gl);
         self.standby.destroy_gl(gl);
@@ -8179,15 +9917,133 @@ fn floating_dock_area(stage: Rect) -> Rect {
     )
 }
 
+const WIN_BTN_W: f32 = 32.0;
+const WIN_BTN_H: f32 = 28.0;
+const WIN_BTN_GAP: f32 = 4.0;
+const WIN_BTN_RIGHT_PAD: f32 = 10.0;
+const WIN_CONTROLS_RESERVED_W: f32 = WIN_BTN_RIGHT_PAD + WIN_BTN_W * 3.0 + WIN_BTN_GAP * 2.0 + 8.0;
+
+fn window_control_rects(right: f32, cy: f32) -> (Rect, Rect, Rect) {
+    let close_rect = Rect::from_min_size(
+        Pos2::new(right - WIN_BTN_RIGHT_PAD - WIN_BTN_W, cy - WIN_BTN_H * 0.5),
+        Vec2::new(WIN_BTN_W, WIN_BTN_H),
+    );
+    let max_rect = Rect::from_min_size(
+        Pos2::new(close_rect.left() - WIN_BTN_GAP - WIN_BTN_W, cy - WIN_BTN_H * 0.5),
+        Vec2::new(WIN_BTN_W, WIN_BTN_H),
+    );
+    let min_rect = Rect::from_min_size(
+        Pos2::new(max_rect.left() - WIN_BTN_GAP - WIN_BTN_W, cy - WIN_BTN_H * 0.5),
+        Vec2::new(WIN_BTN_W, WIN_BTN_H),
+    );
+    (min_rect, max_rect, close_rect)
+}
+
+fn draw_window_controls(
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    min_rect: Rect,
+    max_rect: Rect,
+    close_rect: Rect,
+    id_prefix: &str,
+    idle_alpha: u8,
+) {
+    let is_maximized = ui
+        .ctx()
+        .input(|i| i.viewport().maximized.unwrap_or(false));
+
+    // Minimize button
+    let min_resp = ui
+        .interact(
+            min_rect,
+            ui.make_persistent_id((id_prefix, "min")),
+            Sense::click(),
+        )
+        .on_hover_text("最小化");
+    if min_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        painter.rect_filled(
+            min_rect,
+            CornerRadius::same(7),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 28),
+        );
+    }
+    ui_icons::draw_win_minimize(
+        painter,
+        min_rect.center(),
+        12.0,
+        Color32::from_rgba_unmultiplied(255, 255, 255, if min_resp.hovered() { 245 } else { idle_alpha }),
+    );
+    if min_resp.clicked() {
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+    }
+
+    // Maximize / Restore button
+    let max_resp = ui
+        .interact(
+            max_rect,
+            ui.make_persistent_id((id_prefix, "max")),
+            Sense::click(),
+        )
+        .on_hover_text(if is_maximized { "还原窗口" } else { "最大化" });
+    if max_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        painter.rect_filled(
+            max_rect,
+            CornerRadius::same(7),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 28),
+        );
+    }
+    ui_icons::draw_win_maximize(
+        painter,
+        max_rect.center(),
+        12.0,
+        is_maximized,
+        Color32::from_rgba_unmultiplied(255, 255, 255, if max_resp.hovered() { 245 } else { idle_alpha }),
+    );
+    if max_resp.clicked() {
+        ui.ctx()
+            .send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+    }
+
+    // Close button
+    let close_resp = ui
+        .interact(
+            close_rect,
+            ui.make_persistent_id((id_prefix, "close")),
+            Sense::click(),
+        )
+        .on_hover_text("关闭");
+    if close_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        painter.rect_filled(
+            close_rect,
+            CornerRadius::same(7),
+            Color32::from_rgb(0xe8, 0x11, 0x23),
+        );
+    }
+    ui_icons::draw_close(
+        painter,
+        close_rect.center(),
+        11.5,
+        Color32::from_rgba_unmultiplied(255, 255, 255, if close_resp.hovered() { 255 } else { idle_alpha }),
+    );
+    if close_resp.clicked() {
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+}
+
 /// Reserve an invisible title strip only for page fullscreen. Leave the outer
-/// six pixels to borderless resize hit-testing; system fullscreen is immovable.
+/// six pixels to borderless resize hit-testing and the top-right corner to the
+/// floating window controls; system fullscreen is immovable.
 fn page_fullscreen_drag_rect(stage: Rect, page_fullscreen: bool, fullscreen: bool) -> Option<Rect> {
-    if !page_fullscreen || fullscreen || stage.width() <= 12.0 || stage.height() <= 46.0 {
+    let right = stage.right() - WIN_CONTROLS_RESERVED_W;
+    if !page_fullscreen || fullscreen || right <= stage.left() + 6.0 || stage.height() <= 46.0 {
         return None;
     }
     Some(Rect::from_min_max(
         Pos2::new(stage.left() + 6.0, stage.top() + 6.0),
-        Pos2::new(stage.right() - 6.0, stage.top() + 40.0),
+        Pos2::new(right, stage.top() + 40.0),
     ))
 }
 
@@ -8348,29 +10204,52 @@ fn author_color(name: &str) -> Color32 {
     PALETTE[hash % PALETTE.len()]
 }
 
+fn bold_font(size: f32) -> FontId {
+    FontId::new(size, egui::FontFamily::Name("cjk_bold".into()))
+}
+
 fn install_chinese_font(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
     let candidates = [
         "C:/Windows/Fonts/msyh.ttc",
         "C:/Windows/Fonts/msyhbd.ttc",
         "C:/Windows/Fonts/simhei.ttf",
     ];
-    let Some(bytes) = candidates.iter().find_map(|p| std::fs::read(p).ok()) else {
+    if let Some(bytes) = candidates.iter().find_map(|p| std::fs::read(p).ok()) {
+        fonts.font_data.insert(
+            "cjk".to_owned(),
+            Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts
+                .families
+                .entry(family)
+                .or_default()
+                .insert(0, "cjk".to_owned());
+        }
+    } else {
         eprintln!("no Chinese font found; captions will show as boxes");
-        return;
-    };
-
-    let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert(
-        "cjk".to_owned(),
-        Arc::new(egui::FontData::from_owned(bytes)),
-    );
-    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-        fonts
-            .families
-            .entry(family)
-            .or_default()
-            .insert(0, "cjk".to_owned());
     }
+
+    let mut bold_chain = fonts
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(bold_bytes) = ["C:/Windows/Fonts/msyhbd.ttc", "C:/Windows/Fonts/simhei.ttf"]
+        .iter()
+        .find_map(|p| std::fs::read(p).ok())
+    {
+        fonts.font_data.insert(
+            "cjk_bold".to_owned(),
+            Arc::new(egui::FontData::from_owned(bold_bytes)),
+        );
+        bold_chain.insert(0, "cjk_bold".to_owned());
+    }
+    fonts
+        .families
+        .insert(egui::FontFamily::Name("cjk_bold".into()), bold_chain);
+
     ctx.set_fonts(fonts);
 }
 

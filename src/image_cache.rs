@@ -1,14 +1,16 @@
-//! Asynchronous image fetcher & bounded GPU texture cache for Douyin covers
-//! and avatars (JPEG / WebP / PNG).
+//! Asynchronous image fetcher & bounded GPU texture cache for Douyin covers,
+//! avatars, emojis, and comment images/stickers (static JPEG/WebP/PNG plus
+//! animated GIF, animated WebP, and APNG).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Cursor, Read};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Shape, Vec2};
+use image::{AnimationDecoder, ImageDecoder, ImageFormat};
 
 use crate::douyin::UA;
 
@@ -17,25 +19,87 @@ const MAX_TEXTURES: usize = 384;
 const MAX_PENDING: usize = 96;
 const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DECODE_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_TEXTURE_BYTES: usize = 96 * 1024 * 1024;
+const MAX_TEXTURE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_DIM: u32 = 1280;
+const MAX_SOURCE_DIM: u32 = 8192;
 
-type ImageKey = (String, u32);
+/// Animated images cap per-frame side length, decoded frames, and RAM budget
+/// so comment GIFs / animated WebP stickers stay crisp without bloating RAM.
+const MAX_ANIM_DIM: u32 = 480;
+const MAX_ANIM_DECODE_FRAMES: usize = 180;
+const MAX_ANIM_FRAMES: usize = 72;
+const MAX_ANIM_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+const MIN_FRAME_DELAY_MS: u64 = 20;
+const DEFAULT_FRAME_DELAY_MS: u64 = 100;
+const MAX_FRAME_DELAY_MS: u64 = 5000;
+
+/// Blurred ambient backdrop thumbnail size & separable box-blur passes.
+const BLUR_DIM: u32 = 72;
+const BLUR_RADIUS: usize = 5;
+const BLUR_PASSES: usize = 3;
+
+type ImageKey = (String, u32, bool);
+
+enum DecodedImage {
+    Static(egui::ColorImage),
+    Animated {
+        frames: Vec<Arc<egui::ColorImage>>,
+        delays_ms: Vec<u64>,
+    },
+}
 
 struct LoadedImage {
     key: ImageKey,
-    image: Option<egui::ColorImage>,
+    image: Option<DecodedImage>,
+}
+
+struct AnimatedEntry {
+    texture: egui::TextureHandle,
+    frames: Vec<Arc<egui::ColorImage>>,
+    cumulative_ms: Vec<u64>,
+    total_ms: u64,
+    started_at: Instant,
+    current_frame: usize,
+    bytes: usize,
+}
+
+enum CacheEntry {
+    Failed,
+    Static {
+        texture: egui::TextureHandle,
+        bytes: usize,
+    },
+    Animated(AnimatedEntry),
+}
+
+impl CacheEntry {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Failed => 0,
+            Self::Static { bytes, .. } => *bytes,
+            Self::Animated(anim) => anim.bytes,
+        }
+    }
+
+    fn resolution_vec2(&self) -> Option<Vec2> {
+        match self {
+            Self::Failed => None,
+            Self::Static { texture, .. } => Some(texture.resolution_vec2()),
+            Self::Animated(anim) => Some(anim.texture.resolution_vec2()),
+        }
+    }
 }
 
 struct QueueState {
-    pending: VecDeque<(String, u32)>,
+    pending: VecDeque<ImageKey>,
     shutdown: bool,
 }
 
 pub struct ImageCache {
+    ctx: egui::Context,
     queue: Arc<(Mutex<QueueState>, Condvar)>,
     rx: Receiver<LoadedImage>,
-    textures: HashMap<ImageKey, Option<egui::TextureHandle>>,
+    textures: HashMap<ImageKey, CacheEntry>,
     in_flight: HashSet<ImageKey>,
     order: VecDeque<ImageKey>,
     texture_bytes: usize,
@@ -60,6 +124,7 @@ impl ImageCache {
         }
 
         Self {
+            ctx,
             queue,
             rx,
             textures: HashMap::new(),
@@ -77,35 +142,119 @@ impl ImageCache {
                 break;
             };
             self.in_flight.remove(&done.key);
-            let handle = done.image.map(|img| {
-                let [w, h] = img.resolution();
-                self.texture_bytes += w * h * 4;
-                ctx.load_texture(format!("img:{:?}", done.key), img, egui::TextureOptions::LINEAR)
-            });
-            self.textures.insert(done.key.clone(), handle);
+            let entry = match done.image {
+                None => CacheEntry::Failed,
+                Some(DecodedImage::Static(img)) => {
+                    let bytes = color_image_bytes(&img);
+                    let texture = ctx.load_texture(
+                        format!("img:{:?}", done.key),
+                        img,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    CacheEntry::Static { texture, bytes }
+                }
+                Some(DecodedImage::Animated { frames, delays_ms }) => {
+                    let bytes: usize = frames.iter().map(|f| color_image_bytes(f)).sum();
+                    let cumulative_ms = build_cumulative_ms(&delays_ms);
+                    let total_ms = cumulative_ms
+                        .last()
+                        .copied()
+                        .unwrap_or(DEFAULT_FRAME_DELAY_MS)
+                        .max(MIN_FRAME_DELAY_MS);
+                    let first = Arc::clone(&frames[0]);
+                    let texture = ctx.load_texture(
+                        format!("anim:{:?}", done.key),
+                        egui::ImageData::Color(first),
+                        egui::TextureOptions::LINEAR,
+                    );
+                    CacheEntry::Animated(AnimatedEntry {
+                        texture,
+                        frames,
+                        cumulative_ms,
+                        total_ms,
+                        started_at: Instant::now(),
+                        current_frame: 0,
+                        bytes,
+                    })
+                }
+            };
+
+            self.texture_bytes += entry.bytes();
+            if let Some(prev) = self.textures.insert(done.key.clone(), entry) {
+                self.texture_bytes = self.texture_bytes.saturating_sub(prev.bytes());
+            }
             touch_lru(&mut self.order, &done.key);
 
             while self.order.len() > MAX_TEXTURES || self.texture_bytes > MAX_TEXTURE_BYTES {
                 if let Some(old) = self.order.pop_front() {
-                    if let Some(Some(tex)) = self.textures.remove(&old) {
-                        let [w, h] = tex.resolution();
-                        self.texture_bytes -= w * h * 4;
+                    if let Some(evicted) = self.textures.remove(&old) {
+                        self.texture_bytes = self.texture_bytes.saturating_sub(evicted.bytes());
                     }
                 }
             }
         }
     }
 
-    /// Returns a cached texture if already decoded, or schedules a background
-    /// fetch (`max_dim` caps the decoded thumbnail side length to keep RAM low).
+    /// Returns a cached texture if already decoded (advancing animation frames
+    /// for animated GIF/WebP/APNG), or schedules a background fetch.
     pub fn get(&mut self, url: &str, max_dim: u32) -> Option<&egui::TextureHandle> {
+        self.get_with_animate(url, max_dim, true)
+    }
+
+    /// Returns a softly blurred, tiny GPU texture suitable for an ambient
+    /// pillarbox backdrop behind portrait videos (decoded & blurred once on a
+    /// background worker thread; zero per-frame blur cost).
+    pub fn get_blurred(&mut self, url: &str) -> Option<&egui::TextureHandle> {
+        self.get_key(url, BLUR_DIM, true, false)
+    }
+
+    /// Like [`Self::get`], but lets callers pause frame advancement and repaint
+    /// scheduling for off-screen / preloaded items.
+    pub fn get_with_animate(
+        &mut self,
+        url: &str,
+        max_dim: u32,
+        animate: bool,
+    ) -> Option<&egui::TextureHandle> {
+        self.get_key(url, max_dim, false, animate)
+    }
+
+    fn get_key(
+        &mut self,
+        url: &str,
+        max_dim: u32,
+        blurred: bool,
+        animate: bool,
+    ) -> Option<&egui::TextureHandle> {
         if url.is_empty() {
             return None;
         }
-        let key = (url.to_owned(), max_dim.clamp(1, MAX_DIM));
+        let key = (url.to_owned(), max_dim.clamp(1, MAX_DIM), blurred);
         if self.textures.contains_key(&key) {
             touch_lru(&mut self.order, &key);
-            return self.textures.get(&key).and_then(Option::as_ref);
+            let ctx = &self.ctx;
+            return match self.textures.get_mut(&key) {
+                Some(CacheEntry::Static { texture, .. }) => Some(texture),
+                Some(CacheEntry::Animated(anim)) => {
+                    if animate && anim.frames.len() > 1 {
+                        let elapsed_ms = anim.started_at.elapsed().as_millis() as u64;
+                        let (frame_idx, remaining_ms) =
+                            animation_frame_at(&anim.cumulative_ms, anim.total_ms, elapsed_ms);
+                        if frame_idx != anim.current_frame {
+                            anim.texture.set(
+                                egui::ImageData::Color(Arc::clone(&anim.frames[frame_idx])),
+                                egui::TextureOptions::LINEAR,
+                            );
+                            anim.current_frame = frame_idx;
+                        }
+                        ctx.request_repaint_after(Duration::from_millis(
+                            remaining_ms.clamp(8, MAX_FRAME_DELAY_MS),
+                        ));
+                    }
+                    Some(&anim.texture)
+                }
+                Some(CacheEntry::Failed) | None => None,
+            };
         }
         if !self.in_flight.contains(&key) && self.in_flight.len() < MAX_PENDING {
             let (lock, cv) = &*self.queue;
@@ -118,6 +267,25 @@ impl ImageCache {
             }
         }
         None
+    }
+
+    /// Queries the decoded dimensions without scheduling a fetch or advancing
+    /// animation frames (useful for sizing scroll items before visibility check).
+    pub fn peek_resolution(&self, url: &str, max_dim: u32) -> Option<Vec2> {
+        if url.is_empty() {
+            return None;
+        }
+        let key = (url.to_owned(), max_dim.clamp(1, MAX_DIM), false);
+        self.textures.get(&key).and_then(CacheEntry::resolution_vec2)
+    }
+
+    /// Returns `true` if a previous fetch/decode for `(url, max_dim)` failed.
+    pub fn is_failed(&self, url: &str, max_dim: u32) -> bool {
+        if url.is_empty() {
+            return false;
+        }
+        let key = (url.to_owned(), max_dim.clamp(1, MAX_DIM), false);
+        matches!(self.textures.get(&key), Some(CacheEntry::Failed))
     }
 }
 
@@ -132,36 +300,45 @@ impl Drop for ImageCache {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use image::ImageEncoder;
+fn color_image_bytes(img: &egui::ColorImage) -> usize {
+    let [w, h] = img.resolution();
+    w * h * 4
+}
 
-    #[test]
-    fn lru_hit_moves_key_to_back_without_duplicates() {
-        let small = ("image".to_owned(), 96);
-        let large = ("image".to_owned(), 1280);
-        let mut order = VecDeque::new();
-        touch_lru(&mut order, &small);
-        touch_lru(&mut order, &large);
-        touch_lru(&mut order, &small);
-        assert_eq!(order.into_iter().collect::<Vec<_>>(), vec![large, small]);
+fn build_cumulative_ms(delays_ms: &[u64]) -> Vec<u64> {
+    let mut sum = 0u64;
+    let mut out = Vec::with_capacity(delays_ms.len());
+    for &d in delays_ms {
+        sum = sum.saturating_add(d.clamp(MIN_FRAME_DELAY_MS, MAX_FRAME_DELAY_MS));
+        out.push(sum);
     }
+    out
+}
 
-    #[test]
-    fn response_size_limit_is_enforced() {
-        assert_eq!(read_limited(&b"1234"[..], 4), Some(b"1234".to_vec()));
-        assert!(read_limited(&b"12345"[..], 4).is_none());
-        assert!(read_limited(&b"12345"[..], 0).is_none());
+fn animation_frame_at(cumulative_ms: &[u64], total_ms: u64, elapsed_ms: u64) -> (usize, u64) {
+    if cumulative_ms.is_empty() || total_ms == 0 {
+        return (0, DEFAULT_FRAME_DELAY_MS);
     }
+    let pos = elapsed_ms % total_ms;
+    let idx = cumulative_ms
+        .partition_point(|&end| end <= pos)
+        .min(cumulative_ms.len() - 1);
+    let end = cumulative_ms[idx];
+    let remaining = end.saturating_sub(pos).max(1);
+    (idx, remaining)
+}
 
-    #[test]
-    fn oversized_image_dimensions_are_rejected() {
-        let mut bytes = Vec::new();
-        image::codecs::png::PngEncoder::new(&mut bytes)
-            .write_image(&vec![0; 8193 * 4], 8193, 1, image::ExtendedColorType::Rgba8)
-            .unwrap();
-        assert!(decode_image(&bytes).is_none());
+fn normalize_frame_delay_ms(delay: image::Delay) -> u64 {
+    let (numer, denom) = delay.numer_denom_ms();
+    if denom == 0 {
+        return DEFAULT_FRAME_DELAY_MS;
+    }
+    let ms = (u64::from(numer) + u64::from(denom) / 2) / u64::from(denom);
+    // Match browser GIF/WebP timing: 0ms or 10ms delays default to 100ms.
+    if ms < MIN_FRAME_DELAY_MS {
+        DEFAULT_FRAME_DELAY_MS
+    } else {
+        ms.min(MAX_FRAME_DELAY_MS)
     }
 }
 
@@ -192,7 +369,7 @@ fn worker_loop(
 
     let (lock, cv) = &*queue;
     loop {
-        let (url, max_dim) = {
+        let (url, max_dim, blurred) = {
             let mut q = match lock.lock() {
                 Ok(q) => q,
                 Err(_) => return,
@@ -212,8 +389,14 @@ fn worker_loop(
             job
         };
 
-        let image = fetch_and_decode(&http, &url, max_dim);
-        if tx.send(LoadedImage { key: (url, max_dim), image }).is_err() {
+        let image = fetch_and_decode(&http, &url, max_dim, blurred);
+        if tx
+            .send(LoadedImage {
+                key: (url, max_dim, blurred),
+                image,
+            })
+            .is_err()
+        {
             return;
         }
         ctx.request_repaint();
@@ -224,7 +407,8 @@ fn fetch_and_decode(
     http: &reqwest::blocking::Client,
     url: &str,
     max_dim: u32,
-) -> Option<egui::ColorImage> {
+    blurred: bool,
+) -> Option<DecodedImage> {
     let resp = http
         .get(url)
         .header("Referer", "https://www.douyin.com/")
@@ -234,7 +418,213 @@ fn fetch_and_decode(
         return None;
     }
     let bytes = read_limited(resp, MAX_RESPONSE_BYTES)?;
-    let dyn_img = decode_image(&bytes)?;
+    if blurred {
+        decode_blurred_backdrop(&bytes, max_dim).map(DecodedImage::Static)
+    } else {
+        decode_bytes(&bytes, max_dim)
+    }
+}
+
+fn decode_blurred_backdrop(bytes: &[u8], max_dim: u32) -> Option<egui::ColorImage> {
+    let dyn_img = decode_image(bytes)?;
+    let (w, h) = (dyn_img.width(), dyn_img.height());
+    let resized = if w > max_dim || h > max_dim {
+        dyn_img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
+    } else {
+        dyn_img
+    };
+    let mut rgba = resized.to_rgba8();
+    let (rw, rh) = (rgba.width() as usize, rgba.height() as usize);
+    box_blur_rgba(rgba.as_mut(), rw, rh, BLUR_RADIUS, BLUR_PASSES);
+    Some(egui::ColorImage::from_rgba_unmultiplied([rw, rh], rgba.as_raw()))
+}
+
+/// Fast multi-pass separable box blur (3 passes approximate a smooth Gaussian
+/// blur) with clamp-to-edge boundaries so ambient backdrops stay evenly lit.
+fn box_blur_rgba(buf: &mut [u8], w: usize, h: usize, radius: usize, passes: usize) {
+    if w == 0 || h == 0 || radius == 0 || passes == 0 || buf.len() < w * h * 4 {
+        return;
+    }
+    let mut tmp = vec![0u8; w * h * 4];
+    let window = (radius * 2 + 1) as u32;
+
+    for _ in 0..passes {
+        // Horizontal pass: buf -> tmp
+        for y in 0..h {
+            let row = y * w;
+            let mut sum = [0u32; 4];
+            for dx in -(radius as isize)..=(radius as isize) {
+                let x = dx.clamp(0, (w - 1) as isize) as usize;
+                let idx = (row + x) * 4;
+                for c in 0..4 {
+                    sum[c] += u32::from(buf[idx + c]);
+                }
+            }
+            for x in 0..w {
+                let out = (row + x) * 4;
+                for c in 0..4 {
+                    tmp[out + c] = ((sum[c] + window / 2) / window) as u8;
+                }
+                let sub_x = (x as isize - radius as isize).clamp(0, (w - 1) as isize) as usize;
+                let add_x = (x as isize + radius as isize + 1).clamp(0, (w - 1) as isize) as usize;
+                let sub_idx = (row + sub_x) * 4;
+                let add_idx = (row + add_x) * 4;
+                for c in 0..4 {
+                    sum[c] = sum[c] + u32::from(buf[add_idx + c]) - u32::from(buf[sub_idx + c]);
+                }
+            }
+        }
+
+        // Vertical pass: tmp -> buf
+        for x in 0..w {
+            let mut sum = [0u32; 4];
+            for dy in -(radius as isize)..=(radius as isize) {
+                let y = dy.clamp(0, (h - 1) as isize) as usize;
+                let idx = (y * w + x) * 4;
+                for c in 0..4 {
+                    sum[c] += u32::from(tmp[idx + c]);
+                }
+            }
+            for y in 0..h {
+                let out = (y * w + x) * 4;
+                for c in 0..4 {
+                    buf[out + c] = ((sum[c] + window / 2) / window) as u8;
+                }
+                let sub_y = (y as isize - radius as isize).clamp(0, (h - 1) as isize) as usize;
+                let add_y = (y as isize + radius as isize + 1).clamp(0, (h - 1) as isize) as usize;
+                let sub_idx = (sub_y * w + x) * 4;
+                let add_idx = (add_y * w + x) * 4;
+                for c in 0..4 {
+                    sum[c] = sum[c] + u32::from(tmp[add_idx + c]) - u32::from(tmp[sub_idx + c]);
+                }
+            }
+        }
+    }
+}
+
+fn decode_bytes(bytes: &[u8], max_dim: u32) -> Option<DecodedImage> {
+    if let Some(anim) = try_decode_animated(bytes, max_dim) {
+        return Some(anim);
+    }
+    decode_static_image(bytes, max_dim).map(DecodedImage::Static)
+}
+
+fn try_decode_animated(bytes: &[u8], max_dim: u32) -> Option<DecodedImage> {
+    let format = image::guess_format(bytes).ok()?;
+    let anim_max_dim = max_dim.min(MAX_ANIM_DIM);
+
+    match format {
+        ImageFormat::Gif => {
+            let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).ok()?;
+            check_source_dimensions(decoder.dimensions())?;
+            decoder.set_limits(decode_limits()).ok()?;
+            collect_animation_frames(decoder, anim_max_dim)
+        }
+        ImageFormat::WebP => {
+            let decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).ok()?;
+            if !decoder.has_animation() {
+                return None;
+            }
+            check_source_dimensions(decoder.dimensions())?;
+            collect_animation_frames(decoder, anim_max_dim)
+        }
+        ImageFormat::Png => {
+            let mut decoder = image::codecs::png::PngDecoder::new(Cursor::new(bytes)).ok()?;
+            if !decoder.is_apng().unwrap_or(false) {
+                return None;
+            }
+            check_source_dimensions(decoder.dimensions())?;
+            decoder.set_limits(decode_limits()).ok()?;
+            let apng = decoder.apng().ok()?;
+            collect_animation_frames(apng, anim_max_dim)
+        }
+        _ => None,
+    }
+}
+
+fn check_source_dimensions((w, h): (u32, u32)) -> Option<()> {
+    if w == 0 || h == 0 || w > MAX_SOURCE_DIM || h > MAX_SOURCE_DIM {
+        return None;
+    }
+    let frame_bytes = u64::from(w).checked_mul(u64::from(h))?.checked_mul(4)?;
+    (frame_bytes <= MAX_DECODE_BYTES).then_some(())
+}
+
+fn collect_animation_frames<'a, D: AnimationDecoder<'a>>(
+    decoder: D,
+    max_dim: u32,
+) -> Option<DecodedImage> {
+    let mut frames = Vec::new();
+    let mut delays_ms = Vec::new();
+
+    for item in decoder.into_frames().take(MAX_ANIM_DECODE_FRAMES) {
+        let Ok(frame) = item else {
+            // Keep already decoded frames if a network GIF is truncated at the tail.
+            break;
+        };
+        let delay = normalize_frame_delay_ms(frame.delay());
+        let rgba = frame.into_buffer();
+        let (w, h) = (rgba.width(), rgba.height());
+        if w == 0 || h == 0 || w > MAX_SOURCE_DIM || h > MAX_SOURCE_DIM {
+            continue;
+        }
+        let resized = if w > max_dim || h > max_dim {
+            image::DynamicImage::ImageRgba8(rgba)
+                .resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
+                .into_rgba8()
+        } else {
+            rgba
+        };
+        let size = [resized.width() as usize, resized.height() as usize];
+        frames.push(Arc::new(egui::ColorImage::from_rgba_unmultiplied(
+            size,
+            resized.as_raw(),
+        )));
+        delays_ms.push(delay);
+    }
+
+    if frames.len() < 2 {
+        return None;
+    }
+
+    compact_animation_frames(&mut frames, &mut delays_ms, MAX_ANIM_FRAMES, MAX_ANIM_IMAGE_BYTES);
+    if frames.len() < 2 {
+        return None;
+    }
+
+    Some(DecodedImage::Animated { frames, delays_ms })
+}
+
+fn compact_animation_frames(
+    frames: &mut Vec<Arc<egui::ColorImage>>,
+    delays_ms: &mut Vec<u64>,
+    max_frames: usize,
+    max_bytes: usize,
+) {
+    loop {
+        let total_bytes: usize = frames.iter().map(|f| color_image_bytes(f)).sum();
+        if (frames.len() <= max_frames && total_bytes <= max_bytes) || frames.len() <= 2 {
+            break;
+        }
+        let mut next_frames = Vec::with_capacity(frames.len().div_ceil(2));
+        let mut next_delays = Vec::with_capacity(delays_ms.len().div_ceil(2));
+        let mut i = 0;
+        while i < frames.len() {
+            next_frames.push(Arc::clone(&frames[i]));
+            let mut delay = delays_ms[i];
+            if i + 1 < delays_ms.len() {
+                delay = delay.saturating_add(delays_ms[i + 1]).min(MAX_FRAME_DELAY_MS);
+            }
+            next_delays.push(delay);
+            i += 2;
+        }
+        *frames = next_frames;
+        *delays_ms = next_delays;
+    }
+}
+
+fn decode_static_image(bytes: &[u8], max_dim: u32) -> Option<egui::ColorImage> {
+    let dyn_img = decode_image(bytes)?;
     let (w, h) = (dyn_img.width(), dyn_img.height());
     let resized = if w > max_dim || h > max_dim {
         dyn_img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
@@ -252,13 +642,19 @@ fn read_limited(reader: impl Read, limit: u64) -> Option<Vec<u8>> {
     (bytes.len() as u64 <= limit).then_some(bytes)
 }
 
-fn decode_image(bytes: &[u8]) -> Option<image::DynamicImage> {
-    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
+fn decode_limits() -> image::Limits {
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
+    limits.max_image_width = Some(MAX_SOURCE_DIM);
+    limits.max_image_height = Some(MAX_SOURCE_DIM);
     limits.max_alloc = Some(MAX_DECODE_BYTES);
-    reader.limits(limits);
+    limits
+}
+
+fn decode_image(bytes: &[u8]) -> Option<image::DynamicImage> {
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    reader.limits(decode_limits());
     reader.decode().ok()
 }
 
@@ -296,6 +692,28 @@ pub fn paint_cover_image(
     ));
 }
 
+/// Paints a slightly overscaled aspect-fill blurred backdrop (similar to
+/// Douyin web's `filter: blur(...) transform: scale(1.12)`) so edges remain
+/// uniformly colored without letterbox bars bleeding into the corners.
+pub fn paint_ambient_backdrop(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: CornerRadius,
+    tex: &egui::TextureHandle,
+    tint: Color32,
+) {
+    let base = cover_uv(tex.resolution_vec2(), rect.size());
+    let inset_x = base.width() * 0.06;
+    let inset_y = base.height() * 0.06;
+    let uv = Rect::from_min_max(
+        Pos2::new(base.left() + inset_x, base.top() + inset_y),
+        Pos2::new(base.right() - inset_x, base.bottom() - inset_y),
+    );
+    painter.add(Shape::Rect(
+        egui::epaint::RectShape::filled(rect, radius, tint).with_texture(tex.id(), uv),
+    ));
+}
+
 /// Paints a texture aspect-contained inside `rect` without cropping (ideal for
 /// stickers, emojis, and full-image lightbox previews).
 pub fn paint_contain_image(
@@ -317,4 +735,155 @@ pub fn paint_contain_image(
     painter.add(Shape::Rect(
         egui::epaint::RectShape::filled(dst, radius, tint).with_texture(tex.id(), uv),
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::ImageEncoder;
+
+    #[test]
+    fn lru_hit_moves_key_to_back_without_duplicates() {
+        let small = ("image".to_owned(), 96, false);
+        let large = ("image".to_owned(), 1280, false);
+        let mut order = VecDeque::new();
+        touch_lru(&mut order, &small);
+        touch_lru(&mut order, &large);
+        touch_lru(&mut order, &small);
+        assert_eq!(order.into_iter().collect::<Vec<_>>(), vec![large, small]);
+    }
+
+    #[test]
+    fn response_size_limit_is_enforced() {
+        assert_eq!(read_limited(&b"1234"[..], 4), Some(b"1234".to_vec()));
+        assert!(read_limited(&b"12345"[..], 4).is_none());
+        assert!(read_limited(&b"12345"[..], 0).is_none());
+    }
+
+    #[test]
+    fn oversized_image_dimensions_are_rejected() {
+        let mut bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bytes)
+            .write_image(&vec![0; 8193 * 4], 8193, 1, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        assert!(decode_image(&bytes).is_none());
+    }
+
+    #[test]
+    fn animated_gif_decodes_multiple_frames_and_delays() {
+        let mut bytes = Vec::new();
+        {
+            let mut enc = image::codecs::gif::GifEncoder::new(&mut bytes);
+            let f1 = image::Frame::from_parts(
+                image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255])),
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(80, 1),
+            );
+            let f2 = image::Frame::from_parts(
+                image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 255, 0, 255])),
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(120, 1),
+            );
+            enc.encode_frames([f1, f2]).unwrap();
+        }
+
+        let decoded = decode_bytes(&bytes, 240).expect("should decode gif");
+        match decoded {
+            DecodedImage::Animated { frames, delays_ms } => {
+                assert_eq!(frames.len(), 2);
+                assert_eq!(delays_ms, vec![80, 120]);
+                assert_eq!(frames[0].pixels()[0], Color32::from_rgb(255, 0, 0));
+                assert_eq!(frames[1].pixels()[0], Color32::from_rgb(0, 255, 0));
+            }
+            DecodedImage::Static(_) => panic!("expected animated gif"),
+        }
+    }
+
+    #[test]
+    fn single_frame_gif_falls_back_to_static() {
+        let mut bytes = Vec::new();
+        {
+            let mut enc = image::codecs::gif::GifEncoder::new(&mut bytes);
+            let f1 = image::Frame::from_parts(
+                image::RgbaImage::from_pixel(4, 4, image::Rgba([10, 20, 30, 255])),
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(100, 1),
+            );
+            enc.encode_frames([f1]).unwrap();
+        }
+
+        let decoded = decode_bytes(&bytes, 240).expect("should decode static gif");
+        assert!(matches!(decoded, DecodedImage::Static(_)));
+    }
+
+    #[test]
+    fn frame_timeline_wraps_and_reports_remaining_delay() {
+        let cum = build_cumulative_ms(&[100, 150, 50]);
+        assert_eq!(cum, vec![100, 250, 300]);
+        assert_eq!(animation_frame_at(&cum, 300, 0), (0, 100));
+        assert_eq!(animation_frame_at(&cum, 300, 99), (0, 1));
+        assert_eq!(animation_frame_at(&cum, 300, 100), (1, 150));
+        assert_eq!(animation_frame_at(&cum, 300, 250), (2, 50));
+        assert_eq!(animation_frame_at(&cum, 300, 310), (0, 90));
+    }
+
+    #[test]
+    fn frame_delay_normalization_clamps_tiny_and_huge_values() {
+        assert_eq!(
+            normalize_frame_delay_ms(image::Delay::from_numer_denom_ms(0, 1)),
+            DEFAULT_FRAME_DELAY_MS
+        );
+        assert_eq!(
+            normalize_frame_delay_ms(image::Delay::from_numer_denom_ms(10, 1)),
+            DEFAULT_FRAME_DELAY_MS
+        );
+        assert_eq!(
+            normalize_frame_delay_ms(image::Delay::from_numer_denom_ms(40, 1)),
+            40
+        );
+        assert_eq!(
+            normalize_frame_delay_ms(image::Delay::from_numer_denom_ms(99999, 1)),
+            MAX_FRAME_DELAY_MS
+        );
+    }
+
+    #[test]
+    fn compact_animation_preserves_total_duration() {
+        let img = Arc::new(egui::ColorImage::new([4, 4], vec![Color32::WHITE; 16]));
+        let mut frames = vec![Arc::clone(&img); 10];
+        let mut delays = vec![50u64; 10];
+        compact_animation_frames(&mut frames, &mut delays, 5, MAX_ANIM_IMAGE_BYTES);
+        assert_eq!(frames.len(), 5);
+        assert_eq!(delays.iter().sum::<u64>(), 500);
+    }
+
+    #[test]
+    fn box_blur_preserves_flat_color_and_softens_sharp_edges() {
+        let mut flat = vec![0u8; 8 * 8 * 4];
+        for px in flat.chunks_exact_mut(4) {
+            px.copy_from_slice(&[80, 140, 200, 255]);
+        }
+        box_blur_rgba(&mut flat, 8, 8, 3, 3);
+        for px in flat.chunks_exact(4) {
+            assert_eq!(px, &[80, 140, 200, 255]);
+        }
+
+        // Left half black, right half white -> center column becomes smooth mid-gray.
+        let mut split = vec![0u8; 16 * 8 * 4];
+        for y in 0..8 {
+            for x in 0..16 {
+                let v = if x < 8 { 0 } else { 255 };
+                let idx = (y * 16 + x) * 4;
+                split[idx..idx + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        box_blur_rgba(&mut split, 16, 8, 3, 3);
+        let left_mid = split[(4 * 16 + 7) * 4];
+        let right_mid = split[(4 * 16 + 8) * 4];
+        assert!(left_mid > 60 && left_mid < 160, "left_mid={left_mid}");
+        assert!(right_mid > 95 && right_mid < 195, "right_mid={right_mid}");
+    }
 }
