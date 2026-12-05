@@ -47,7 +47,7 @@
 
 ## 下载与安装（Windows）
 
-前往 [Releases 页面](https://github.com/qq2291482528/simpleDouyin/releases) 下载：
+前往 [Releases 页面](https://github.com/ahfyfnrcl/simpleDouyin/releases) 下载：
 
 - **安装版（推荐）**：下载 `simpleDouyin-v*-windows-x86_64-setup.exe`，双击即可自动解压 `simpleDouyin.exe`、`libmpv-2.dll` 与 ANGLE D3D11 运行库到 `%LocalAppData%\Programs\simpleDouyin`（免管理员权限），并自动创建**桌面快捷方式**和**开始菜单快捷方式**，支持系统应用列表干净卸载。
 - **便携版**：下载 `simpleDouyin-v*-windows-x86_64.zip`，解压后直接双击 `simpleDouyin.exe` 运行（免安装、无黑框启动）。
