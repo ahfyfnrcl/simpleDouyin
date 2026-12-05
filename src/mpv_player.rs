@@ -1188,9 +1188,9 @@ fn run_worker(
         let c_active_max = prop("20MiB");
         let c_active_back = prop("8MiB");
         let c_active_ahead = prop("10");
-        let c_standby_max = prop("12MiB");
+        let c_standby_max = prop("16MiB");
         let c_standby_back = prop("2MiB");
-        let c_standby_ahead = prop("5");
+        let c_standby_ahead = prop("8");
         let c_yes = prop("yes");
         let c_no = prop("no");
         let c_inf = prop("inf");
@@ -1225,7 +1225,7 @@ fn run_worker(
                 }
             } else {
                 let dyn_af =
-                    CString::new("lavfi=[dynaudnorm=f=150:g=15:p=0.90:m=5.0:r=0.5]").unwrap();
+                    CString::new("lavfi=[dynaudnorm=f=100:g=5:p=0.90:m=5.0:r=0.5]").unwrap();
                 let rc = sys::mpv_set_property_string(handle, c_af.as_ptr(), dyn_af.as_ptr());
                 if rc < 0 {
                     let _ = sys::mpv_set_property_string(handle, c_af.as_ptr(), c_empty.as_ptr());
