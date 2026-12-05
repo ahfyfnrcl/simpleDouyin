@@ -412,7 +412,9 @@ struct VideoListState {
 impl VideoListState {
     fn clear(&mut self) {
         self.items.clear();
+        self.items.shrink_to_fit();
         self.seen_ids.clear();
+        self.seen_ids.shrink_to_fit();
         self.cursor = 0;
         self.has_more = false;
         self.loaded_once = false;
@@ -437,12 +439,27 @@ enum PendingLoginAction {
 }
 
 const ALBUM_SLIDE_INTERVAL: Duration = Duration::from_millis(3500);
+const ALBUM_LIVE_MAX_INTERVAL: Duration = Duration::from_millis(10_000);
+
+fn album_photo_dwell(photo: &douyin::AlbumPhoto) -> Duration {
+    if photo.is_live() && photo.live_duration_ms > 0 {
+        Duration::from_millis(photo.live_duration_ms)
+            .clamp(ALBUM_SLIDE_INTERVAL, ALBUM_LIVE_MAX_INTERVAL)
+    } else {
+        ALBUM_SLIDE_INTERVAL
+    }
+}
 
 struct AlbumPlayState {
     aweme_id: String,
     index: usize,
     paused: bool,
     last_advance: Instant,
+    /// Non-zero while `self.standby` is playing the current 实况 (Live Photo) clip.
+    live_seq: u64,
+    live_url: String,
+    live_paused: bool,
+    live_muted: bool,
 }
 
 impl Default for AlbumPlayState {
@@ -452,6 +469,10 @@ impl Default for AlbumPlayState {
             index: 0,
             paused: false,
             last_advance: Instant::now(),
+            live_seq: 0,
+            live_url: String::new(),
+            live_paused: false,
+            live_muted: true,
         }
     }
 }
@@ -820,6 +841,94 @@ impl PlayerApp {
         }
     }
 
+    fn is_live_photo_active(&self) -> bool {
+        if self.mode.is_grid() || self.listen_mode {
+            return false;
+        }
+        let Some(album) = self.current().and_then(|it| it.album.as_ref()) else {
+            return false;
+        };
+        album
+            .photos
+            .get(self.album_play.index.min(album.photos.len().saturating_sub(1)))
+            .is_some_and(douyin::AlbumPhoto::is_live)
+    }
+
+    /// Keeps `self.standby` synced to the active 实况 (Live Photo) clip while an
+    /// album is showing a live photo, without spawning a third mpv instance.
+    fn sync_album_live_clip(&mut self) {
+        let desired = if self.mode.is_grid() || self.listen_mode {
+            None
+        } else {
+            self.current().and_then(|it| {
+                let alb = it.album.as_ref()?;
+                let ph = alb
+                    .photos
+                    .get(self.album_play.index.min(alb.photos.len().saturating_sub(1)))?;
+                ph.is_live()
+                    .then(|| (it.id.clone(), ph.live_video_url.clone(), !alb.music_url.is_empty()))
+            })
+        };
+
+        if let Some((item_id, live_url, has_music)) = desired {
+            let clip_muted = self.muted || has_music;
+            if self.album_play.live_url != live_url || self.standby.current_url() != live_url {
+                // If `self.standby` already pre-warmed this exact Live Photo clip,
+                // promote it in-place for instant playback instead of reopening.
+                let seq = if self.standby.current_url() == live_url {
+                    let s = self.standby.activate(
+                        clip_muted,
+                        self.volume,
+                        1.0,
+                        true,
+                        false,
+                        None,
+                    );
+                    if self.album_play.paused {
+                        self.standby.set_paused(true);
+                    }
+                    s
+                } else {
+                    // Never attach dynaudnorm (`loudness_norm=true, meta=None`) to short
+                    // Live Photo clips: its 15-frame Gaussian lookahead stalls start by ~2s.
+                    self.standby.load_at(
+                        &item_id,
+                        &live_url,
+                        0.0,
+                        self.album_play.paused,
+                        clip_muted,
+                        self.volume,
+                        1.0,
+                        true,
+                        false,
+                        None,
+                    )
+                };
+                self.album_play.live_seq = seq;
+                self.album_play.live_url = live_url;
+                self.album_play.live_paused = self.album_play.paused;
+                self.album_play.live_muted = clip_muted;
+            } else {
+                if self.album_play.live_paused != self.album_play.paused {
+                    self.standby.set_paused(self.album_play.paused);
+                    self.album_play.live_paused = self.album_play.paused;
+                }
+                if self.album_play.live_muted != clip_muted {
+                    self.standby.set_muted(clip_muted);
+                    self.album_play.live_muted = clip_muted;
+                }
+            }
+        } else if !self.album_play.live_url.is_empty() {
+            if self.standby.current_url() == self.album_play.live_url {
+                self.standby.stop();
+            }
+            self.album_play.live_seq = 0;
+            self.album_play.live_url.clear();
+            self.album_play.live_paused = false;
+            self.album_play.live_muted = true;
+        }
+    }
+
     fn toggle_playback(&mut self) {
         if let Some(item) = self.current().cloned() {
             if item.is_album() {
@@ -832,6 +941,7 @@ impl PlayerApp {
                 {
                     self.player.set_paused(self.album_play.paused);
                 }
+                self.sync_album_live_clip();
                 return;
             }
         }
@@ -856,19 +966,30 @@ impl PlayerApp {
         };
         self.album_play.index = next;
         self.album_play.last_advance = Instant::now();
+        self.sync_album_live_clip();
     }
 
     fn load_video_item(&mut self, item: &douyin::FeedItem, slide_dir: f32) {
         self.eof_handled_seq = 0;
+        let prev_live_url = std::mem::take(&mut self.album_play.live_url);
+        if !prev_live_url.is_empty() && self.standby.current_url() == prev_live_url {
+            self.standby.stop();
+        }
         self.album_play = AlbumPlayState {
             aweme_id: item.id.clone(),
             index: 0,
             paused: false,
             last_advance: Instant::now(),
+            live_seq: 0,
+            live_url: String::new(),
+            live_paused: false,
+            live_muted: true,
         };
 
         if let Some(album) = &item.album {
             self.slide = None;
+            self.player.release_snapshot();
+            self.standby.release_snapshot();
             if let Some(first) = album.photos.first() {
                 if first.width > 0 && first.height > 0 {
                     self.aspect = first.width as f32 / first.height as f32;
@@ -887,12 +1008,13 @@ impl PlayerApp {
                     self.volume,
                     1.0,
                     true,
-                    self.settings.loudness_norm,
+                    self.settings.loudness_norm && item.loudness.is_some(),
                     item.loudness,
                 );
             } else {
                 self.player.stop();
             }
+            self.sync_album_live_clip();
             self.danmaku_overlay.reset_for_video(&item.id, 0);
             if self.comments.open && self.drawer_tab == DrawerTab::Comments {
                 self.load_comments_for(item, true);
@@ -940,6 +1062,8 @@ impl PlayerApp {
             });
         } else {
             self.slide = None;
+            self.player.release_snapshot();
+            self.standby.release_snapshot();
         }
 
         if hit_standby {
@@ -1098,7 +1222,9 @@ impl PlayerApp {
             self.mix_state.name = mix.name;
             self.mix_state.updated = mix.updated;
             self.mix_state.items.clear();
+            self.mix_state.items.shrink_to_fit();
             self.mix_state.seen_ids.clear();
+            self.mix_state.seen_ids.shrink_to_fit();
             self.mix_state.cursor = 0;
             self.mix_state.has_more = false;
             self.mix_state.error = None;
@@ -1145,7 +1271,9 @@ impl PlayerApp {
                 if let Some(item) = self.direct_video.clone() {
                     self.mode = ViewMode::DirectPlayer;
                     self.load_video_item(&item, 0.0);
-                    self.standby.stop();
+                    if !self.is_live_photo_active() {
+                        self.standby.stop();
+                    }
                 } else {
                     self.return_to_feed();
                 }
@@ -1167,7 +1295,9 @@ impl PlayerApp {
         self.direct_video = Some(item.clone());
         self.mode = ViewMode::DirectPlayer;
         self.load_video_item(&item, 0.0);
-        self.standby.stop();
+        if !self.is_live_photo_active() {
+            self.standby.stop();
+        }
     }
 
     fn return_from_direct(&mut self) {
@@ -1311,17 +1441,27 @@ impl PlayerApp {
         match next_item {
             Some(next) => {
                 if next.is_album() {
-                    if !self.standby.current_url().is_empty() {
-                        self.standby.stop();
-                    }
                     if let Some(first) = next.album.as_ref().and_then(|a| a.photos.first()) {
                         let _ = self.images.get(&first.url, 1280);
                         let _ = self.images.get_blurred(&first.url);
+                        if !self.is_live_photo_active() {
+                            if first.is_live() {
+                                if self.standby.current_url() != first.live_video_url {
+                                    self.standby.prewarm(&next.id, &first.live_video_url);
+                                }
+                            } else if !self.standby.current_url().is_empty() {
+                                self.standby.stop();
+                            }
+                        }
+                    } else if !self.is_live_photo_active() && !self.standby.current_url().is_empty() {
+                        self.standby.stop();
                     }
                 } else {
-                    let (next_url, _) = next.resolve_url(&self.quality_pref);
-                    if self.standby.current_url() != next_url {
-                        self.standby.prewarm(&next.id, next_url);
+                    if !self.is_live_photo_active() {
+                        let (next_url, _) = next.resolve_url(&self.quality_pref);
+                        if self.standby.current_url() != next_url {
+                            self.standby.prewarm(&next.id, next_url);
+                        }
                     }
                     if !next.cover.is_empty()
                         && (next.height == 0 || (next.width as f32 / next.height as f32) < 1.35)
@@ -1331,7 +1471,7 @@ impl PlayerApp {
                 }
             }
             None => {
-                if !self.standby.current_url().is_empty() {
+                if !self.is_live_photo_active() && !self.standby.current_url().is_empty() {
                     self.standby.stop();
                 }
             }
@@ -1343,6 +1483,9 @@ impl PlayerApp {
         let resume = self.prewarm_policy.update(
             Instant::now(), status.paused, minimized, self.mode.is_grid(),
         );
+        if self.is_live_photo_active() {
+            return;
+        }
         if self.prewarm_policy.suspended {
             // The old player may still own the outgoing slide frame. Do not
             // stop/reuse its texture until that animation has finished.
@@ -1819,6 +1962,9 @@ impl PlayerApp {
         if reset {
             self.comments.aweme_id = item.id.clone();
             self.comments.items.clear();
+            if self.comments.items.capacity() > 64 {
+                self.comments.items.shrink_to_fit();
+            }
             self.comments.cursor = 0;
             self.comments.has_more = false;
             self.comments.total = item.comments;
@@ -3040,7 +3186,7 @@ impl PlayerApp {
                 Pos2::new(pill_rect.left() + 15.0, pill_rect.center().y),
                 Vec2::splat(22.0),
             );
-            if let Some(tex) = self.images.get(&me.avatar, 96) {
+            if let Some(tex) = self.images.get(&me.avatar, 128) {
                 image_cache::paint_cover_image(
                     &painter,
                     av_rect,
@@ -3528,7 +3674,7 @@ impl PlayerApp {
                     let av_c = av_rect.center();
                     let name = self.author_page.display_name().to_owned();
                     let avatar_url = self.author_page.display_avatar().to_owned();
-                    if let Some(tex) = self.images.get(&avatar_url, 180) {
+                    if let Some(tex) = self.images.get(&avatar_url, 128) {
                         image_cache::paint_cover_image(
                             ui.painter(),
                             av_rect,
@@ -3876,8 +4022,15 @@ impl PlayerApp {
                 let thumb_h = (card_w * 0.72).clamp(130.0, 190.0);
                 let card_h = thumb_h + 62.0;
                 let total_posts = tab_items_len;
+                let prefetch_clip = ui.clip_rect().expand(card_h + 80.0);
 
                 for row_start in (0..total_posts).step_by(cols) {
+                    let row_top = ui.cursor().top();
+                    if row_top + card_h < prefetch_clip.top() || row_top > prefetch_clip.bottom() {
+                        ui.allocate_space(Vec2::new(avail_w + 20.0, card_h));
+                        ui.add_space(gap);
+                        continue;
+                    }
                     ui.horizontal(|ui| {
                         ui.add_space(20.0);
                         ui.spacing_mut().item_spacing.x = gap;
@@ -3917,7 +4070,7 @@ impl PlayerApp {
                                 sw: 0,
                                 se: 0,
                             };
-                            let has_cover = if let Some(tex) = self.images.get(&post.cover, 480) {
+                            let has_cover = if let Some(tex) = self.images.get(&post.cover, 360) {
                                 image_cache::paint_cover_image(
                                     p,
                                     thumb_rect,
@@ -4007,7 +4160,11 @@ impl PlayerApp {
                                 p.text(
                                     badge_r.center(),
                                     Align2::CENTER_CENTER,
-                                    format!("图集 {}", alb.photos.len()),
+                                    format!(
+                                        "{} {}",
+                                        if alb.has_live_photo() { "实况" } else { "图集" },
+                                        alb.photos.len()
+                                    ),
                                     FontId::proportional(10.0),
                                     Color32::from_rgba_unmultiplied(255, 255, 255, 235),
                                 );
@@ -4428,8 +4585,15 @@ impl PlayerApp {
                 let card_w = (avail_w - gap * (cols as f32 - 1.0)) / cols as f32;
                 let thumb_h = (card_w * 0.72).clamp(130.0, 190.0);
                 let card_h = thumb_h + 76.0;
+                let prefetch_clip = ui.clip_rect().expand(card_h + 80.0);
 
                 for row_start in (0..total_items).step_by(cols) {
+                    let row_top = ui.cursor().top();
+                    if row_top + card_h < prefetch_clip.top() || row_top > prefetch_clip.bottom() {
+                        ui.allocate_space(Vec2::new(avail_w + 20.0, card_h));
+                        ui.add_space(gap);
+                        continue;
+                    }
                     ui.horizontal(|ui| {
                         ui.add_space(20.0);
                         ui.spacing_mut().item_spacing.x = gap;
@@ -4447,6 +4611,10 @@ impl PlayerApp {
                             let post_likes = post.likes;
                             let post_comments = post.comments;
                             let post_album_len = post.album.as_ref().map(|a| a.photos.len()).unwrap_or(0);
+                            let post_album_live = post
+                                .album
+                                .as_ref()
+                                .is_some_and(douyin::PhotoAlbum::has_live_photo);
 
                             let (card_rect, resp) = ui.allocate_exact_size(
                                 Vec2::new(card_w, card_h),
@@ -4474,7 +4642,7 @@ impl PlayerApp {
                                 sw: 0,
                                 se: 0,
                             };
-                            let has_cover = if let Some(tex) = self.images.get(&cover_url, 480) {
+                            let has_cover = if let Some(tex) = self.images.get(&cover_url, 360) {
                                 image_cache::paint_cover_image(
                                     p,
                                     thumb_rect,
@@ -4561,7 +4729,10 @@ impl PlayerApp {
                                 p.text(
                                     badge_r.center(),
                                     Align2::CENTER_CENTER,
-                                    format!("图集 {post_album_len}"),
+                                    format!(
+                                        "{} {post_album_len}",
+                                        if post_album_live { "实况" } else { "图集" }
+                                    ),
                                     FontId::proportional(10.0),
                                     Color32::from_rgba_unmultiplied(255, 255, 255, 235),
                                 );
@@ -5803,7 +5974,8 @@ impl PlayerApp {
                                             Pos2::new(row_rect.left() + 28.0, row_rect.center().y),
                                             Vec2::splat(38.0),
                                         );
-                                        if let Some(tex) = self.images.get(&u.avatar, 96) {
+                                        let av_near = ui.clip_rect().expand(160.0).intersects(av_rect);
+                                        if let Some(tex) = av_near.then(|| self.images.get(&u.avatar, 128)).flatten() {
                                             image_cache::paint_cover_image(
                                                 ui.painter(),
                                                 av_rect,
@@ -5986,7 +6158,8 @@ impl PlayerApp {
                                         } else {
                                             CornerRadius::same(7)
                                         };
-                                        if let Some(tex) = self.images.get(&h.image_url, 96) {
+                                        let thumb_near = ui.clip_rect().expand(160.0).intersects(thumb_rect);
+                                        if let Some(tex) = thumb_near.then(|| self.images.get(&h.image_url, 128)).flatten() {
                                             image_cache::paint_cover_image(
                                                 ui.painter(),
                                                 thumb_rect,
@@ -6249,6 +6422,8 @@ impl PlayerApp {
         };
         if slide_state.is_none() && self.slide.is_some() {
             self.slide = None;
+            self.player.release_snapshot();
+            self.standby.release_snapshot();
         }
 
         let incoming_offset_y = slide_state
@@ -6270,53 +6445,94 @@ impl PlayerApp {
                     index: 0,
                     paused: false,
                     last_advance: Instant::now(),
+                    live_seq: 0,
+                    live_url: String::new(),
+                    live_paused: false,
+                    live_muted: true,
                 };
             }
             let total = alb.photos.len();
             if total > 0 && self.album_play.index >= total {
                 self.album_play.index = 0;
             }
-            if !self.album_play.paused && total > 1 {
+            let dwell = alb
+                .photos
+                .get(self.album_play.index)
+                .map(album_photo_dwell)
+                .unwrap_or(ALBUM_SLIDE_INTERVAL);
+            if !self.album_play.paused && (total > 1 || self.auto_next) {
                 let elapsed = self.album_play.last_advance.elapsed();
-                if elapsed >= ALBUM_SLIDE_INTERVAL {
+                if elapsed >= dwell {
                     if self.album_play.index + 1 < total {
                         self.album_play.index += 1;
                         self.album_play.last_advance = Instant::now();
                     } else if self.auto_next {
                         self.album_play.last_advance = Instant::now();
                         album_auto_next = true;
-                    } else {
+                    } else if total > 1 {
                         self.album_play.index = 0;
                         self.album_play.last_advance = Instant::now();
                     }
                     ui.ctx().request_repaint();
                 } else {
                     ui.ctx().request_repaint_after(
-                        ALBUM_SLIDE_INTERVAL
+                        dwell
                             .saturating_sub(elapsed)
                             .min(Duration::from_millis(80)),
                     );
                 }
             }
         }
+        self.sync_album_live_clip();
+        let live_clip_seq = if is_album && !self.listen_mode {
+            self.album_play.live_seq
+        } else {
+            0
+        };
 
         if !self.listen_mode && !is_album {
             if let Some(cb) = self.player.paint_callback(stage) {
                 painter.add(cb);
             }
-            if self.slide.is_none() && self.standby.needs_standby_pre_render() {
+            if self.slide.is_none()
+                && (self.standby.needs_standby_pre_render() || self.standby.needs_gl_maintenance())
+            {
+                if let Some(cb) = self.standby.paint_callback(stage) {
+                    painter.add(cb);
+                }
+            }
+        } else {
+            if self.player.needs_gl_maintenance() {
+                if let Some(cb) = self.player.paint_callback(stage) {
+                    painter.add(cb);
+                }
+            }
+            if live_clip_seq != 0 {
+                if let Some(cb) = self.standby.paint_callback(stage) {
+                    painter.add(cb);
+                }
+            } else if self.slide.is_none() && self.standby.needs_gl_maintenance() {
                 if let Some(cb) = self.standby.paint_callback(stage) {
                     painter.add(cb);
                 }
             }
         }
 
+        let live_ready_aspect = if live_clip_seq != 0 {
+            self.standby.ready_aspect(live_clip_seq)
+        } else {
+            None
+        };
+        if live_clip_seq != 0 && live_ready_aspect.is_none() && !self.album_play.paused {
+            // Start the slide dwell timer once the Live Photo clip's first frame is ready.
+            self.album_play.last_advance = Instant::now();
+        }
         let ready_aspect = if is_album {
             None
         } else {
             self.player.ready_aspect(self.current_load_seq)
         };
-        if let Some(a) = ready_aspect {
+        if let Some(a) = ready_aspect.or(live_ready_aspect) {
             self.aspect = a;
         }
         let active_album_photo = current_album.as_ref().and_then(|(_, alb)| {
@@ -6324,7 +6540,9 @@ impl PlayerApp {
                 .get(self.album_play.index.min(alb.photos.len().saturating_sub(1)))
                 .cloned()
         });
-        let backdrop_aspect = if let Some(ref p) = active_album_photo {
+        let backdrop_aspect = if let Some(a) = live_ready_aspect {
+            a
+        } else if let Some(ref p) = active_album_photo {
             if p.width > 0 && p.height > 0 {
                 p.width as f32 / p.height as f32
             } else {
@@ -6426,32 +6644,43 @@ impl PlayerApp {
             let total = alb.photos.len();
             let cur_idx = self.album_play.index.min(total.saturating_sub(1));
             if let Some(photo) = alb.photos.get(cur_idx) {
-                let show_url = if self.images.is_failed(&photo.url, 1280) {
-                    photo.fallback_url.as_str()
-                } else {
-                    photo.url.as_str()
-                };
-                if let Some(tex) = self.images.get(show_url, 1280) {
-                    image_cache::paint_contain_image(
-                        &painter,
-                        in_rect,
-                        CornerRadius::ZERO,
-                        tex,
+                let live_tex_id = live_ready_aspect.and_then(|_| self.standby.texture_id());
+                if let (Some(live_aspect), Some(tex_id)) = (live_ready_aspect, live_tex_id) {
+                    let placed = fit_contain(in_rect, live_aspect);
+                    painter.image(
+                        tex_id,
+                        placed,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                         Color32::WHITE,
                     );
                 } else {
-                    let msg = if self.images.is_failed(show_url, 1280) {
-                        "图集图片加载失败".to_owned()
+                    let show_url = if self.images.is_failed(&photo.url, 1280) {
+                        photo.fallback_url.as_str()
                     } else {
-                        format!("正在载入图集第 {} / {} 张…", cur_idx + 1, total)
+                        photo.url.as_str()
                     };
-                    painter.text(
-                        in_rect.center(),
-                        Align2::CENTER_CENTER,
-                        msg,
-                        FontId::proportional(14.0),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 170),
-                    );
+                    if let Some(tex) = self.images.get(show_url, 1280) {
+                        image_cache::paint_contain_image(
+                            &painter,
+                            in_rect,
+                            CornerRadius::ZERO,
+                            tex,
+                            Color32::WHITE,
+                        );
+                    } else {
+                        let msg = if self.images.is_failed(show_url, 1280) {
+                            "图集图片加载失败".to_owned()
+                        } else {
+                            format!("正在载入图集第 {} / {} 张…", cur_idx + 1, total)
+                        };
+                        painter.text(
+                            in_rect.center(),
+                            Align2::CENTER_CENTER,
+                            msg,
+                            FontId::proportional(14.0),
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 170),
+                        );
+                    }
                 }
                 // Preload the next photo in the album for instant transitions
                 if total > 1 {
@@ -6602,7 +6831,6 @@ impl PlayerApp {
         if let Some((_, ref alb)) = current_album {
             let total = alb.photos.len();
             if total > 1 && !self.listen_mode {
-                let cur_idx = self.album_play.index.min(total - 1);
                 let left_pad = if !edge_to_edge && ui.max_rect().width() >= 580.0 {
                     DOCK_W + 26.0
                 } else {
@@ -6668,43 +6896,75 @@ impl PlayerApp {
                     overlay_clicked = true;
                     self.step_album_photo(1);
                 }
+            }
 
-                // Counter badge top-right (avoiding page-fullscreen window controls)
-                let badge_y = if show_page_win_controls {
-                    stage.top() + 50.0
-                } else {
-                    stage.top() + 14.0
-                };
-                let badge_txt = format!("图集 {} / {}", cur_idx + 1, total);
-                let g = painter.layout_no_wrap(
-                    badge_txt,
-                    FontId::proportional(11.5),
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 235),
-                );
-                let bw = g.size().x + 18.0;
-                let badge_rect = Rect::from_min_size(
-                    Pos2::new(stage.right() - bw - 16.0, badge_y),
-                    Vec2::new(bw, 24.0),
-                );
-                painter.rect_filled(
-                    badge_rect,
-                    CornerRadius::same(12),
-                    Color32::from_black_alpha(125),
-                );
-                painter.rect_stroke(
-                    badge_rect,
-                    CornerRadius::same(12),
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 26)),
-                    egui::StrokeKind::Inside,
-                );
-                painter.galley(
-                    Pos2::new(
-                        badge_rect.center().x - g.size().x * 0.5,
-                        badge_rect.center().y - g.size().y * 0.5,
-                    ),
-                    g,
-                    Color32::WHITE,
-                );
+            if !self.listen_mode && total > 0 {
+                let cur_idx = self.album_play.index.min(total - 1);
+                let cur_is_live = alb
+                    .photos
+                    .get(cur_idx)
+                    .is_some_and(douyin::AlbumPhoto::is_live);
+                if total > 1 || cur_is_live {
+                    // Counter / 实况 badge top-right (avoiding page-fullscreen window controls)
+                    let badge_y = if show_page_win_controls {
+                        stage.top() + 50.0
+                    } else {
+                        stage.top() + 14.0
+                    };
+                    let badge_txt = if cur_is_live {
+                        if total > 1 {
+                            format!("实况  {} / {}", cur_idx + 1, total)
+                        } else {
+                            "实况".to_owned()
+                        }
+                    } else {
+                        format!("图集 {} / {}", cur_idx + 1, total)
+                    };
+                    let g = painter.layout_no_wrap(
+                        badge_txt,
+                        FontId::proportional(11.5),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 238),
+                    );
+                    let icon_pad = if cur_is_live { 16.0 } else { 0.0 };
+                    let bw = g.size().x + 18.0 + icon_pad;
+                    let badge_rect = Rect::from_min_size(
+                        Pos2::new(stage.right() - bw - 16.0, badge_y),
+                        Vec2::new(bw, 24.0),
+                    );
+                    painter.rect_filled(
+                        badge_rect,
+                        CornerRadius::same(12),
+                        Color32::from_black_alpha(125),
+                    );
+                    painter.rect_stroke(
+                        badge_rect,
+                        CornerRadius::same(12),
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 26)),
+                        egui::StrokeKind::Inside,
+                    );
+                    if cur_is_live {
+                        let ic = Pos2::new(badge_rect.left() + 14.0, badge_rect.center().y);
+                        painter.circle_stroke(
+                            ic,
+                            5.2,
+                            Stroke::new(1.1, Color32::from_rgba_unmultiplied(255, 255, 255, 215)),
+                        );
+                        painter.circle_stroke(
+                            ic,
+                            2.5,
+                            Stroke::new(1.1, Color32::from_rgba_unmultiplied(255, 255, 255, 235)),
+                        );
+                        painter.circle_filled(ic, 1.0, Color32::WHITE);
+                    }
+                    painter.galley(
+                        Pos2::new(
+                            badge_rect.left() + 9.0 + icon_pad,
+                            badge_rect.center().y - g.size().y * 0.5,
+                        ),
+                        g,
+                        Color32::WHITE,
+                    );
+                }
             }
         }
         if show_overlays {
@@ -7336,7 +7596,7 @@ impl PlayerApp {
             Color32::from_black_alpha(95),
         );
         let av_draw_rect = Rect::from_center_size(avatar_c, Vec2::splat(draw_r * 2.0));
-        if let Some(tex) = self.images.get(&item.avatar, 160) {
+        if let Some(tex) = self.images.get(&item.avatar, 128) {
             image_cache::paint_cover_image(
                 painter,
                 av_draw_rect,
@@ -7603,7 +7863,8 @@ impl PlayerApp {
                             if has_profile { Sense::click() } else { Sense::hover() },
                         );
                         let av_c = av_rect.center();
-                        if let Some(tex) = self.images.get(&cm.avatar, 96) {
+                        let av_near = ui.clip_rect().expand(220.0).intersects(av_rect);
+                        if let Some(tex) = av_near.then(|| self.images.get(&cm.avatar, 128)).flatten() {
                             image_cache::paint_cover_image(
                                 ui.painter(),
                                 av_rect,
@@ -8059,7 +8320,8 @@ impl PlayerApp {
                             Pos2::new(row_rect.left() + 6.0, row_rect.top() + 7.0),
                             Vec2::new(78.0, 52.0),
                         );
-                        if let Some(tex) = self.images.get(&ep_cover, 240) {
+                        let thumb_near = ui.clip_rect().expand(220.0).intersects(thumb_rect);
+                        if let Some(tex) = thumb_near.then(|| self.images.get(&ep_cover, 240)).flatten() {
                             image_cache::paint_cover_image(
                                 p,
                                 thumb_rect,
@@ -8206,12 +8468,16 @@ impl PlayerApp {
         };
 
         let album_meta = self.current().and_then(|it| {
-            it.album
-                .as_ref()
-                .map(|a| (a.photos.len(), a.music_title.clone()))
+            let a = it.album.as_ref()?;
+            let cur_ph = a
+                .photos
+                .get(self.album_play.index.min(a.photos.len().saturating_sub(1)));
+            let is_live = cur_ph.is_some_and(douyin::AlbumPhoto::is_live);
+            let dwell = cur_ph.map(album_photo_dwell).unwrap_or(ALBUM_SLIDE_INTERVAL);
+            Some((a.photos.len(), a.music_title.clone(), is_live, dwell))
         });
 
-        if let Some((total_photos, _)) = &album_meta {
+        if let Some((total_photos, _, _, cur_dwell)) = &album_meta {
             let total = (*total_photos).max(1);
             let cur = self.album_play.index.min(total - 1);
             let hovered = prog_resp.hovered();
@@ -8224,6 +8490,7 @@ impl PlayerApp {
                     let picked = ((frac * total as f32).floor() as usize).min(total - 1);
                     self.album_play.index = picked;
                     self.album_play.last_advance = Instant::now();
+                    self.sync_album_live_clip();
                 }
             }
 
@@ -8233,11 +8500,11 @@ impl PlayerApp {
             let seg_w = ((prog_rect.width() - seg_gap * (total.saturating_sub(1) as f32))
                 / total as f32)
                 .max(4.0);
-            let cur_frac = if self.album_play.paused || total == 1 {
+            let cur_frac = if self.album_play.paused || (total == 1 && !self.auto_next) {
                 1.0
             } else {
                 (self.album_play.last_advance.elapsed().as_secs_f32()
-                    / ALBUM_SLIDE_INTERVAL.as_secs_f32())
+                    / cur_dwell.as_secs_f32().max(0.1))
                 .clamp(0.0, 1.0)
             };
 
@@ -8420,17 +8687,18 @@ impl PlayerApp {
             self.toggle_playback();
         }
 
-        let status_label = if let Some((total, ref music_title)) = album_meta {
+        let status_label = if let Some((total, ref music_title, is_live, _)) = album_meta {
             let cur = self.album_play.index.min(total.saturating_sub(1)) + 1;
+            let tag = if is_live { "实况" } else { "图集" };
             if music_title.is_empty() {
-                format!("图集 {cur} / {total}")
+                format!("{tag} {cur} / {total}")
             } else {
                 let short_music: String = if music_title.chars().count() > 12 {
                     format!("{}…", music_title.chars().take(12).collect::<String>())
                 } else {
                     music_title.clone()
                 };
-                format!("图集 {cur} / {total}  ·  ♪ {short_music}")
+                format!("{tag} {cur} / {total}  ·  ♪ {short_music}")
             }
         } else {
             let shown_secs = if self.dragging_progress && status.dur > 0.0 {
@@ -8859,6 +9127,9 @@ impl PlayerApp {
                                     self.muted = self.volume <= 0.5;
                                     self.player.set_muted(self.muted);
                                     self.player.set_volume(self.volume);
+                                    if self.album_play.live_seq != 0 {
+                                        self.standby.set_volume(self.volume);
+                                    }
                                 }
                             }
                             let frac = if self.muted {
@@ -8908,6 +9179,9 @@ impl PlayerApp {
                                 if self.volume < 1.0 && self.muted {
                                     self.volume = 50.0;
                                     self.player.set_volume(self.volume);
+                                    if self.album_play.live_seq != 0 {
+                                        self.standby.set_volume(self.volume);
+                                    }
                                 }
                                 self.muted = !self.muted;
                                 self.player.set_muted(self.muted);
@@ -9740,7 +10014,8 @@ impl eframe::App for PlayerApp {
         if animating {
             ctx.request_repaint();
         } else {
-            let idle = status.paused || self.mode.is_grid();
+            let live_playing = self.is_live_photo_active() && !self.album_play.paused;
+            let idle = (status.paused && !live_playing) || self.mode.is_grid();
             ctx.request_repaint_after(Duration::from_millis(if idle { 500 } else { 100 }));
         }
 
@@ -9777,11 +10052,34 @@ impl eframe::App for PlayerApp {
             Pos2::new(stage_right.max(stage_left + 120.0), full_rect.bottom() - bottom_margin),
         );
 
+        if self.mode.is_grid() && !self.album_play.live_url.is_empty() {
+            self.sync_album_live_clip();
+        }
         match self.mode {
             ViewMode::AuthorGrid => {
+                if self.player.needs_gl_maintenance() {
+                    if let Some(cb) = self.player.paint_callback(stage_rect) {
+                        ui.painter().add(cb);
+                    }
+                }
+                if self.slide.is_none() && self.standby.needs_gl_maintenance() {
+                    if let Some(cb) = self.standby.paint_callback(stage_rect) {
+                        ui.painter().add(cb);
+                    }
+                }
                 self.draw_author_grid(ui, stage_rect);
             }
             ViewMode::CollectionGrid(kind) => {
+                if self.player.needs_gl_maintenance() {
+                    if let Some(cb) = self.player.paint_callback(stage_rect) {
+                        ui.painter().add(cb);
+                    }
+                }
+                if self.slide.is_none() && self.standby.needs_gl_maintenance() {
+                    if let Some(cb) = self.standby.paint_callback(stage_rect) {
+                        ui.painter().add(cb);
+                    }
+                }
                 self.draw_collection_grid(ui, stage_rect, kind);
             }
             ViewMode::Feed

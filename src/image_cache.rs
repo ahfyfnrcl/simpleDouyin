@@ -14,21 +14,21 @@ use image::{AnimationDecoder, ImageDecoder, ImageFormat};
 
 use crate::douyin::UA;
 
-const WORKER_COUNT: usize = 4;
-const MAX_TEXTURES: usize = 384;
-const MAX_PENDING: usize = 96;
+const WORKER_COUNT: usize = 2;
+const MAX_TEXTURES: usize = 192;
+const MAX_PENDING: usize = 64;
 const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DECODE_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_TEXTURE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_TEXTURE_BYTES: usize = 56 * 1024 * 1024;
 const MAX_DIM: u32 = 1280;
 const MAX_SOURCE_DIM: u32 = 8192;
 
 /// Animated images cap per-frame side length, decoded frames, and RAM budget
 /// so comment GIFs / animated WebP stickers stay crisp without bloating RAM.
-const MAX_ANIM_DIM: u32 = 480;
+const MAX_ANIM_DIM: u32 = 320;
 const MAX_ANIM_DECODE_FRAMES: usize = 180;
-const MAX_ANIM_FRAMES: usize = 72;
-const MAX_ANIM_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ANIM_FRAMES: usize = 48;
+const MAX_ANIM_IMAGE_BYTES: usize = 6 * 1024 * 1024;
 const MIN_FRAME_DELAY_MS: u64 = 20;
 const DEFAULT_FRAME_DELAY_MS: u64 = 100;
 const MAX_FRAME_DELAY_MS: u64 = 5000;
@@ -114,7 +114,7 @@ impl ImageCache {
             }),
             Condvar::new(),
         ));
-        let (tx, rx) = sync_channel::<LoadedImage>(8);
+        let (tx, rx) = sync_channel::<LoadedImage>(3);
 
         for _ in 0..WORKER_COUNT {
             let q = Arc::clone(&queue);
@@ -154,7 +154,8 @@ impl ImageCache {
                     CacheEntry::Static { texture, bytes }
                 }
                 Some(DecodedImage::Animated { frames, delays_ms }) => {
-                    let bytes: usize = frames.iter().map(|f| color_image_bytes(f)).sum();
+                    let bytes: usize = frames.iter().map(|f| color_image_bytes(f)).sum::<usize>()
+                        + color_image_bytes(&frames[0]);
                     let cumulative_ms = build_cumulative_ms(&delays_ms);
                     let total_ms = cumulative_ms
                         .last()
@@ -555,7 +556,10 @@ fn collect_animation_frames<'a, D: AnimationDecoder<'a>>(
     max_dim: u32,
 ) -> Option<DecodedImage> {
     let mut frames = Vec::new();
-    let mut delays_ms = Vec::new();
+    let mut delays_ms: Vec<u64> = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut stride = 1usize;
+    let mut seen_frames = 0usize;
 
     for item in decoder.into_frames().take(MAX_ANIM_DECODE_FRAMES) {
         let Ok(frame) = item else {
@@ -563,6 +567,16 @@ fn collect_animation_frames<'a, D: AnimationDecoder<'a>>(
             break;
         };
         let delay = normalize_frame_delay_ms(frame.delay());
+        let idx = seen_frames;
+        seen_frames += 1;
+
+        if idx % stride != 0 {
+            if let Some(last_delay) = delays_ms.last_mut() {
+                *last_delay = last_delay.saturating_add(delay).min(MAX_FRAME_DELAY_MS);
+            }
+            continue;
+        }
+
         let rgba = frame.into_buffer();
         let (w, h) = (rgba.width(), rgba.height());
         if w == 0 || h == 0 || w > MAX_SOURCE_DIM || h > MAX_SOURCE_DIM {
@@ -576,25 +590,56 @@ fn collect_animation_frames<'a, D: AnimationDecoder<'a>>(
             rgba
         };
         let size = [resized.width() as usize, resized.height() as usize];
-        frames.push(Arc::new(egui::ColorImage::from_rgba_unmultiplied(
+        let img = Arc::new(egui::ColorImage::from_rgba_unmultiplied(
             size,
             resized.as_raw(),
-        )));
+        ));
+        total_bytes = total_bytes.saturating_add(color_image_bytes(&img));
+        frames.push(img);
         delays_ms.push(delay);
+
+        // Online streaming compaction: bound peak RAM during decoding instead
+        // of buffering all 180 decoded frames before compacting at the end.
+        while (frames.len() > MAX_ANIM_FRAMES || total_bytes > MAX_ANIM_IMAGE_BYTES)
+            && frames.len() > 2
+        {
+            compact_animation_once(&mut frames, &mut delays_ms);
+            stride = stride.saturating_mul(2);
+            total_bytes = frames.iter().map(|f| color_image_bytes(f)).sum();
+        }
     }
 
     if frames.len() < 2 {
         return None;
     }
 
-    compact_animation_frames(&mut frames, &mut delays_ms, MAX_ANIM_FRAMES, MAX_ANIM_IMAGE_BYTES);
-    if frames.len() < 2 {
-        return None;
-    }
+    frames.shrink_to_fit();
+    delays_ms.shrink_to_fit();
 
     Some(DecodedImage::Animated { frames, delays_ms })
 }
 
+fn compact_animation_once(
+    frames: &mut Vec<Arc<egui::ColorImage>>,
+    delays_ms: &mut Vec<u64>,
+) {
+    let mut next_frames = Vec::with_capacity(frames.len().div_ceil(2));
+    let mut next_delays = Vec::with_capacity(delays_ms.len().div_ceil(2));
+    let mut i = 0;
+    while i < frames.len() {
+        next_frames.push(Arc::clone(&frames[i]));
+        let mut delay = delays_ms[i];
+        if i + 1 < delays_ms.len() {
+            delay = delay.saturating_add(delays_ms[i + 1]).min(MAX_FRAME_DELAY_MS);
+        }
+        next_delays.push(delay);
+        i += 2;
+    }
+    *frames = next_frames;
+    *delays_ms = next_delays;
+}
+
+#[cfg(test)]
 fn compact_animation_frames(
     frames: &mut Vec<Arc<egui::ColorImage>>,
     delays_ms: &mut Vec<u64>,
@@ -606,20 +651,7 @@ fn compact_animation_frames(
         if (frames.len() <= max_frames && total_bytes <= max_bytes) || frames.len() <= 2 {
             break;
         }
-        let mut next_frames = Vec::with_capacity(frames.len().div_ceil(2));
-        let mut next_delays = Vec::with_capacity(delays_ms.len().div_ceil(2));
-        let mut i = 0;
-        while i < frames.len() {
-            next_frames.push(Arc::clone(&frames[i]));
-            let mut delay = delays_ms[i];
-            if i + 1 < delays_ms.len() {
-                delay = delay.saturating_add(delays_ms[i + 1]).min(MAX_FRAME_DELAY_MS);
-            }
-            next_delays.push(delay);
-            i += 2;
-        }
-        *frames = next_frames;
-        *delays_ms = next_delays;
+        compact_animation_once(frames, delays_ms);
     }
 }
 
@@ -858,6 +890,34 @@ mod tests {
         compact_animation_frames(&mut frames, &mut delays, 5, MAX_ANIM_IMAGE_BYTES);
         assert_eq!(frames.len(), 5);
         assert_eq!(delays.iter().sum::<u64>(), 500);
+    }
+
+    #[test]
+    fn streaming_animation_decode_bounds_frames_and_preserves_duration() {
+        let mut bytes = Vec::new();
+        {
+            let mut enc = image::codecs::gif::GifEncoder::new(&mut bytes);
+            let mut input_frames = Vec::with_capacity(100);
+            for i in 0..100u8 {
+                input_frames.push(image::Frame::from_parts(
+                    image::RgbaImage::from_pixel(4, 4, image::Rgba([i, 20, 30, 255])),
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(50, 1),
+                ));
+            }
+            enc.encode_frames(input_frames).unwrap();
+        }
+
+        let decoded = decode_bytes(&bytes, 240).expect("should decode long gif");
+        match decoded {
+            DecodedImage::Animated { frames, delays_ms } => {
+                assert!(frames.len() <= MAX_ANIM_FRAMES, "frames={}", frames.len());
+                assert!(frames.len() >= 20, "frames={}", frames.len());
+                assert_eq!(delays_ms.iter().sum::<u64>(), 5000);
+            }
+            DecodedImage::Static(_) => panic!("expected animated gif"),
+        }
     }
 
     #[test]
