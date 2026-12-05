@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v0.1.5)'
+        description: 'Release tag name (e.g. v0.1.6)'
         required: true
-        default: 'v0.1.5'
+        default: 'v0.1.6'
 
 permissions:
   contents: write
@@ -36,7 +36,7 @@ jobs:
           } else {
             $tag = "${{ github.ref_name }}".Trim()
           }
-          if (-not $tag) { $tag = "v0.1.5" }
+          if (-not $tag) { $tag = "v0.1.6" }
           Write-Output "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Host "Release tag: $tag"
 
