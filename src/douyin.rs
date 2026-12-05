@@ -2,7 +2,7 @@
 //! importing browser cookies to unlock full pagination, My Likes, and My Collects.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -200,14 +200,23 @@ struct JsonCookieEntry {
 fn session_path() -> PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
         if !appdata.trim().is_empty() {
+            return PathBuf::from(appdata).join("simpleDouyin").join("session.json");
+        }
+    }
+    PathBuf::from(".simpleDouyin-session.json")
+}
+
+fn legacy_session_path() -> PathBuf {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        if !appdata.trim().is_empty() {
             return PathBuf::from(appdata).join("douyin-egui").join("session.json");
         }
     }
     PathBuf::from(".douyin-egui-session.json")
 }
 
-fn load_saved_cookie() -> Option<String> {
-    let raw = std::fs::read_to_string(session_path()).ok()?;
+fn read_cookie_file(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
     let parsed: StoredSession = serde_json::from_str(&raw).ok()?;
     if parsed.cookie.trim().is_empty() {
         None
@@ -216,9 +225,8 @@ fn load_saved_cookie() -> Option<String> {
     }
 }
 
-fn save_session_cookie(cookie: &str) {
-    let path = session_path();
-    if let Some(parent) = path.parent() {
+fn write_session_cookie_to(path: &Path, cookie: &str) {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(json) = serde_json::to_string_pretty(&StoredSession {
@@ -228,8 +236,26 @@ fn save_session_cookie(cookie: &str) {
     }
 }
 
+fn load_or_migrate_cookie_from(primary: &Path, legacy: &Path) -> Option<String> {
+    if primary.exists() {
+        return read_cookie_file(primary);
+    }
+    let cookie = read_cookie_file(legacy)?;
+    write_session_cookie_to(primary, &cookie);
+    Some(cookie)
+}
+
+fn load_saved_cookie() -> Option<String> {
+    load_or_migrate_cookie_from(&session_path(), &legacy_session_path())
+}
+
+fn save_session_cookie(cookie: &str) {
+    write_session_cookie_to(&session_path(), cookie);
+}
+
 fn clear_session_cookie() {
     let _ = std::fs::remove_file(session_path());
+    let _ = std::fs::remove_file(legacy_session_path());
 }
 
 /// Parses browser cookies from any common copy-paste format:
@@ -1962,5 +1988,29 @@ mod tests {
             }
             Err(e) => println!("POSTS ERR: {e}"),
         }
+    }
+
+    #[test]
+    fn migrates_legacy_session_cookie_when_primary_missing() {
+        let base = std::env::temp_dir().join(format!("simpledouyin-session-{}", fastrand::u64(..)));
+        let primary = base.join("simpleDouyin").join("session.json");
+        let legacy = base.join("douyin-egui").join("session.json");
+
+        write_session_cookie_to(&legacy, "sessionid=abc123; ttwid=xyz");
+        let loaded = load_or_migrate_cookie_from(&primary, &legacy);
+        assert_eq!(loaded.as_deref(), Some("sessionid=abc123; ttwid=xyz"));
+        assert_eq!(
+            read_cookie_file(&primary).as_deref(),
+            Some("sessionid=abc123; ttwid=xyz")
+        );
+
+        // Primary takes precedence once present.
+        write_session_cookie_to(&primary, "sessionid=newer");
+        assert_eq!(
+            load_or_migrate_cookie_from(&primary, &legacy).as_deref(),
+            Some("sessionid=newer")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

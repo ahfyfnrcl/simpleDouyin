@@ -50,9 +50,9 @@ fn main() {
     let mut resources = winresource::WindowsResource::new();
     resources
         .set_icon("assets/icon.ico")
-        .set("ProductName", "MeDouyin")
-        .set("FileDescription", "MeDouyin")
-        .set("OriginalFilename", "douyin-gpui.exe");
+        .set("ProductName", "simpleDouyin")
+        .set("FileDescription", "simpleDouyin")
+        .set("OriginalFilename", "simpleDouyin.exe");
     resources.compile().expect("failed to embed Windows executable resources");
 
     // Set MPV_DEV_DIR (the folder with libmpv-2.dll and libmpv.dll.a) or drop

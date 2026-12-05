@@ -3,9 +3,13 @@
 opt-level = 2
 
 [package]
-name = "douyin-gpui"
+name = "simple-douyin"
 version = "0.1.5"
 edition = "2024"
+
+[[bin]]
+name = "simpleDouyin"
+path = "src/main.rs"
 
 [features]
 interop-probe = []
@@ -30,7 +34,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 
 [target.'cfg(target_os = "windows")'.dependencies]
 libmpv2-sys = "4.0.1"
-glutin-winit = { version = "0.5", default-features = false, features = ["egl", "wgl", "medouyin-angle"] }
+glutin-winit = { version = "0.5", default-features = false, features = ["egl", "wgl", "simpledouyin-angle"] }
 
 [build-dependencies]
 winresource = "0.1"

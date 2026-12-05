@@ -106,6 +106,17 @@ fn settings_path() -> PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
         if !appdata.trim().is_empty() {
             return PathBuf::from(appdata)
+                .join("simpleDouyin")
+                .join("settings.json");
+        }
+    }
+    PathBuf::from(".simpleDouyin-settings.json")
+}
+
+fn legacy_settings_path() -> PathBuf {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        if !appdata.trim().is_empty() {
+            return PathBuf::from(appdata)
                 .join("douyin-egui")
                 .join("settings.json");
         }
@@ -113,13 +124,27 @@ fn settings_path() -> PathBuf {
     PathBuf::from(".douyin-egui-settings.json")
 }
 
-pub fn load_settings() -> AppSettings {
-    let Ok(raw) = std::fs::read_to_string(settings_path()) else {
+fn load_settings_from(primary: &Path, legacy: &Path) -> AppSettings {
+    let (raw, migrated) = if primary.exists() {
+        let Ok(raw) = std::fs::read_to_string(primary) else {
+            return AppSettings::default();
+        };
+        (raw, false)
+    } else if let Ok(raw) = std::fs::read_to_string(legacy) {
+        (raw, true)
+    } else {
         return AppSettings::default();
     };
     let mut settings: AppSettings = serde_json::from_str(&raw).unwrap_or_default();
     settings.clamp();
+    if migrated {
+        let _ = write_settings(primary, &settings);
+    }
     settings
+}
+
+pub fn load_settings() -> AppSettings {
+    load_settings_from(&settings_path(), &legacy_settings_path())
 }
 
 fn write_settings(path: &Path, settings: &AppSettings) -> io::Result<()> {
@@ -218,7 +243,7 @@ mod tests {
 
     #[test]
     fn atomic_save_replaces_existing_file() {
-        let dir = std::env::temp_dir().join(format!("medouyin-settings-{}", fastrand::u64(..)));
+        let dir = std::env::temp_dir().join(format!("simpledouyin-settings-{}", fastrand::u64(..)));
         let path = dir.join("settings.json");
         let mut settings = AppSettings::default();
         write_settings(&path, &settings).unwrap();
@@ -230,5 +255,30 @@ mod tests {
         assert_eq!(loaded.quality_pref, "4K");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn migrates_legacy_settings_when_primary_missing() {
+        let base = std::env::temp_dir().join(format!("simpledouyin-migrate-{}", fastrand::u64(..)));
+        let primary = base.join("simpleDouyin").join("settings.json");
+        let legacy = base.join("douyin-egui").join("settings.json");
+
+        let mut old = AppSettings::default();
+        old.quality_pref = "2K".to_owned();
+        old.danmaku.font_size = 22.0;
+        write_settings(&legacy, &old).unwrap();
+
+        let loaded = load_settings_from(&primary, &legacy);
+        assert_eq!(loaded.quality_pref, "2K");
+        assert_eq!(loaded.danmaku.font_size, 22.0);
+        assert!(primary.is_file());
+
+        // Primary takes precedence once created.
+        let mut newer = AppSettings::default();
+        newer.quality_pref = "4K".to_owned();
+        write_settings(&primary, &newer).unwrap();
+        assert_eq!(load_settings_from(&primary, &legacy).quality_pref, "4K");
+
+        std::fs::remove_dir_all(base).unwrap();
     }
 }

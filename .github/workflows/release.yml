@@ -1,4 +1,4 @@
-name: Build & Release MeDouyin
+name: Build & Release simpleDouyin
 
 on:
   push:
@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v0.1.0)'
+        description: 'Release tag name (e.g. v0.1.5)'
         required: true
-        default: 'v0.1.0'
+        default: 'v0.1.5'
 
 permissions:
   contents: write
@@ -36,7 +36,7 @@ jobs:
           } else {
             $tag = "${{ github.ref_name }}".Trim()
           }
-          if (-not $tag) { $tag = "v0.1.0" }
+          if (-not $tag) { $tag = "v0.1.5" }
           Write-Output "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Host "Release tag: $tag"
 
@@ -82,7 +82,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $headers = @{
-            "User-Agent" = "MeDouyin-CI"
+            "User-Agent" = "simpleDouyin-CI"
             "Authorization" = "Bearer $env:GH_TOKEN"
           }
           $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest" -Headers $headers
@@ -124,7 +124,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $headers = @{
-            "User-Agent" = "MeDouyin-CI"
+            "User-Agent" = "simpleDouyin-CI"
             "Authorization" = "Bearer $env:GH_TOKEN"
           }
           $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/mmozeiko/build-angle/releases/latest" -Headers $headers
@@ -158,38 +158,10 @@ jobs:
       - name: Build release binary
         run: cargo build --release --target x86_64-pc-windows-gnu
 
-      - name: Package portable Windows zip
+      - name: Package Windows installer EXE & portable ZIP
         run: |
           $tag = "${{ steps.meta.outputs.tag }}"
-          $distName = "MeDouyin-$tag-windows-x86_64"
-          $stage = Join-Path $PWD "dist\$distName"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-
-          $exe = Join-Path $PWD "target\x86_64-pc-windows-gnu\release\douyin-gpui.exe"
-          $dll = Join-Path $env:MPV_DEV_DIR "libmpv-2.dll"
-          if (-not (Test-Path $exe)) { throw "Built exe not found at $exe" }
-          if (-not (Test-Path $dll)) { throw "libmpv-2.dll not found at $dll" }
-
-          Copy-Item $exe (Join-Path $stage "MeDouyin.exe") -Force
-          Copy-Item $dll (Join-Path $stage "libmpv-2.dll") -Force
-          foreach ($angleDll in @("libEGL.dll", "libGLESv2.dll", "d3dcompiler_47.dll")) {
-            $src = Join-Path $env:ANGLE_DEV_DIR $angleDll
-            if (-not (Test-Path $src)) { throw "$angleDll not found at $src" }
-            Copy-Item $src (Join-Path $stage $angleDll) -Force
-          }
-          Copy-Item "README.md" (Join-Path $stage "README.md") -Force
-          Copy-Item "LICENSE" (Join-Path $stage "LICENSE") -Force
-
-          $zipPath = Join-Path $PWD "dist\$distName.zip"
-          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
-          7z a -tzip -mx=7 $zipPath "$stage\*" | Out-Null
-
-          $hash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $distName.zip" | Out-File -FilePath "$zipPath.sha256" -Encoding ascii -NoNewline
-
-          Write-Output "zip_path=$zipPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Write-Output "sha_path=$zipPath.sha256" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Get-Item $zipPath, "$zipPath.sha256" | Select-Object Name, Length
+          .\scripts\package-windows.ps1 -Tag $tag -Target x86_64-pc-windows-gnu -SkipBuild -SkipTests
 
       - name: Publish GitHub Release
         env:
@@ -197,15 +169,17 @@ jobs:
         run: |
           $tag = "${{ steps.meta.outputs.tag }}"
           $notesLines = @(
-            "## MeDouyin $tag (Windows x86_64)",
+            "## simpleDouyin $tag (Windows x86_64)",
             "",
-            '解压压缩包后直接双击 `MeDouyin.exe` 运行即可（已内置 `libmpv-2.dll` 与 ANGLE D3D11 运行库，无黑框启动）。',
+            '- **安装版（推荐）**：下载 `simpleDouyin-' + $tag + '-windows-x86_64-setup.exe`，双击自动解压全部运行库到 `%LocalAppData%\Programs\simpleDouyin`（免管理员权限），并自动创建**桌面快捷方式**和**开始菜单快捷方式**，支持系统应用列表干净卸载。',
+            '- **便携版**：下载 `simpleDouyin-' + $tag + '-windows-x86_64.zip`，解压后直接双击 `simpleDouyin.exe` 运行（已内置 `libmpv-2.dll` 与 ANGLE D3D11 运行库，无黑框启动）。',
             "",
             "### 本版本亮点",
-            "- **ANGLE D3D11 零回传硬解（`d3d11va` / `d3d11-egl`）**：内置独立 ANGLE D3D11 运行库，默认启用零回传硬解直出并消除双卡笔记本独显误唤醒；异常自动无感回退 WGL（亦支持 `MEDOUYIN_BACKEND=wgl` 手动切回）",
+            "- **全新品牌与安装体验**：整体更名为 `simpleDouyin`，新增免管理员权限单文件 `.exe` 安装包（自动解压 + 桌面与开始菜单快捷方式），并自动兼容迁移旧 `%APPDATA%\douyin-egui` 下的 Cookie 与配置",
+            "- **ANGLE D3D11 零回传硬解（`d3d11va` / `d3d11-egl`）**：内置独立 ANGLE D3D11 运行库，默认启用零回传硬解直出并消除双卡笔记本独显误唤醒；异常自动无感回退 WGL（亦支持 `SIMPLEDOUYIN_BACKEND=wgl` 手动切回）",
             "- **4K60 流畅度与重绘优化**：`libmpv` 启用轻量单 pass GPU 管线（`gpu-dumb-mode=yes`）+ 修复每帧双倍 UI 重绘，核显亦可流畅零丢帧播放 4K60 HEVC",
             "- **修复 4K / 2K 清晰度档位**：保留抖音 H.265 混流 MP4 的 `adapt*` 4K / 2K 档位（仍过滤无音频 DASH）",
-            '- **EXE 应用图标**：内嵌多尺寸 Logo，资源管理器和桌面快捷方式均可显示应用图标。',
+            '- **EXE 应用图标**：内嵌多尺寸 Logo，资源管理器、桌面和开始菜单快捷方式均可显示应用图标。',
             '- **清晰度记忆**：自动保存清晰度偏好，重启恢复；视频缺少该档位时临时回退，不覆盖偏好。',
             '- **弹幕缓存与限帧修复**：避免字体图集重建后旧字形缓存失效；30 / 48 / 60fps 独立限制弹幕位置更新，原生模式跟随 UI 重绘，不影响视频帧率。',
             "",
@@ -226,10 +200,10 @@ jobs:
 
           gh release view $tag 2>$null | Out-Null
           if ($LASTEXITCODE -eq 0) {
-            gh release edit $tag --title "MeDouyin $tag" --notes-file $notesFile
-            gh release upload $tag $env:zip_path $env:sha_path --clobber
+            gh release edit $tag --title "simpleDouyin $tag" --notes-file $notesFile
+            gh release upload $tag $env:setup_path $env:setup_sha_path $env:zip_path $env:zip_sha_path --clobber
           } else {
-            gh release create $tag $env:zip_path $env:sha_path `
-              --title "MeDouyin $tag" `
+            gh release create $tag $env:setup_path $env:setup_sha_path $env:zip_path $env:zip_sha_path `
+              --title "simpleDouyin $tag" `
               --notes-file $notesFile
           }

@@ -427,22 +427,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "douyin-gpui"
-version = "0.1.5"
-dependencies = [
- "eframe",
- "egui",
- "fastrand",
- "glutin-winit",
- "image",
- "libmpv2-sys",
- "reqwest",
- "serde",
- "serde_json",
- "winresource",
-]
-
-[[package]]
 name = "downcast-rs"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2482,6 +2466,22 @@ name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
+
+[[package]]
+name = "simple-douyin"
+version = "0.1.5"
+dependencies = [
+ "eframe",
+ "egui",
+ "fastrand",
+ "glutin-winit",
+ "image",
+ "libmpv2-sys",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "winresource",
+]
 
 [[package]]
 name = "skrifa"
