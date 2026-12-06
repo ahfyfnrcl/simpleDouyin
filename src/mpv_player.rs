@@ -50,6 +50,7 @@ pub struct Status {
     pub dur: f64,
     pub paused: bool,
     pub eof_reached: bool,
+    pub stream_error: bool,
     pub load_seq: u64,
 }
 
@@ -897,6 +898,14 @@ impl Player {
             g.src_w = 0;
             g.src_h = 0;
         }
+        if let Ok(mut s) = self.status.lock() {
+            s.pos = if start_pos > 0.2 { start_pos } else { 0.0 };
+            s.dur = 0.0;
+            s.paused = start_paused;
+            s.eof_reached = false;
+            s.stream_error = false;
+            s.load_seq = seq;
+        }
         #[cfg(target_os = "windows")]
         if let Ok(mut guard) = self.surface.lock() {
             if let Some(s) = guard.as_mut() {
@@ -928,6 +937,12 @@ impl Player {
         loudness_norm: bool,
         loudness: Option<LoudnessMeta>,
     ) -> u64 {
+        if let Ok(mut s) = self.status.lock() {
+            s.paused = false;
+            s.eof_reached = false;
+            s.stream_error = false;
+            s.load_seq = self.next_seq;
+        }
         let _ = self.commands.send(Command::Activate {
             muted,
             volume: volume.clamp(0.0, 100.0),
@@ -962,7 +977,18 @@ impl Player {
                 }
             }
         }
+        if let Ok(mut s) = self.status.lock() {
+            s.stream_error = false;
+            s.eof_reached = false;
+        }
         let _ = self.commands.send(Command::Stop);
+    }
+
+    pub fn has_stream_error(&self) -> bool {
+        self.status
+            .lock()
+            .map(|s| s.stream_error)
+            .unwrap_or(false)
     }
 
     pub fn current_id(&self) -> &str {
@@ -1094,9 +1120,13 @@ fn init_mpv_handle(diagnostics: &Mutex<PlaybackDiagnostics>) -> Result<*mut libm
         set("osc", "no");
         set("cache", "yes");
         set("cache-on-disk", "no");
-        set("demuxer-max-bytes", "20MiB");
-        set("demuxer-max-back-bytes", "8MiB");
-        set("demuxer-readahead-secs", "10");
+        set("demuxer-max-bytes", "48MiB");
+        set("demuxer-max-back-bytes", "12MiB");
+        set("demuxer-readahead-secs", "20");
+        set(
+            "stream-lavf-o",
+            "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=3",
+        );
         set(
             "http-header-fields",
             "Referer: https://www.douyin.com/,User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -1185,9 +1215,9 @@ fn run_worker(
         let c_demux_max = prop("demuxer-max-bytes");
         let c_demux_back = prop("demuxer-max-back-bytes");
         let c_demux_ahead = prop("demuxer-readahead-secs");
-        let c_active_max = prop("20MiB");
-        let c_active_back = prop("8MiB");
-        let c_active_ahead = prop("10");
+        let c_active_max = prop("48MiB");
+        let c_active_back = prop("12MiB");
+        let c_active_ahead = prop("20");
         let c_standby_max = prop("16MiB");
         let c_standby_back = prop("2MiB");
         let c_standby_ahead = prop("8");
@@ -1237,8 +1267,10 @@ fn run_worker(
         let mut src_h = 0i64;
         let mut current_seq = 0u64;
         let mut target_url = String::new();
+        let mut target_entry_id = 0i64;
         let mut started_target = false;
         let mut playback_ready = false;
+        let mut stream_error = false;
         let mut is_standby = true;
         let mut paused_for_poll = true;
         let mut pending_command = None;
@@ -1331,8 +1363,10 @@ fn run_worker(
                         src_h = 0;
                         current_seq = seq;
                         target_url = url;
+                        target_entry_id = 0;
                         started_target = false;
                         playback_ready = false;
+                        stream_error = false;
                         is_standby = start_paused;
                         paused_for_poll = start_paused;
                         loaded_at = Instant::now();
@@ -1342,10 +1376,11 @@ fn run_worker(
                             g.src_h = 0;
                         }
                         if let Ok(mut s) = status.lock() {
-                            s.pos = 0.0;
+                            s.pos = if start_pos > 0.2 { start_pos } else { 0.0 };
                             s.dur = 0.0;
                             s.paused = start_paused;
                             s.eof_reached = false;
+                            s.stream_error = false;
                             s.load_seq = seq;
                         }
                     }
@@ -1411,8 +1446,10 @@ fn run_worker(
                         let _ = sys::mpv_command(handle, args.as_mut_ptr() as *mut *const i8);
                         drop(CString::from_raw(args[0]));
                         target_url.clear();
+                        target_entry_id = 0;
                         started_target = false;
                         playback_ready = false;
+                        stream_error = false;
                         is_standby = true;
                         paused_for_poll = true;
                         src_w = 0;
@@ -1421,6 +1458,10 @@ fn run_worker(
                             g.ready_seq = 0;
                             g.src_w = 0;
                             g.src_h = 0;
+                        }
+                        if let Ok(mut s) = status.lock() {
+                            s.eof_reached = false;
+                            s.stream_error = false;
                         }
                     }
                     Command::TogglePause => {
@@ -1532,7 +1573,10 @@ fn run_worker(
                                 std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
                             }
                         };
-                        let text = format!("[{}] {}: {}", read(log.level), read(log.prefix), read(log.text));
+                        let level = read(log.level);
+                        let prefix = read(log.prefix);
+                        let msg = read(log.text);
+                        let text = format!("[{level}] {prefix}: {msg}");
                         #[cfg(feature = "interop-probe")]
                         if std::env::var_os("SIMPLEDOUYIN_PROBE_HWDEC").is_some() {
                             let lower = text.to_ascii_lowercase();
@@ -1542,6 +1586,20 @@ fn run_worker(
                             }
                         }
                         diagnostics.lock().unwrap().log(&text);
+                        if started_target
+                            && !stream_error
+                            && is_recoverable_stream_error(&level, &prefix, &msg)
+                        {
+                            stream_error = true;
+                            if let Ok(mut s) = status.lock() {
+                                s.stream_error = true;
+                                s.eof_reached = false;
+                                s.load_seq = current_seq;
+                            }
+                            if !is_standby {
+                                ctx.request_repaint();
+                            }
+                        }
                     }
                 } else if id == sys::mpv_event_id_MPV_EVENT_START_FILE {
                     let raw = sys::mpv_get_property_string(handle, c_path.as_ptr());
@@ -1555,8 +1613,33 @@ fn run_worker(
                     if matched {
                         started_target = true;
                         playback_ready = false;
+                        stream_error = false;
+                        target_entry_id = if !(*ev).data.is_null() {
+                            (*((*ev).data as *const sys::mpv_event_start_file)).playlist_entry_id
+                        } else {
+                            0
+                        };
                         src_w = 0;
                         src_h = 0;
+                    }
+                } else if id == sys::mpv_event_id_MPV_EVENT_END_FILE {
+                    if started_target && !stream_error && !(*ev).data.is_null() {
+                        let ef = &*((*ev).data as *const sys::mpv_event_end_file);
+                        let same_entry =
+                            target_entry_id == 0 || ef.playlist_entry_id == target_entry_id;
+                        if same_entry
+                            && ef.reason == sys::mpv_end_file_reason_MPV_END_FILE_REASON_ERROR
+                        {
+                            stream_error = true;
+                            if let Ok(mut s) = status.lock() {
+                                s.stream_error = true;
+                                s.eof_reached = false;
+                                s.load_seq = current_seq;
+                            }
+                            if !is_standby {
+                                ctx.request_repaint();
+                            }
+                        }
                     }
                 } else if id == sys::mpv_event_id_MPV_EVENT_VIDEO_RECONFIG {
                     src_w = 0;
@@ -1609,10 +1692,11 @@ fn run_worker(
                 if !started_target || !playback_ready {
                     if let Ok(mut s) = status.lock() {
                         *s = Status {
-                            pos: 0.0,
+                            pos: s.pos,
                             dur: 0.0,
-                            paused: false,
+                            paused: paused_for_poll,
                             eof_reached: false,
+                            stream_error,
                             load_seq: current_seq,
                         };
                     }
@@ -1646,8 +1730,10 @@ fn run_worker(
                         &mut eof as *mut i32 as *mut c_void,
                     );
                     paused_for_poll = paused != 0;
-                    let eof_reached =
-                        eof != 0 && dur > 0.0 && loaded_at.elapsed() >= Duration::from_millis(600);
+                    let eof_reached = !stream_error
+                        && eof != 0
+                        && dur > 0.0
+                        && loaded_at.elapsed() >= Duration::from_millis(600);
                     let mut became_eof = false;
                     if let Ok(mut s) = status.lock() {
                         became_eof = eof_reached && !s.eof_reached;
@@ -1656,6 +1742,7 @@ fn run_worker(
                             dur,
                             paused: paused != 0,
                             eof_reached,
+                            stream_error,
                             load_seq: current_seq,
                         };
                     }
@@ -1684,6 +1771,25 @@ fn run_worker(
 }
 
 #[cfg(any(test, target_os = "windows"))]
+fn is_recoverable_stream_error(level: &str, prefix: &str, text: &str) -> bool {
+    if !level.eq_ignore_ascii_case("error") {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    let pref = prefix.to_ascii_lowercase();
+    if lower.contains("partial file") {
+        return true;
+    }
+    let is_http_layer = pref.contains("curl") || pref.contains("ffmpeg") || pref.contains("http");
+    is_http_layer
+        && (lower.contains("http error 403")
+            || lower.contains("http error 404")
+            || lower.contains("http error 410")
+            || lower.contains("server returned 403")
+            || lower.contains("server returned 404"))
+}
+
+#[cfg(any(test, target_os = "windows"))]
 fn is_hardware_d3d11_angle_renderer(renderer: &str) -> bool {
     let lower = renderer.to_ascii_lowercase();
     lower.contains("direct3d11")
@@ -1694,7 +1800,25 @@ fn is_hardware_d3d11_angle_renderer(renderer: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_hardware_d3d11_angle_renderer;
+    use super::{is_hardware_d3d11_angle_renderer, is_recoverable_stream_error};
+
+    #[test]
+    fn recoverable_stream_error_matches_404_and_partial_file() {
+        assert!(is_recoverable_stream_error("error", "curl", "HTTP error 404"));
+        assert!(is_recoverable_stream_error("error", "curl", "HTTP error 403"));
+        assert!(is_recoverable_stream_error(
+            "error",
+            "ffmpeg/demuxer",
+            "mov,mp4,m4a,3gp,3g2,mj2: stream 1, offset 0x13f00f5: partial file"
+        ));
+        assert!(is_recoverable_stream_error(
+            "error",
+            "ffmpeg/http",
+            "Server returned 404 Not Found"
+        ));
+        assert!(!is_recoverable_stream_error("warn", "curl", "HTTP error 404"));
+        assert!(!is_recoverable_stream_error("error", "vo/gpu", "shader compile warning"));
+    }
 
     #[test]
     fn angle_hardware_d3d11_renderer_detection() {

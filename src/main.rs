@@ -20,6 +20,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use danmaku::{RichToken, split_emoji_tokens};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Vec2,
 };
@@ -30,6 +31,12 @@ const SLIDE_DURATION: f32 = 0.32;
 const WHEEL_COOLDOWN: Duration = Duration::from_millis(260);
 const SPEEDS: &[f64] = &[2.0, 1.5, 1.25, 1.0, 0.75];
 const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MixFetchMode {
+    Append,
+    Prepend { start_cursor: i64 },
+}
 
 enum FetchReq {
     Feed,
@@ -42,7 +49,12 @@ enum FetchReq {
     Logout,
     LikedPosts { sec_uid: String, max_cursor: i64 },
     CollectedPosts { cursor: i64 },
-    MixPosts { mix_id: String, cursor: i64 },
+    MixPosts {
+        mix_id: String,
+        cursor: i64,
+        seq: u64,
+        mode: MixFetchMode,
+    },
     Danmaku {
         aweme_id: String,
         duration_ms: u64,
@@ -51,6 +63,7 @@ enum FetchReq {
     },
     Emojis,
     Jump { seq: u64, raw: String },
+    RefreshVideoUrl { aweme_id: String },
     FollowFeed { cursor: i64 },
 }
 
@@ -119,10 +132,14 @@ enum FetchMsg {
     FollowFeedErr(String),
     MixPosts {
         mix_id: String,
+        seq: u64,
+        mode: MixFetchMode,
         page: douyin::AuthorPostsPage,
     },
     MixPostsErr {
         mix_id: String,
+        seq: u64,
+        mode: MixFetchMode,
         err: String,
     },
     DanmakuWindow {
@@ -143,6 +160,13 @@ enum FetchMsg {
     },
     JumpErr {
         seq: u64,
+        err: String,
+    },
+    RefreshVideoUrlOk {
+        item: douyin::FeedItem,
+    },
+    RefreshVideoUrlErr {
+        aweme_id: String,
         err: String,
     },
 }
@@ -296,9 +320,24 @@ fn spawn_fetcher(ctx: egui::Context) -> (Fetcher, Receiver<FetchResponse>) {
                     Ok(page) => FetchMsg::CollectedPosts { page },
                     Err(err) => FetchMsg::CollectedPostsErr(err),
                 },
-                FetchReq::MixPosts { mix_id, cursor } => match c.mix_posts(&mix_id, cursor) {
-                    Ok(page) => FetchMsg::MixPosts { mix_id, page },
-                    Err(err) => FetchMsg::MixPostsErr { mix_id, err },
+                FetchReq::MixPosts {
+                    mix_id,
+                    cursor,
+                    seq,
+                    mode,
+                } => match c.mix_posts(&mix_id, cursor) {
+                    Ok(page) => FetchMsg::MixPosts {
+                        mix_id,
+                        seq,
+                        mode,
+                        page,
+                    },
+                    Err(err) => FetchMsg::MixPostsErr {
+                        mix_id,
+                        seq,
+                        mode,
+                        err,
+                    },
                 },
                 FetchReq::Danmaku {
                     aweme_id,
@@ -324,6 +363,10 @@ fn spawn_fetcher(ctx: egui::Context) -> (Fetcher, Receiver<FetchResponse>) {
                 FetchReq::Jump { seq, raw } => match c.resolve_jump(&raw) {
                     Ok(outcome) => FetchMsg::JumpOk { seq, outcome },
                     Err(err) => FetchMsg::JumpErr { seq, err },
+                },
+                FetchReq::RefreshVideoUrl { aweme_id } => match c.video_detail(&aweme_id) {
+                    Ok(item) => FetchMsg::RefreshVideoUrlOk { item },
+                    Err(err) => FetchMsg::RefreshVideoUrlErr { aweme_id, err },
                 },
                 FetchReq::FollowFeed { cursor } => match c.follow_feed(cursor) {
                     Ok(page) => FetchMsg::FollowFeed { page },
@@ -381,13 +424,142 @@ struct MixState {
     updated: u32,
     items: Vec<douyin::FeedItem>,
     seen_ids: HashSet<String>,
+    /// Number of episodes skipped before `items[0]` (0 when loaded from episode 1).
+    start_cursor: i64,
     cursor: i64,
     has_more: bool,
     loading: bool,
+    loading_earlier: bool,
     error: Option<String>,
     index: usize,
+    /// Snapshot of the currently playing mix item so `current()` stays intact even if
+    /// the episode list is reloaded around a different window (e.g. jumping to episode 1).
+    playing_item: Option<douyin::FeedItem>,
     pending_advance: bool,
+    pending_prev: bool,
     return_mode: Option<ViewMode>,
+    request_seq: u64,
+    scroll_to_current: bool,
+    locate_target_id: Option<String>,
+    locate_target_ep: u32,
+    locate_fallback_steps: u8,
+}
+
+const MIX_PAGE_SIZE: i64 = 20;
+
+/// Computes the initial API cursor to start a mix near `episode` (skipping earlier episodes
+/// when opening at a late episode so the active episode appears in the first page).
+fn mix_initial_cursor(episode: u32) -> i64 {
+    if episode > 4 {
+        i64::from(episode - 4)
+    } else {
+        0
+    }
+}
+
+impl MixState {
+    fn episode_number_at(&self, idx: usize) -> u32 {
+        self.items
+            .get(idx)
+            .and_then(|ep| ep.mix.as_ref())
+            .map(|m| m.episode)
+            .filter(|&e| e > 0)
+            .unwrap_or((self.start_cursor.max(0) as usize + idx + 1) as u32)
+    }
+
+    fn position_of_id(&self, aweme_id: &str) -> Option<usize> {
+        if aweme_id.is_empty() {
+            return None;
+        }
+        self.items.iter().position(|it| it.id == aweme_id)
+    }
+
+    fn is_busy(&self) -> bool {
+        self.loading || self.loading_earlier
+    }
+
+    /// Merges a fetched mix page (either appended at tail or prepended at head) while
+    /// preserving deduplication and adjusting `index` when `in_mix_player` is active.
+    /// Returns the number of newly inserted items.
+    fn apply_page(
+        &mut self,
+        mode: MixFetchMode,
+        page: douyin::AuthorPostsPage,
+        in_mix_player: bool,
+    ) -> usize {
+        self.error = None;
+        for item in &page.items {
+            if let Some(m) = &item.mix {
+                if m.updated > self.updated {
+                    self.updated = m.updated;
+                }
+            }
+        }
+        let added = match mode {
+            MixFetchMode::Append => {
+                self.loading = false;
+                let mut count = 0usize;
+                for item in page.items {
+                    if item.id.is_empty() || self.seen_ids.insert(item.id.clone()) {
+                        self.items.push(item);
+                        count += 1;
+                    }
+                }
+                self.cursor = page.max_cursor;
+                self.has_more = page.has_more;
+                count
+            }
+            MixFetchMode::Prepend { start_cursor } => {
+                self.loading_earlier = false;
+                let mut prefix = Vec::with_capacity(page.items.len());
+                for item in page.items {
+                    if item.id.is_empty() || self.seen_ids.insert(item.id.clone()) {
+                        prefix.push(item);
+                    }
+                }
+                let count = prefix.len();
+                if count > 0 {
+                    prefix.append(&mut self.items);
+                    self.items = prefix;
+                    if in_mix_player {
+                        self.index += count;
+                    }
+                }
+                self.start_cursor = start_cursor;
+                count
+            }
+        };
+        if in_mix_player {
+            if let Some(pos) = self
+                .playing_item
+                .as_ref()
+                .and_then(|p| self.position_of_id(&p.id))
+            {
+                self.index = pos;
+            }
+        }
+        added
+    }
+
+    /// Returns true if we started at `start_cursor > 0` to locate `locate_target_id`, didn't
+    /// find it yet, and stepping back to earlier episodes can reasonably uncover it (e.g.
+    /// deleted episodes earlier in the mix shifted offsets left).
+    fn should_step_back_for_locate(&self) -> bool {
+        if self.start_cursor <= 0 || self.locate_fallback_steps == 0 {
+            return false;
+        }
+        let Some(target_id) = self.locate_target_id.as_deref() else {
+            return false;
+        };
+        if self.position_of_id(target_id).is_some() {
+            return false;
+        }
+        if self.items.is_empty() {
+            return true;
+        }
+        let first_ep = self.episode_number_at(0);
+        self.locate_target_ep == 0 || first_ep > self.locate_target_ep
+    }
 }
 
 impl ViewMode {
@@ -633,6 +805,41 @@ impl AuthorPageState {
     }
 }
 
+#[derive(Default)]
+struct StreamRecoveryState {
+    aweme_id: String,
+    tried_urls: HashSet<String>,
+    gateway_reloads: u8,
+    refresh_count: u8,
+    last_refresh_at: Option<Instant>,
+    fetching_detail: bool,
+    handled_seq: u64,
+    resume_pos: f64,
+    resume_paused: bool,
+}
+
+impl StreamRecoveryState {
+    fn reset_for(&mut self, aweme_id: &str) {
+        self.aweme_id = aweme_id.to_owned();
+        self.tried_urls.clear();
+        self.gateway_reloads = 0;
+        self.refresh_count = 0;
+        self.last_refresh_at = None;
+        self.fetching_detail = false;
+        self.handled_seq = 0;
+        self.resume_pos = 0.0;
+        self.resume_paused = false;
+    }
+
+    fn can_refresh_detail(&self) -> bool {
+        !self.fetching_detail
+            && self.refresh_count < 3
+            && self
+                .last_refresh_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(15))
+    }
+}
+
 struct PlayerApp {
     player: mpv_player::Player,
     standby: mpv_player::Player,
@@ -662,6 +869,7 @@ struct PlayerApp {
 
     current_load_seq: u64,
     eof_handled_seq: u64,
+    stream_recovery: StreamRecoveryState,
 
     brand_icon: Option<egui::TextureHandle>,
     icons: ui_icons::IconSet,
@@ -762,6 +970,7 @@ impl PlayerApp {
             direct_return_mode: None,
             current_load_seq: 0,
             eof_handled_seq: 0,
+            stream_recovery: StreamRecoveryState::default(),
             brand_icon,
             icons,
             aspect: 16.0 / 9.0,
@@ -837,7 +1046,11 @@ impl PlayerApp {
                 let list = self.collection(kind);
                 list.items.get(list.index)
             }
-            ViewMode::MixPlayer => self.mix_state.items.get(self.mix_state.index),
+            ViewMode::MixPlayer => self
+                .mix_state
+                .playing_item
+                .as_ref()
+                .or_else(|| self.mix_state.items.get(self.mix_state.index)),
             ViewMode::DirectPlayer => self.direct_video.as_ref(),
             ViewMode::AuthorGrid | ViewMode::CollectionGrid(_) => None,
         }
@@ -1023,9 +1236,7 @@ impl PlayerApp {
             } else if self.comments.open && self.drawer_tab == DrawerTab::Mix {
                 if self.mode != ViewMode::MixPlayer {
                     if let Some(m) = &item.mix {
-                        if m.id != self.mix_state.mix_id {
-                            self.load_mix(m.clone(), true);
-                        }
+                        self.sync_mix_drawer_to_item(&item.id, m.clone());
                     } else {
                         self.drawer_tab = DrawerTab::Comments;
                         self.load_comments_for(item, true);
@@ -1039,8 +1250,13 @@ impl PlayerApp {
             return;
         }
 
+        if self.stream_recovery.aweme_id != item.id {
+            self.stream_recovery = StreamRecoveryState::default();
+        }
+
         let (target_url, _) = item.resolve_url(&self.quality_pref);
-        let hit_standby = self.standby.current_url() == target_url;
+        let hit_standby =
+            self.standby.current_url() == target_url && !self.standby.has_stream_error();
 
         if slide_dir.abs() > 0.01 {
             let had_frame = self.player.ready_aspect(self.current_load_seq).is_some();
@@ -1099,9 +1315,7 @@ impl PlayerApp {
             // If user scrolled to a video that has a different (or no) mix, keep drawer coherent.
             if self.mode != ViewMode::MixPlayer {
                 if let Some(m) = &item.mix {
-                    if m.id != self.mix_state.mix_id {
-                        self.load_mix(m.clone(), true);
-                    }
+                    self.sync_mix_drawer_to_item(&item.id, m.clone());
                 } else {
                     self.drawer_tab = DrawerTab::Comments;
                     self.load_comments_for(item, true);
@@ -1112,6 +1326,136 @@ impl PlayerApp {
         self.prewarm_next();
         self.dragging_progress = false;
         self.scroll = 0.0;
+    }
+
+    fn apply_refreshed_video_urls(&mut self, fresh: &douyin::FeedItem) {
+        if fresh.id.is_empty() || fresh.play_url.is_empty() {
+            return;
+        }
+        let patch = |slot: &mut douyin::FeedItem| {
+            if slot.id == fresh.id {
+                slot.play_url = fresh.play_url.clone();
+                slot.backup_urls = fresh.backup_urls.clone();
+                if !fresh.qualities.is_empty() {
+                    slot.qualities = fresh.qualities.clone();
+                }
+            }
+        };
+        for it in &mut self.items {
+            patch(it);
+        }
+        for it in &mut self.following_list.items {
+            patch(it);
+        }
+        for it in &mut self.author_page.posts {
+            patch(it);
+        }
+        for it in &mut self.author_page.likes.items {
+            patch(it);
+        }
+        for it in &mut self.author_page.collects.items {
+            patch(it);
+        }
+        for it in &mut self.liked_list.items {
+            patch(it);
+        }
+        for it in &mut self.collected_list.items {
+            patch(it);
+        }
+        for it in &mut self.mix_state.items {
+            patch(it);
+        }
+        if let Some(it) = self.mix_state.playing_item.as_mut() {
+            patch(it);
+        }
+        if let Some(it) = self.direct_video.as_mut() {
+            patch(it);
+        }
+    }
+
+    fn handle_stream_error(&mut self, status: mpv_player::Status) {
+        self.stream_recovery.handled_seq = self.current_load_seq;
+        let Some(cur) = self.current().cloned() else {
+            return;
+        };
+        if cur.id.is_empty() || cur.is_album() {
+            return;
+        }
+        if self.stream_recovery.aweme_id != cur.id {
+            self.stream_recovery.reset_for(&cur.id);
+            self.stream_recovery.handled_seq = self.current_load_seq;
+        }
+        let failed_url = self.player.current_url().to_owned();
+        let resume_pos = if status.pos > 0.3 {
+            status.pos
+        } else {
+            self.stream_recovery.resume_pos
+        };
+        self.stream_recovery.resume_pos = resume_pos;
+        self.stream_recovery.resume_paused = status.paused;
+
+        // 0) Fast path for `/aweme/v1/play`: re-opening the gateway mints a fresh 302-redirected
+        // signed `weba.douyinvod.com` CDN URL so mid-stream 404/partial-file resumes immediately.
+        if failed_url.contains("aweme/v1/play")
+            && resume_pos > 0.3
+            && self.stream_recovery.gateway_reloads < 2
+        {
+            self.stream_recovery.gateway_reloads += 1;
+            self.slide = None;
+            self.current_load_seq = self.player.load_at(
+                &cur.id,
+                &failed_url,
+                resume_pos,
+                status.paused,
+                self.muted,
+                self.volume,
+                self.speed,
+                !self.auto_next,
+                self.settings.loudness_norm,
+                cur.loudness,
+            );
+            self.show_toast("视频流中断，正在自动断点续播…");
+            return;
+        }
+
+        if !failed_url.is_empty() {
+            self.stream_recovery.tried_urls.insert(failed_url);
+        }
+
+        // 1) Try any untried backup CDN mirror at the same timestamp.
+        let candidates = cur.resolve_candidate_urls(&self.quality_pref);
+        if let Some(next_url) = candidates
+            .into_iter()
+            .find(|u| !self.stream_recovery.tried_urls.contains(u))
+        {
+            self.stream_recovery.tried_urls.insert(next_url.clone());
+            self.slide = None;
+            self.current_load_seq = self.player.load_at(
+                &cur.id,
+                &next_url,
+                resume_pos,
+                status.paused,
+                self.muted,
+                self.volume,
+                self.speed,
+                !self.auto_next,
+                self.settings.loudness_norm,
+                cur.loudness,
+            );
+            self.show_toast("视频流中断，正在切换备用节点续播…");
+            return;
+        }
+
+        // 2) Refresh fresh signed CDN URLs via read-only aweme/detail and resume at `resume_pos`.
+        if self.stream_recovery.can_refresh_detail() {
+            self.stream_recovery.fetching_detail = true;
+            self.stream_recovery.refresh_count = self.stream_recovery.refresh_count.saturating_add(1);
+            self.stream_recovery.last_refresh_at = Some(Instant::now());
+            let _ = self.fetcher.send(FetchReq::RefreshVideoUrl {
+                aweme_id: cur.id,
+            });
+            self.show_toast("视频链接已失效，正在自动刷新续播…");
+        }
     }
 
     fn play_feed_index(&mut self, index: usize, slide_dir: f32) {
@@ -1202,55 +1546,162 @@ impl PlayerApp {
         self.mode = ViewMode::MixPlayer;
         self.mix_state.index = target;
         if let Some(item) = self.mix_state.items.get(target).cloned() {
+            self.mix_state.playing_item = Some(item.clone());
             self.load_video_item(&item, dir);
         }
+        if slide_dir.abs() > 0.01 && self.comments.open && self.drawer_tab == DrawerTab::Mix {
+            self.mix_state.scroll_to_current = true;
+        }
         if self.mix_state.has_more
-            && !self.mix_state.loading
+            && !self.mix_state.is_busy()
             && self.mix_state.items.len() < self.mix_state.index + 4
         {
             self.request_more_mix();
+        } else if slide_dir < -0.01
+            && self.mix_state.start_cursor > 0
+            && !self.mix_state.is_busy()
+            && self.mix_state.index < 2
+        {
+            self.request_earlier_mix();
         }
     }
 
     fn open_mix(&mut self, mix: douyin::MixInfo) {
         self.drawer_tab = DrawerTab::Mix;
         self.comments.open = true;
+        self.ensure_mix_for_current(mix);
+    }
+
+    fn sync_mix_drawer_to_item(&mut self, aweme_id: &str, mix: douyin::MixInfo) {
+        let ep = mix.episode;
         if self.mix_state.mix_id != mix.id || self.mix_state.items.is_empty() {
-            self.load_mix(mix, true);
+            let start = mix_initial_cursor(ep);
+            self.load_mix_from(mix, start, Some((aweme_id.to_owned(), ep)));
+        } else if self.mix_state.position_of_id(aweme_id).is_some() {
+            self.mix_state.scroll_to_current = true;
+        } else if !self.mix_state.is_busy() {
+            let start = mix_initial_cursor(ep);
+            self.load_mix_from(mix, start, Some((aweme_id.to_owned(), ep)));
         }
     }
 
-    fn load_mix(&mut self, mix: douyin::MixInfo, reset: bool) {
-        if reset {
-            self.mix_state.mix_id = mix.id.clone();
+    fn ensure_mix_for_current(&mut self, mix: douyin::MixInfo) {
+        let cur_id = self.current().map(|it| it.id.clone()).unwrap_or_default();
+        self.sync_mix_drawer_to_item(&cur_id, mix);
+    }
+
+    fn locate_current_mix(&mut self) {
+        let Some(cur) = self.current().cloned() else {
+            return;
+        };
+        if self.mix_state.position_of_id(&cur.id).is_some() {
+            self.mix_state.scroll_to_current = true;
+            return;
+        }
+        let Some(mix) = cur.mix.clone() else {
+            return;
+        };
+        if !self.mix_state.mix_id.is_empty() && mix.id != self.mix_state.mix_id {
+            return;
+        }
+        let ep = mix.episode;
+        let start = mix_initial_cursor(ep);
+        self.load_mix_from(mix, start, Some((cur.id, ep)));
+    }
+
+    fn load_mix_from_beginning(&mut self) {
+        if self.mix_state.mix_id.is_empty() {
+            return;
+        }
+        let mix = douyin::MixInfo {
+            id: self.mix_state.mix_id.clone(),
+            name: self.mix_state.name.clone(),
+            episode: 1,
+            updated: self.mix_state.updated,
+        };
+        self.load_mix_from(mix, 0, None);
+    }
+
+    fn load_mix_from(
+        &mut self,
+        mix: douyin::MixInfo,
+        start_cursor: i64,
+        locate_target: Option<(String, u32)>,
+    ) {
+        let start = start_cursor.max(0);
+        let same_mix = self.mix_state.mix_id == mix.id;
+        self.mix_state.mix_id = mix.id;
+        if !mix.name.is_empty() || !same_mix {
             self.mix_state.name = mix.name;
+        }
+        if mix.updated > 0 || !same_mix {
             self.mix_state.updated = mix.updated;
-            self.mix_state.items.clear();
-            self.mix_state.items.shrink_to_fit();
-            self.mix_state.seen_ids.clear();
-            self.mix_state.seen_ids.shrink_to_fit();
-            self.mix_state.cursor = 0;
-            self.mix_state.has_more = false;
-            self.mix_state.error = None;
-            self.mix_state.index = 0;
-            self.mix_state.pending_advance = false;
+        }
+        self.mix_state.items.clear();
+        self.mix_state.items.shrink_to_fit();
+        self.mix_state.seen_ids.clear();
+        self.mix_state.seen_ids.shrink_to_fit();
+        self.mix_state.start_cursor = start;
+        self.mix_state.cursor = start;
+        self.mix_state.has_more = false;
+        self.mix_state.loading = false;
+        self.mix_state.loading_earlier = false;
+        self.mix_state.error = None;
+        self.mix_state.index = 0;
+        self.mix_state.pending_advance = false;
+        self.mix_state.pending_prev = false;
+        if let Some((target_id, target_ep)) = locate_target.filter(|(id, _)| !id.is_empty()) {
+            self.mix_state.locate_target_id = Some(target_id);
+            self.mix_state.locate_target_ep = target_ep;
+            self.mix_state.locate_fallback_steps = 3;
+            self.mix_state.scroll_to_current = true;
+        } else {
+            self.mix_state.locate_target_id = None;
+            self.mix_state.locate_target_ep = 0;
+            self.mix_state.locate_fallback_steps = 0;
+            self.mix_state.scroll_to_current = false;
         }
         self.request_more_mix();
     }
 
     fn request_more_mix(&mut self) {
-        if self.mix_state.loading || self.mix_state.mix_id.is_empty() {
+        if self.mix_state.is_busy() || self.mix_state.mix_id.is_empty() {
             return;
         }
         self.mix_state.loading = true;
         self.mix_state.error = None;
+        self.mix_state.request_seq = self.mix_state.request_seq.wrapping_add(1);
         let _ = self.fetcher.send(FetchReq::MixPosts {
             mix_id: self.mix_state.mix_id.clone(),
             cursor: self.mix_state.cursor,
+            seq: self.mix_state.request_seq,
+            mode: MixFetchMode::Append,
+        });
+    }
+
+    fn request_earlier_mix(&mut self) {
+        if self.mix_state.is_busy()
+            || self.mix_state.mix_id.is_empty()
+            || self.mix_state.start_cursor <= 0
+        {
+            return;
+        }
+        let prev_cursor = (self.mix_state.start_cursor - MIX_PAGE_SIZE).max(0);
+        self.mix_state.loading_earlier = true;
+        self.mix_state.error = None;
+        self.mix_state.request_seq = self.mix_state.request_seq.wrapping_add(1);
+        let _ = self.fetcher.send(FetchReq::MixPosts {
+            mix_id: self.mix_state.mix_id.clone(),
+            cursor: prev_cursor,
+            seq: self.mix_state.request_seq,
+            mode: MixFetchMode::Prepend {
+                start_cursor: prev_cursor,
+            },
         });
     }
 
     fn return_from_mix(&mut self) {
+        self.mix_state.playing_item = None;
         let prev = self.mix_state.return_mode.take().unwrap_or(ViewMode::Feed);
         match prev {
             ViewMode::Following => {
@@ -1324,7 +1775,14 @@ impl PlayerApp {
                 self.play_collection_index(kind, idx, 0.0);
             }
             ViewMode::MixPlayer => {
-                if !self.mix_state.items.is_empty() {
+                if let Some(playing) = self.mix_state.playing_item.clone() {
+                    if let Some(pos) = self.mix_state.position_of_id(&playing.id) {
+                        self.play_mix_index(pos, 0.0);
+                    } else {
+                        self.mode = ViewMode::MixPlayer;
+                        self.load_video_item(&playing, 0.0);
+                    }
+                } else if !self.mix_state.items.is_empty() {
                     let idx = self.mix_state.index;
                     self.play_mix_index(idx, 0.0);
                 } else {
@@ -1438,7 +1896,19 @@ impl PlayerApp {
                 let list = self.collection(kind);
                 list.items.get(list.index + 1).cloned()
             }
-            ViewMode::MixPlayer => self.mix_state.items.get(self.mix_state.index + 1).cloned(),
+            ViewMode::MixPlayer => {
+                let cur_in_list = self.mix_state.playing_item.as_ref().is_none_or(|p| {
+                    self.mix_state
+                        .items
+                        .get(self.mix_state.index)
+                        .is_some_and(|it| it.id == p.id)
+                });
+                if cur_in_list {
+                    self.mix_state.items.get(self.mix_state.index + 1).cloned()
+                } else {
+                    None
+                }
+            }
             ViewMode::DirectPlayer | ViewMode::AuthorGrid | ViewMode::CollectionGrid(_) => None,
         };
 
@@ -2055,15 +2525,31 @@ impl PlayerApp {
                 }
             }
             ViewMode::MixPlayer => {
-                if self.mix_state.index + 1 < self.mix_state.items.len() {
-                    self.mix_state.pending_advance = false;
-                    self.play_mix_index(self.mix_state.index + 1, 1.0);
-                } else if self.mix_state.has_more {
-                    self.mix_state.pending_advance = true;
-                    self.request_more_mix();
-                    self.show_toast("正在加载合集后续分集…");
+                let cur_pos = self
+                    .mix_state
+                    .playing_item
+                    .as_ref()
+                    .and_then(|p| self.mix_state.position_of_id(&p.id))
+                    .or_else(|| {
+                        (self.mix_state.playing_item.is_none()
+                            && self.mix_state.index < self.mix_state.items.len())
+                        .then_some(self.mix_state.index)
+                    });
+                if let Some(pos) = cur_pos {
+                    if pos + 1 < self.mix_state.items.len() {
+                        self.mix_state.pending_advance = false;
+                        self.play_mix_index(pos + 1, 1.0);
+                    } else if self.mix_state.has_more {
+                        self.mix_state.pending_advance = true;
+                        self.request_more_mix();
+                        self.show_toast("正在加载合集后续分集…");
+                    } else {
+                        self.show_toast("已经是合集最后一集了");
+                    }
                 } else {
-                    self.show_toast("已经是合集最后一集了");
+                    self.locate_current_mix();
+                    self.mix_state.pending_advance = true;
+                    self.show_toast("正在定位合集后续分集…");
                 }
             }
             ViewMode::DirectPlayer => {
@@ -2107,11 +2593,32 @@ impl PlayerApp {
                 self.play_collection_index(kind, idx - 1, -1.0);
             }
             ViewMode::MixPlayer => {
-                if self.mix_state.index == 0 {
-                    self.show_toast("已经是合集第一集了");
-                    return;
+                let cur_pos = self
+                    .mix_state
+                    .playing_item
+                    .as_ref()
+                    .and_then(|p| self.mix_state.position_of_id(&p.id))
+                    .or_else(|| {
+                        (self.mix_state.playing_item.is_none()
+                            && self.mix_state.index < self.mix_state.items.len())
+                        .then_some(self.mix_state.index)
+                    });
+                if let Some(pos) = cur_pos {
+                    if pos > 0 {
+                        self.mix_state.pending_prev = false;
+                        self.play_mix_index(pos - 1, -1.0);
+                    } else if self.mix_state.start_cursor > 0 {
+                        self.mix_state.pending_prev = true;
+                        self.request_earlier_mix();
+                        self.show_toast("正在加载合集更早分集…");
+                    } else {
+                        self.show_toast("已经是合集第一集了");
+                    }
+                } else {
+                    self.locate_current_mix();
+                    self.mix_state.pending_prev = true;
+                    self.show_toast("正在定位合集更早分集…");
                 }
-                self.play_mix_index(self.mix_state.index - 1, -1.0);
             }
             ViewMode::DirectPlayer => {
                 self.show_toast("当前为链接直达视频 · 按 Esc 返回上一页");
@@ -2428,36 +2935,97 @@ impl PlayerApp {
                     eprintln!("follow feed: {err}");
                     self.following_list.error = Some(err);
                 }
-                FetchMsg::MixPosts { mix_id, page } => {
-                    if mix_id == self.mix_state.mix_id {
-                        self.mix_state.loading = false;
-                        self.mix_state.error = None;
+                FetchMsg::MixPosts {
+                    mix_id,
+                    seq,
+                    mode,
+                    page,
+                } => {
+                    if mix_id == self.mix_state.mix_id && seq == self.mix_state.request_seq {
+                        let in_mix_player = self.mode == ViewMode::MixPlayer;
                         let old_len = self.mix_state.items.len();
-                        for item in page.items {
-                            if item.id.is_empty()
-                                || self.mix_state.seen_ids.insert(item.id.clone())
-                            {
-                                self.mix_state.items.push(item);
-                            }
+                        let added = self.mix_state.apply_page(mode, page, in_mix_player);
+
+                        let target_found = self
+                            .mix_state
+                            .locate_target_id
+                            .as_deref()
+                            .is_some_and(|id| self.mix_state.position_of_id(id).is_some());
+                        if target_found {
+                            self.mix_state.locate_target_id = None;
+                            self.mix_state.locate_fallback_steps = 0;
+                            self.mix_state.scroll_to_current = true;
+                        } else if self.mix_state.should_step_back_for_locate() {
+                            self.mix_state.locate_fallback_steps -= 1;
+                            self.request_earlier_mix();
+                        } else if self.mix_state.locate_target_id.is_some() {
+                            self.mix_state.locate_target_id = None;
+                            self.mix_state.locate_fallback_steps = 0;
                         }
-                        self.mix_state.cursor = page.max_cursor;
-                        self.mix_state.has_more = page.has_more;
-                        if self.mode == ViewMode::MixPlayer {
-                            if self.mix_state.pending_advance
-                                && self.mix_state.items.len() > old_len
-                            {
-                                self.mix_state.pending_advance = false;
-                                self.play_mix_index(old_len, 1.0);
+
+                        if in_mix_player {
+                            let cur_pos = self
+                                .mix_state
+                                .playing_item
+                                .as_ref()
+                                .and_then(|p| self.mix_state.position_of_id(&p.id));
+                            if self.mix_state.pending_advance {
+                                if let Some(pos) = cur_pos {
+                                    if pos + 1 < self.mix_state.items.len() {
+                                        self.mix_state.pending_advance = false;
+                                        self.play_mix_index(pos + 1, 1.0);
+                                    } else if !self.mix_state.has_more && !self.mix_state.is_busy()
+                                    {
+                                        self.mix_state.pending_advance = false;
+                                        self.show_toast("已经是合集最后一集了");
+                                    }
+                                } else if matches!(mode, MixFetchMode::Append)
+                                    && self.mix_state.items.len() > old_len
+                                {
+                                    self.mix_state.pending_advance = false;
+                                    self.play_mix_index(old_len, 1.0);
+                                }
+                            } else if self.mix_state.pending_prev {
+                                if let Some(pos) = cur_pos {
+                                    if pos > 0 {
+                                        self.mix_state.pending_prev = false;
+                                        self.play_mix_index(pos - 1, -1.0);
+                                    } else if self.mix_state.start_cursor == 0
+                                        && !self.mix_state.is_busy()
+                                    {
+                                        self.mix_state.pending_prev = false;
+                                        self.show_toast("已经是合集第一集了");
+                                    }
+                                } else if added > 0 && self.mix_state.index > 0 {
+                                    self.mix_state.pending_prev = false;
+                                    self.play_mix_index(self.mix_state.index - 1, -1.0);
+                                } else if self.mix_state.start_cursor == 0
+                                    && !self.mix_state.is_busy()
+                                {
+                                    self.mix_state.pending_prev = false;
+                                    self.show_toast("已经是合集第一集了");
+                                }
                             } else {
                                 self.prewarm_next();
                             }
                         }
                     }
                 }
-                FetchMsg::MixPostsErr { mix_id, err } => {
-                    if mix_id == self.mix_state.mix_id {
-                        self.mix_state.loading = false;
+                FetchMsg::MixPostsErr {
+                    mix_id,
+                    seq,
+                    mode,
+                    err,
+                } => {
+                    if mix_id == self.mix_state.mix_id && seq == self.mix_state.request_seq {
+                        match mode {
+                            MixFetchMode::Append => self.mix_state.loading = false,
+                            MixFetchMode::Prepend { .. } => self.mix_state.loading_earlier = false,
+                        }
                         self.mix_state.pending_advance = false;
+                        self.mix_state.pending_prev = false;
+                        self.mix_state.locate_target_id = None;
+                        self.mix_state.locate_fallback_steps = 0;
                         eprintln!("mix posts: {err}");
                         self.mix_state.error = Some(err);
                     }
@@ -2535,6 +3103,42 @@ impl PlayerApp {
                     }
                     self.jump_modal.submitting = false;
                     self.jump_modal.error = Some(err);
+                }
+                FetchMsg::RefreshVideoUrlOk { item: fresh } => {
+                    self.stream_recovery.fetching_detail = false;
+                    self.apply_refreshed_video_urls(&fresh);
+                    if self.current().is_some_and(|c| c.id == fresh.id) {
+                        let candidates = fresh.resolve_candidate_urls(&self.quality_pref);
+                        let chosen = candidates
+                            .iter()
+                            .find(|u| !self.stream_recovery.tried_urls.contains(u.as_str()))
+                            .or_else(|| candidates.first())
+                            .cloned()
+                            .unwrap_or_else(|| fresh.resolve_url(&self.quality_pref).0.to_owned());
+                        if !chosen.is_empty() {
+                            self.stream_recovery.tried_urls.insert(chosen.clone());
+                            self.slide = None;
+                            self.current_load_seq = self.player.load_at(
+                                &fresh.id,
+                                &chosen,
+                                self.stream_recovery.resume_pos,
+                                self.stream_recovery.resume_paused,
+                                self.muted,
+                                self.volume,
+                                self.speed,
+                                !self.auto_next,
+                                self.settings.loudness_norm,
+                                fresh.loudness,
+                            );
+                        }
+                    }
+                }
+                FetchMsg::RefreshVideoUrlErr { aweme_id, err } => {
+                    self.stream_recovery.fetching_detail = false;
+                    eprintln!("refresh video url ({aweme_id}): {err}");
+                    if self.current().is_some_and(|c| c.id == aweme_id) {
+                        self.show_toast("视频流中断，刷新链接失败");
+                    }
                 }
             }
         }
@@ -3054,7 +3658,7 @@ impl PlayerApp {
                         .and_then(|it| it.mix.as_ref())
                         .map(|m| m.episode)
                         .filter(|&e| e > 0)
-                        .unwrap_or((self.mix_state.index + 1) as u32);
+                        .unwrap_or_else(|| self.mix_state.episode_number_at(self.mix_state.index));
                     format!("合集 · {} · 第 {} 集", self.mix_state.name, ep)
                 }
                 ViewMode::DirectPlayer => {
@@ -6800,6 +7404,8 @@ impl PlayerApp {
                     status.paused,
                     self.speed,
                     &self.settings.danmaku,
+                    &self.emojis,
+                    Some(&mut self.images),
                 );
             }
         }
@@ -7716,40 +8322,72 @@ impl PlayerApp {
         let has_mix_tab = cur_mix.is_some()
             || (self.mode == ViewMode::MixPlayer && !self.mix_state.mix_id.is_empty());
 
-        let comments_title = if self.comments.total > 0 {
-            format!("评论 {}", short_count(self.comments.total))
-        } else {
-            "评论".to_owned()
-        };
-
         let mut tx = header_rect.left() + 16.0;
         let mut switch_tab: Option<DrawerTab> = None;
 
         // Tab 1: 评论
         {
             let active = self.drawer_tab == DrawerTab::Comments || !has_mix_tab;
-            let col = if active {
+            let title_col = if active {
                 Color32::from_rgba_unmultiplied(255, 255, 255, 242)
             } else {
                 Color32::from_rgba_unmultiplied(255, 255, 255, 130)
             };
-            let g = clipped.layout_no_wrap(comments_title, bold_font(15.0), col);
-            let gw = g.size().x;
-            let gh = g.size().y;
+            let count_col = if active {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 128)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 92)
+            };
+            let title_font = if active {
+                bold_font(15.0)
+            } else {
+                FontId::proportional(14.5)
+            };
+            let title_g = clipped.layout_no_wrap("评论".to_owned(), title_font, title_col);
+            let title_w = title_g.size().x;
+            let title_h = title_g.size().y;
+
+            let count_g = (self.comments.total > 0).then(|| {
+                clipped.layout_no_wrap(
+                    short_count(self.comments.total),
+                    FontId::proportional(12.5),
+                    count_col,
+                )
+            });
+            let count_gap = if count_g.is_some() { 6.0 } else { 0.0 };
+            let count_w = count_g.as_ref().map_or(0.0, |g| g.size().x);
+            let total_w = title_w + count_gap + count_w;
+
             let tab_rect = Rect::from_min_size(
                 Pos2::new(tx - 4.0, header_rect.top() + 4.0),
-                Vec2::new(gw + 8.0, header_h - 8.0),
+                Vec2::new(total_w + 8.0, header_h - 8.0),
             );
-            let resp = ui.interact(tab_rect, ui.make_persistent_id("drawer_tab_comments"), Sense::click());
-            if resp.hovered() {
+            let resp = ui.interact(
+                tab_rect,
+                ui.make_persistent_id("drawer_tab_comments"),
+                if has_mix_tab { Sense::click() } else { Sense::hover() },
+            );
+            if has_mix_tab && resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
-            clipped.galley(Pos2::new(tx, header_rect.center().y - gh * 0.5 - 1.0), g, col);
-            if active {
-                let bar_w = 18.0;
+            clipped.galley(
+                Pos2::new(tx, header_rect.center().y - title_h * 0.5),
+                title_g,
+                title_col,
+            );
+            if let Some(cg) = count_g {
+                let ch = cg.size().y;
+                clipped.galley(
+                    Pos2::new(tx + title_w + count_gap, header_rect.center().y - ch * 0.5 + 1.0),
+                    cg,
+                    count_col,
+                );
+            }
+            if active && has_mix_tab {
+                let bar_w = 20.0;
                 clipped.rect_filled(
                     Rect::from_min_size(
-                        Pos2::new(tx + (gw - bar_w) * 0.5, header_rect.bottom() - 6.0),
+                        Pos2::new(tx + (title_w - bar_w) * 0.5, header_rect.bottom() - 2.5),
                         Vec2::new(bar_w, 2.5),
                     ),
                     CornerRadius::same(2),
@@ -7759,7 +8397,7 @@ impl PlayerApp {
             if resp.clicked() && !active {
                 switch_tab = Some(DrawerTab::Comments);
             }
-            tx += gw + 22.0;
+            tx += total_w + 22.0;
         }
 
         // Tab 2: 合集 (shown when the video belongs to a mix)
@@ -7770,7 +8408,12 @@ impl PlayerApp {
             } else {
                 Color32::from_rgba_unmultiplied(255, 255, 255, 130)
             };
-            let g = clipped.layout_no_wrap("合集".to_owned(), FontId::proportional(14.0), col);
+            let mix_font = if active {
+                bold_font(15.0)
+            } else {
+                FontId::proportional(14.5)
+            };
+            let g = clipped.layout_no_wrap("合集".to_owned(), mix_font, col);
             let gw = g.size().x;
             let gh = g.size().y;
             let tab_rect = Rect::from_min_size(
@@ -7781,12 +8424,12 @@ impl PlayerApp {
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
-            clipped.galley(Pos2::new(tx, header_rect.center().y - gh * 0.5 - 1.0), g, col);
+            clipped.galley(Pos2::new(tx, header_rect.center().y - gh * 0.5), g, col);
             if active {
-                let bar_w = 18.0;
+                let bar_w = 20.0;
                 clipped.rect_filled(
                     Rect::from_min_size(
-                        Pos2::new(tx + (gw - bar_w) * 0.5, header_rect.bottom() - 6.0),
+                        Pos2::new(tx + (gw - bar_w) * 0.5, header_rect.bottom() - 2.5),
                         Vec2::new(bar_w, 2.5),
                     ),
                     CornerRadius::same(2),
@@ -7810,9 +8453,9 @@ impl PlayerApp {
                 }
                 DrawerTab::Mix => {
                     if let Some(m) = cur_mix.clone() {
-                        if self.mix_state.mix_id != m.id || self.mix_state.items.is_empty() {
-                            self.load_mix(m, true);
-                        }
+                        self.ensure_mix_for_current(m);
+                    } else if self.mode == ViewMode::MixPlayer && !self.mix_state.items.is_empty() {
+                        self.mix_state.scroll_to_current = true;
                     }
                 }
             }
@@ -7873,7 +8516,7 @@ impl PlayerApp {
             .id_salt("guest_comments_scroll")
             .auto_shrink([false, false])
             .show(&mut body_ui, |ui| {
-                ui.add_space(6.0);
+                ui.add_space(10.0);
 
                 if self.comments.items.is_empty() {
                     ui.add_space(48.0);
@@ -7906,81 +8549,74 @@ impl PlayerApp {
                 }
 
                 let mut clicked_pic: Option<String> = None;
-                let inner_w = (ui.available_width() - 24.0).max(120.0);
-                for cm in &self.comments.items {
+                let avail_w = ui.available_width();
+                let left_pad = 12.0;
+                let av_size = 32.0;
+                let av_rad = av_size * 0.5;
+                let av_gap = 10.0;
+                let right_pad = 16.0;
+                let body_w = (avail_w - left_pad - av_size - av_gap - right_pad).max(80.0);
+                let item_count = self.comments.items.len();
+
+                for (idx, cm) in self.comments.items.iter().enumerate() {
                     let has_profile = !cm.author_sec_uid.is_empty();
                     ui.horizontal_top(|ui| {
-                        ui.add_space(10.0);
-                        let (av_rect, av_resp) = ui.allocate_exact_size(
-                            Vec2::splat(30.0),
-                            if has_profile { Sense::click() } else { Sense::hover() },
-                        );
-                        let av_c = av_rect.center();
-                        let av_near = ui.clip_rect().expand(220.0).intersects(av_rect);
-                        if let Some(tex) = av_near.then(|| self.images.get(&cm.avatar, 128)).flatten() {
-                            image_cache::paint_cover_image(
-                                ui.painter(),
-                                av_rect,
-                                CornerRadius::same(15),
-                                tex,
-                                Color32::WHITE,
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.add_space(left_pad);
+
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.add_space(2.0);
+                            let (av_rect, av_resp) = ui.allocate_exact_size(
+                                Vec2::splat(av_size),
+                                if has_profile { Sense::click() } else { Sense::hover() },
                             );
-                        } else {
-                            ui.painter().circle_filled(av_c, 15.0, author_color(&cm.author));
-                            let ch = cm
-                                .author
-                                .chars()
-                                .next()
-                                .map(|c| c.to_uppercase().to_string())
-                                .unwrap_or_else(|| "友".into());
-                            ui.painter().text(
-                                av_c,
-                                Align2::CENTER_CENTER,
-                                ch,
-                                FontId::proportional(13.0),
-                                Color32::WHITE,
-                            );
-                        }
-                        if has_profile {
-                            if av_resp.hovered() {
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                ui.painter().circle_stroke(
+                            let av_c = av_rect.center();
+                            let av_near = ui.clip_rect().expand(220.0).intersects(av_rect);
+                            if let Some(tex) =
+                                av_near.then(|| self.images.get(&cm.avatar, 128)).flatten()
+                            {
+                                image_cache::paint_cover_image(
+                                    ui.painter(),
+                                    av_rect,
+                                    CornerRadius::same(av_rad as u8),
+                                    tex,
+                                    Color32::WHITE,
+                                );
+                            } else {
+                                ui.painter().circle_filled(av_c, av_rad, author_color(&cm.author));
+                                let ch = cm
+                                    .author
+                                    .chars()
+                                    .next()
+                                    .map(|c| c.to_uppercase().to_string())
+                                    .unwrap_or_else(|| "友".into());
+                                ui.painter().text(
                                     av_c,
-                                    15.0,
-                                    Stroke::new(
-                                        1.5,
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 200),
-                                    ),
+                                    Align2::CENTER_CENTER,
+                                    ch,
+                                    FontId::proportional(13.0),
+                                    Color32::WHITE,
                                 );
                             }
-                            if av_resp.on_hover_text("查看 TA 的主页").clicked() {
-                                clicked_author = Some((
-                                    cm.author_sec_uid.clone(),
-                                    cm.author.clone(),
-                                    cm.avatar.clone(),
-                                ));
-                            }
-                        }
-
-                        ui.add_space(4.0);
-                        let body_w = (inner_w - 42.0).max(80.0);
-                        ui.vertical(|ui| {
-                            ui.set_max_width(body_w);
-                            ui.spacing_mut().item_spacing.y = 5.0;
-
-                            let name_resp = ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&cm.author)
-                                        .font(FontId::proportional(13.0))
-                                        .color(Color32::from_rgba_unmultiplied(255, 255, 255, 185)),
+                            let av_ring = if has_profile && av_resp.hovered() {
+                                Stroke::new(
+                                    1.5,
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 210),
                                 )
-                                .sense(if has_profile { Sense::click() } else { Sense::hover() }),
-                            );
+                            } else {
+                                Stroke::new(
+                                    1.0,
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+                                )
+                            };
+                            ui.painter().circle_stroke(av_c, av_rad, av_ring);
+
                             if has_profile {
-                                if name_resp.hovered() {
+                                if av_resp.hovered() {
                                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                 }
-                                if name_resp.on_hover_text("查看 TA 的主页").clicked() {
+                                if av_resp.on_hover_text("查看 TA 的主页").clicked() {
                                     clicked_author = Some((
                                         cm.author_sec_uid.clone(),
                                         cm.author.clone(),
@@ -7988,8 +8624,58 @@ impl PlayerApp {
                                     ));
                                 }
                             }
+                        });
+
+                        ui.add_space(av_gap);
+                        ui.vertical(|ui| {
+                            ui.set_width(body_w);
+                            ui.set_max_width(body_w);
+                            ui.spacing_mut().item_spacing.y = 0.0;
+
+                            let name_font = FontId::proportional(12.5);
+                            let name_normal = Color32::from_rgba_unmultiplied(255, 255, 255, 148);
+                            let name_hover = Color32::from_rgba_unmultiplied(255, 255, 255, 224);
+                            let mut name_job = egui::text::LayoutJob::single_section(
+                                cm.author.clone(),
+                                egui::TextFormat::simple(name_font.clone(), name_normal),
+                            );
+                            name_job.wrap = egui::text::TextWrapping {
+                                max_width: body_w,
+                                max_rows: 1,
+                                break_anywhere: true,
+                                overflow_character: Some('…'),
+                            };
+                            let name_galley = ui.painter().layout_job(name_job.clone());
+                            let name_size = Vec2::new(
+                                name_galley.size().x.min(body_w),
+                                name_galley.size().y.max(16.0),
+                            );
+                            let (name_rect, name_resp) = ui.allocate_exact_size(
+                                name_size,
+                                if has_profile { Sense::click() } else { Sense::hover() },
+                            );
+                            let hovered_name = has_profile && name_resp.hovered();
+                            if hovered_name {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                let mut hover_job = name_job;
+                                if let Some(sec) = hover_job.sections.first_mut() {
+                                    sec.format.color = name_hover;
+                                }
+                                let hover_galley = ui.painter().layout_job(hover_job);
+                                ui.painter().galley(name_rect.min, hover_galley, name_hover);
+                            } else {
+                                ui.painter().galley(name_rect.min, name_galley, name_normal);
+                            }
+                            if has_profile && name_resp.on_hover_text("查看 TA 的主页").clicked() {
+                                clicked_author = Some((
+                                    cm.author_sec_uid.clone(),
+                                    cm.author.clone(),
+                                    cm.avatar.clone(),
+                                ));
+                            }
 
                             if !cm.text.trim().is_empty() {
+                                ui.add_space(3.0);
                                 draw_comment_rich_text(
                                     ui,
                                     &cm.text,
@@ -8000,6 +8686,7 @@ impl PlayerApp {
                             }
 
                             if !cm.pics.is_empty() {
+                                ui.add_space(7.0);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = Vec2::splat(6.0);
                                     let single_pic = cm.pics.len() == 1;
@@ -8130,58 +8817,98 @@ impl PlayerApp {
                                 });
                             }
 
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                let mut meta = format_date(cm.created).unwrap_or_default();
-                                if !cm.place.is_empty() {
-                                    if !meta.is_empty() {
-                                        meta.push_str(" · ");
-                                    }
-                                    meta.push_str(&cm.place);
-                                }
-                                if !meta.is_empty() {
-                                    ui.label(
-                                        egui::RichText::new(meta)
-                                            .font(FontId::proportional(12.0))
-                                            .color(Color32::from_rgba_unmultiplied(
-                                                255, 255, 255, 135,
-                                            )),
-                                    );
-                                }
+                            ui.add_space(6.0);
+                            let (meta_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(body_w, 16.0), Sense::hover());
+                            let mp = ui.painter().with_clip_rect(meta_rect);
+                            let meta_font = FontId::proportional(11.5);
+                            let meta_col = Color32::from_rgba_unmultiplied(255, 255, 255, 108);
+                            let reply_col = Color32::from_rgba_unmultiplied(255, 255, 255, 134);
+                            let like_col = Color32::from_rgba_unmultiplied(255, 255, 255, 128);
+                            let cy = meta_rect.center().y;
 
-                                if cm.likes > 0 {
-                                    let (hr, _) =
-                                        ui.allocate_exact_size(Vec2::splat(13.5), Sense::hover());
+                            let like_galley = (cm.likes > 0).then(|| {
+                                mp.layout_no_wrap(
+                                    short_count(cm.likes),
+                                    meta_font.clone(),
+                                    like_col,
+                                )
+                            });
+                            let heart_size = 11.5;
+                            let heart_gap = 3.5;
+                            let like_total_w = like_galley
+                                .as_ref()
+                                .map_or(0.0, |g| heart_size + heart_gap + g.size().x);
+                            let left_limit = if like_galley.is_some() {
+                                (meta_rect.right() - like_total_w - 8.0).max(meta_rect.left())
+                            } else {
+                                meta_rect.right()
+                            };
+
+                            let mut lx = meta_rect.left();
+                            let mut meta = format_date(cm.created).unwrap_or_default();
+                            if !cm.place.is_empty() {
+                                if !meta.is_empty() {
+                                    meta.push_str(" · ");
+                                }
+                                meta.push_str(&cm.place);
+                            }
+                            if !meta.is_empty() {
+                                let g = mp.layout_no_wrap(meta, meta_font.clone(), meta_col);
+                                let gw = g.size().x;
+                                let gh = g.size().y;
+                                mp.galley(Pos2::new(lx, cy - gh * 0.5), g, meta_col);
+                                lx += gw + 10.0;
+                            }
+
+                            if cm.replies > 0 {
+                                let rg = mp.layout_no_wrap(
+                                    format!("{} 条回复", cm.replies),
+                                    meta_font.clone(),
+                                    reply_col,
+                                );
+                                let rw = rg.size().x;
+                                let rh = rg.size().y;
+                                if lx + rw <= left_limit + 2.0 {
+                                    mp.galley(Pos2::new(lx, cy - rh * 0.5), rg, reply_col);
+                                }
+                            }
+
+                            if let Some(lg) = like_galley {
+                                let start_x = meta_rect.right() - like_total_w;
+                                if start_x >= meta_rect.left() {
                                     ui_icons::paint_icon(
-                                        ui.painter(),
+                                        &mp,
                                         &self.icons.heart,
-                                        hr.center(),
-                                        13.0,
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 150),
+                                        Pos2::new(start_x + heart_size * 0.5, cy),
+                                        heart_size,
+                                        like_col,
                                         false,
                                     );
-                                    ui.label(
-                                        egui::RichText::new(short_count(cm.likes))
-                                            .font(FontId::proportional(12.0))
-                                            .color(Color32::from_rgba_unmultiplied(
-                                                255, 255, 255, 145,
-                                            )),
+                                    let lh = lg.size().y;
+                                    mp.galley(
+                                        Pos2::new(start_x + heart_size + heart_gap, cy - lh * 0.5),
+                                        lg,
+                                        like_col,
                                     );
                                 }
-
-                                if cm.replies > 0 {
-                                    ui.label(
-                                        egui::RichText::new(format!("{} 条回复", cm.replies))
-                                            .font(FontId::proportional(12.0))
-                                            .color(Color32::from_rgba_unmultiplied(
-                                                255, 255, 255, 135,
-                                            )),
-                                    );
-                                }
-                            });
+                            }
                         });
                     });
-                    ui.add_space(12.0);
+
+                    ui.add_space(10.0);
+                    if idx + 1 < item_count {
+                        let (div_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(avail_w, 1.0), Sense::hover());
+                        let div_y = div_rect.center().y;
+                        let div_left = div_rect.left() + left_pad + av_size + av_gap;
+                        let div_right = (div_rect.right() - right_pad).max(div_left);
+                        ui.painter().line_segment(
+                            [Pos2::new(div_left, div_y), Pos2::new(div_right, div_y)],
+                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 11)),
+                        );
+                        ui.add_space(10.0);
+                    }
                 }
 
                 ui.vertical_centered(|ui| {
@@ -8240,65 +8967,216 @@ impl PlayerApp {
     }
 
     fn draw_mix_drawer_body(&mut self, ui: &mut egui::Ui, body_rect: Rect) {
-        let current_id = self.current().map(|it| it.id.clone()).unwrap_or_default();
+        let cur_item = self.current().cloned();
+        let current_id = cur_item.as_ref().map(|it| it.id.clone()).unwrap_or_default();
+        let current_ep = cur_item
+            .as_ref()
+            .and_then(|it| it.mix.as_ref())
+            .map(|m| m.episode)
+            .filter(|&e| e > 0);
+        let current_in_list = self.mix_state.position_of_id(&current_id).is_some();
+        let current_belongs_to_mix = !current_id.is_empty()
+            && (current_in_list
+                || cur_item
+                    .as_ref()
+                    .and_then(|it| it.mix.as_ref())
+                    .is_some_and(|m| m.id == self.mix_state.mix_id));
+
         let mix_name = self.mix_state.name.clone();
         let mix_updated = self.mix_state.updated;
         let total = self.mix_state.items.len();
+        let start_cursor = self.mix_state.start_cursor;
         let loading = self.mix_state.loading;
+        let loading_earlier = self.mix_state.loading_earlier;
         let has_more = self.mix_state.has_more;
         let err_opt = self.mix_state.error.clone();
 
         let mut clicked_ep: Option<usize> = None;
         let mut want_more = false;
+        let mut want_earlier = false;
+        let mut want_from_start = false;
+        let mut want_locate_fetch = false;
+        let mut want_scroll_to_current = self.mix_state.scroll_to_current;
+        let mut scrolled_to_current = false;
 
-        let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body_rect));
+        // Pinned mix title bar + one-click locate button (always visible while scrolling)
+        let sub_header_h = 52.0;
+        let sub_header_rect = Rect::from_min_max(
+            body_rect.min,
+            Pos2::new(
+                body_rect.right(),
+                (body_rect.top() + sub_header_h).min(body_rect.bottom()),
+            ),
+        );
+        let scroll_rect = Rect::from_min_max(
+            Pos2::new(body_rect.left(), sub_header_rect.bottom() + 1.0),
+            body_rect.max,
+        );
+
+        {
+            let clipped = ui.painter().with_clip_rect(sub_header_rect);
+            let show_locate = current_belongs_to_mix && sub_header_rect.width() >= 180.0;
+            let locate_w = 64.0;
+            let locate_h = 26.0;
+            let right_reserve = if show_locate { locate_w + 18.0 } else { 12.0 };
+            let text_left = sub_header_rect.left() + 12.0;
+            let text_w = (sub_header_rect.width() - 12.0 - right_reserve).max(40.0);
+
+            let heading = if mix_name.is_empty() {
+                "合集选集".to_owned()
+            } else {
+                format!("合集 · {mix_name}")
+            };
+            let mut h_job = egui::text::LayoutJob::single_section(
+                heading.clone(),
+                egui::TextFormat::simple(bold_font(14.0), Color32::WHITE),
+            );
+            h_job.wrap = egui::text::TextWrapping {
+                max_width: text_w,
+                max_rows: 1,
+                break_anywhere: true,
+                overflow_character: Some('…'),
+            };
+            let h_galley = clipped.layout_job(h_job);
+            clipped.galley(
+                Pos2::new(text_left, sub_header_rect.top() + 8.0),
+                h_galley,
+                Color32::WHITE,
+            );
+
+            let sub = if total > 0 && start_cursor > 0 {
+                let first_ep = self.mix_state.episode_number_at(0);
+                let last_ep = self.mix_state.episode_number_at(total - 1);
+                if mix_updated > 0 {
+                    format!("更新至第 {mix_updated} 集 · 第 {first_ep}–{last_ep} 集")
+                } else {
+                    format!("第 {first_ep}–{last_ep} 集 · 已加载 {total} 集")
+                }
+            } else if mix_updated > 0 {
+                format!("更新至第 {mix_updated} 集 · 已加载 {total} 集")
+            } else if total > 0 {
+                format!("已加载 {total} 集")
+            } else {
+                "点击任意分集连续播放".to_owned()
+            };
+            let mut s_job = egui::text::LayoutJob::single_section(
+                sub,
+                egui::TextFormat::simple(
+                    FontId::proportional(11.5),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 125),
+                ),
+            );
+            s_job.wrap = egui::text::TextWrapping {
+                max_width: text_w,
+                max_rows: 1,
+                break_anywhere: true,
+                overflow_character: Some('…'),
+            };
+            let s_galley = clipped.layout_job(s_job);
+            clipped.galley(
+                Pos2::new(text_left, sub_header_rect.top() + 29.0),
+                s_galley,
+                Color32::WHITE,
+            );
+
+            if !mix_name.is_empty() {
+                let title_hit = Rect::from_min_size(
+                    Pos2::new(text_left, sub_header_rect.top() + 4.0),
+                    Vec2::new(text_w, sub_header_rect.height() - 8.0),
+                );
+                ui.interact(
+                    title_hit,
+                    ui.make_persistent_id("mix_header_title"),
+                    Sense::hover(),
+                )
+                .on_hover_text(heading);
+            }
+
+            if show_locate {
+                let locate_rect = Rect::from_min_size(
+                    Pos2::new(
+                        sub_header_rect.right() - locate_w - 10.0,
+                        sub_header_rect.center().y - locate_h * 0.5,
+                    ),
+                    Vec2::new(locate_w, locate_h),
+                );
+                let tip = match current_ep {
+                    Some(ep) => format!("定位到当前播放（第 {ep} 集）"),
+                    None => "定位到当前播放分集".to_owned(),
+                };
+                let loc_resp = ui
+                    .interact(
+                        locate_rect,
+                        ui.make_persistent_id("mix_locate_current"),
+                        Sense::click(),
+                    )
+                    .on_hover_text(tip);
+                if loc_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                let bg = if loc_resp.hovered() {
+                    Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 56)
+                } else {
+                    Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 28)
+                };
+                let border = if loc_resp.hovered() {
+                    Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 185)
+                } else {
+                    Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 105)
+                };
+                clipped.rect_filled(locate_rect, CornerRadius::same(13), bg);
+                clipped.rect_stroke(
+                    locate_rect,
+                    CornerRadius::same(13),
+                    Stroke::new(1.0, border),
+                    egui::StrokeKind::Inside,
+                );
+                let icon_center = Pos2::new(locate_rect.left() + 15.0, locate_rect.center().y);
+                ui_icons::draw_locate(&clipped, icon_center, 12.0, ui_icons::ACCENT);
+                clipped.text(
+                    Pos2::new(locate_rect.left() + 26.0, locate_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    "定位",
+                    FontId::proportional(11.5),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 236),
+                );
+                if loc_resp.clicked() {
+                    if current_in_list {
+                        want_scroll_to_current = true;
+                        self.mix_state.scroll_to_current = true;
+                    } else {
+                        want_locate_fetch = true;
+                    }
+                }
+            }
+
+            clipped.line_segment(
+                [
+                    Pos2::new(sub_header_rect.left() + 8.0, sub_header_rect.bottom() - 0.5),
+                    Pos2::new(sub_header_rect.right() - 8.0, sub_header_rect.bottom() - 0.5),
+                ],
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 14)),
+            );
+        }
+
+        if scroll_rect.height() < 24.0 {
+            if want_locate_fetch {
+                self.locate_current_mix();
+            }
+            return;
+        }
+
+        let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(scroll_rect));
         egui::ScrollArea::vertical()
             .id_salt("mix_episodes_scroll")
             .auto_shrink([false, false])
             .show(&mut body_ui, |ui| {
-                ui.add_space(8.0);
-
-                // Mix title header
-                ui.horizontal(|ui| {
-                    ui.add_space(12.0);
-                    ui.vertical(|ui| {
-                        ui.set_max_width((ui.available_width() - 20.0).max(120.0));
-                        ui.spacing_mut().item_spacing.y = 3.0;
-                        let heading = if mix_name.is_empty() {
-                            "合集选集".to_owned()
-                        } else {
-                            format!("合集 · {mix_name}")
-                        };
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(heading)
-                                    .font(FontId::proportional(14.5))
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            )
-                            .wrap(),
-                        );
-                        let sub = if mix_updated > 0 {
-                            format!("更新至第 {mix_updated} 集 · 已加载 {total} 集")
-                        } else if total > 0 {
-                            format!("已加载 {total} 集")
-                        } else {
-                            "点击任意分集连续播放".to_owned()
-                        };
-                        ui.label(
-                            egui::RichText::new(sub)
-                                .font(FontId::proportional(11.5))
-                                .color(Color32::from_rgba_unmultiplied(255, 255, 255, 125)),
-                        );
-                    });
-                });
-
-                ui.add_space(10.0);
+                ui.add_space(6.0);
 
                 if total == 0 {
                     ui.add_space(40.0);
                     ui.vertical_centered(|ui| {
-                        if loading {
+                        if loading || loading_earlier {
                             ui.label(
                                 egui::RichText::new("正在加载合集分集…")
                                     .font(FontId::proportional(13.0))
@@ -8325,6 +9203,36 @@ impl PlayerApp {
                     return;
                 }
 
+                // Earlier episodes bar when opened near a late episode (start_cursor > 0)
+                if start_cursor > 0 {
+                    ui.vertical_centered(|ui| {
+                        if loading_earlier {
+                            ui.label(
+                                egui::RichText::new("正在加载更早分集…")
+                                    .font(FontId::proportional(12.0))
+                                    .color(Color32::from_rgba_unmultiplied(255, 255, 255, 125)),
+                            );
+                        } else {
+                            ui.horizontal(|ui| {
+                                let show_from_start = start_cursor > MIX_PAGE_SIZE;
+                                let est_w = if show_from_start { 196.0 } else { 112.0 };
+                                let lead = ((ui.available_width() - est_w) * 0.5).max(8.0);
+                                ui.add_space(lead);
+                                if pill_button(ui, "加载更早分集") {
+                                    want_earlier = true;
+                                }
+                                if show_from_start {
+                                    ui.add_space(6.0);
+                                    if pill_button(ui, "从第 1 集") {
+                                        want_from_start = true;
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+
                 let row_w = (ui.available_width() - 16.0).max(160.0);
                 for idx in 0..total {
                     let ep = &self.mix_state.items[idx];
@@ -8332,12 +9240,7 @@ impl PlayerApp {
                     let ep_cover = ep.cover.clone();
                     let ep_desc = ep.desc.clone();
                     let ep_likes = ep.likes;
-                    let ep_num = ep
-                        .mix
-                        .as_ref()
-                        .map(|m| m.episode)
-                        .filter(|&e| e > 0)
-                        .unwrap_or((idx + 1) as u32);
+                    let ep_num = self.mix_state.episode_number_at(idx);
                     let is_playing = !current_id.is_empty() && ep_id == current_id;
 
                     ui.horizontal(|ui| {
@@ -8347,6 +9250,10 @@ impl PlayerApp {
                         let hovered = resp.hovered();
                         if hovered {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if is_playing && want_scroll_to_current {
+                            ui.scroll_to_rect(row_rect, Some(egui::Align::Center));
+                            scrolled_to_current = true;
                         }
 
                         let p = ui.painter();
@@ -8391,16 +9298,26 @@ impl PlayerApp {
                         }
 
                         // Episode badge bottom-left of thumb
+                        let badge_label = format!("第{ep_num}集");
+                        let badge_g = p.layout_no_wrap(
+                            badge_label,
+                            FontId::proportional(9.5),
+                            Color32::WHITE,
+                        );
+                        let badge_w = (badge_g.size().x + 8.0)
+                            .min(thumb_rect.width() - 8.0)
+                            .max(32.0);
                         let badge_rect = Rect::from_min_size(
                             Pos2::new(thumb_rect.left() + 4.0, thumb_rect.bottom() - 17.0),
-                            Vec2::new(38.0, 14.0),
+                            Vec2::new(badge_w, 14.0),
                         );
                         p.rect_filled(badge_rect, CornerRadius::same(4), Color32::from_black_alpha(165));
-                        p.text(
-                            badge_rect.center(),
-                            Align2::CENTER_CENTER,
-                            format!("第{ep_num}集"),
-                            FontId::proportional(9.5),
+                        p.galley(
+                            Pos2::new(
+                                badge_rect.center().x - badge_g.size().x * 0.5,
+                                badge_rect.center().y - badge_g.size().y * 0.5,
+                            ),
+                            badge_g,
                             Color32::WHITE,
                         );
 
@@ -8489,8 +9406,19 @@ impl PlayerApp {
                 ui.add_space(16.0);
             });
 
+        if scrolled_to_current {
+            self.mix_state.scroll_to_current = false;
+            ui.ctx().request_repaint();
+        }
+
         if let Some(idx) = clicked_ep {
             self.play_mix_index(idx, 0.0);
+        } else if want_locate_fetch {
+            self.locate_current_mix();
+        } else if want_earlier {
+            self.request_earlier_mix();
+        } else if want_from_start {
+            self.load_mix_from_beginning();
         } else if want_more {
             self.request_more_mix();
         }
@@ -9594,66 +10522,6 @@ impl PlayerApp {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum RichToken<'a> {
-    Text(&'a str),
-    Emoji { name: &'a str, url: &'a str },
-}
-
-fn split_emoji_tokens<'a>(
-    text: &'a str,
-    emojis: &'a HashMap<String, String>,
-) -> Vec<RichToken<'a>> {
-    if emojis.is_empty() || !text.contains('[') {
-        return vec![RichToken::Text(text)];
-    }
-    let mut out = Vec::new();
-    let bytes = text.as_bytes();
-    let mut seg_start = 0usize;
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        if bytes[i] == b'[' {
-            let mut end = None;
-            let mut char_count = 0usize;
-            for (off, ch) in text[i + 1..].char_indices() {
-                if ch == ']' {
-                    if char_count >= 1 && char_count <= 10 {
-                        end = Some(i + 1 + off);
-                    }
-                    break;
-                }
-                if ch == '[' || ch == '\n' || ch == '\r' || char_count >= 10 {
-                    break;
-                }
-                char_count += 1;
-            }
-            if let Some(close_idx) = end {
-                let candidate = &text[i..=close_idx];
-                if let Some(url) = emojis.get(candidate) {
-                    if i > seg_start {
-                        out.push(RichToken::Text(&text[seg_start..i]));
-                    }
-                    out.push(RichToken::Emoji {
-                        name: candidate,
-                        url: url.as_str(),
-                    });
-                    i = close_idx + 1;
-                    seg_start = i;
-                    continue;
-                }
-            }
-        }
-        let ch_len = text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-        i += ch_len;
-    }
-
-    if seg_start < text.len() {
-        out.push(RichToken::Text(&text[seg_start..]));
-    }
-    out
-}
-
 fn draw_comment_rich_text(
     ui: &mut egui::Ui,
     text: &str,
@@ -9661,17 +10529,20 @@ fn draw_comment_rich_text(
     emojis: &HashMap<String, String>,
     images: &mut image_cache::ImageCache,
 ) {
-    let font = bold_font(15.0);
-    let fg = Color32::from_rgba_unmultiplied(255, 255, 255, 248);
+    let font = FontId::proportional(14.0);
+    let fg = Color32::from_rgba_unmultiplied(255, 255, 255, 236);
+    let line_h = 21.0f32;
 
     let tokens = split_emoji_tokens(text, emojis);
     let has_emoji = tokens
         .iter()
         .any(|t| matches!(t, RichToken::Emoji { .. }));
     if !has_emoji {
-        ui.add(
-            egui::Label::new(egui::RichText::new(text).font(font).color(fg)).wrap(),
-        );
+        let mut fmt = egui::TextFormat::simple(font, fg);
+        fmt.line_height = Some(line_h);
+        let mut job = egui::text::LayoutJob::single_section(text.to_owned(), fmt);
+        job.wrap.max_width = max_w;
+        ui.add(egui::Label::new(job));
         return;
     }
 
@@ -9680,8 +10551,7 @@ fn draw_comment_rich_text(
         Emoji { line: usize, x: f32, name: &'a str, url: &'a str },
     }
 
-    let line_h = 23.5f32;
-    let emoji_size = 20.0f32;
+    let emoji_size = 17.5f32;
     let emoji_advance = emoji_size + 2.0;
     let painter = ui.painter();
     let mut char_w_cache: HashMap<char, f32> = HashMap::new();
@@ -9984,8 +10854,18 @@ impl eframe::App for PlayerApp {
         self.sync_prewarm_policy(&ctx, status);
 
         if !self.mode.is_grid()
+            && !self.current().is_some_and(douyin::FeedItem::is_album)
+            && status.stream_error
+            && status.load_seq == self.current_load_seq
+            && self.stream_recovery.handled_seq != self.current_load_seq
+        {
+            self.handle_stream_error(status);
+        }
+
+        if !self.mode.is_grid()
             && self.auto_next
             && !self.current().is_some_and(douyin::FeedItem::is_album)
+            && !status.stream_error
             && status.eof_reached
             && status.load_seq == self.current_load_seq
             && self.eof_handled_seq != self.current_load_seq
@@ -10718,4 +11598,139 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| Ok(Box::new(PlayerApp::new(cc)))),
     )
+}
+
+#[cfg(test)]
+mod mix_tests {
+    use super::*;
+
+    fn fake_mix_item(id: &str, episode: u32, updated: u32) -> douyin::FeedItem {
+        douyin::FeedItem {
+            id: id.to_owned(),
+            desc: format!("第 {episode} 集"),
+            author: "author".to_owned(),
+            author_sec_uid: String::new(),
+            play_url: String::new(),
+            backup_urls: Vec::new(),
+            qualities: Vec::new(),
+            cover: String::new(),
+            avatar: String::new(),
+            width: 0,
+            height: 0,
+            duration_ms: 0,
+            loudness: None,
+            created: 0,
+            likes: 0,
+            comments: 0,
+            collects: 0,
+            shares: 0,
+            liked: false,
+            saved: false,
+            mix: Some(douyin::MixInfo {
+                id: "m1".to_owned(),
+                name: "活着".to_owned(),
+                episode,
+                updated,
+            }),
+            album: None,
+        }
+    }
+
+    #[test]
+    fn initial_cursor_starts_near_late_episode() {
+        assert_eq!(mix_initial_cursor(0), 0);
+        assert_eq!(mix_initial_cursor(1), 0);
+        assert_eq!(mix_initial_cursor(4), 0);
+        assert_eq!(mix_initial_cursor(5), 1);
+        assert_eq!(mix_initial_cursor(52), 48);
+    }
+
+    #[test]
+    fn prepend_dedups_overlap_and_preserves_mix_player_index() {
+        let mut st = MixState {
+            mix_id: "m1".to_owned(),
+            start_cursor: 8,
+            cursor: 8,
+            ..Default::default()
+        };
+        let initial = douyin::AuthorPostsPage {
+            items: (9..=12).map(|e| fake_mix_item(&format!("v{e}"), e, 60)).collect(),
+            max_cursor: 12,
+            has_more: true,
+        };
+        assert_eq!(st.apply_page(MixFetchMode::Append, initial, false), 4);
+        st.index = 2; // v11
+        st.playing_item = Some(st.items[2].clone());
+        assert_eq!(st.updated, 60);
+
+        // Prepending from cursor 0 returns overlapping episodes 1..=10; v9 & v10 must be deduped.
+        let earlier = douyin::AuthorPostsPage {
+            items: (1..=10).map(|e| fake_mix_item(&format!("v{e}"), e, 60)).collect(),
+            max_cursor: 10,
+            has_more: true,
+        };
+        let added = st.apply_page(MixFetchMode::Prepend { start_cursor: 0 }, earlier, true);
+        assert_eq!(added, 8);
+        assert_eq!(st.start_cursor, 0);
+        assert_eq!(st.cursor, 12); // tail cursor untouched
+        assert!(st.has_more);
+        let ids: Vec<&str> = st.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12"]
+        );
+        // Active episode v11 shifted from index 2 to index 10.
+        assert_eq!(st.index, 10);
+        assert_eq!(st.items[st.index].id, "v11");
+    }
+
+    #[test]
+    fn locate_fallback_steps_back_only_when_overshot() {
+        let mut st = MixState {
+            mix_id: "m1".to_owned(),
+            start_cursor: 48,
+            cursor: 48,
+            locate_target_id: Some("v52".to_owned()),
+            locate_target_ep: 52,
+            locate_fallback_steps: 3,
+            ..Default::default()
+        };
+
+        // Case 1: deleted episodes caused cursor 48 to return episodes 56..60 -> overshoot!
+        st.apply_page(
+            MixFetchMode::Append,
+            douyin::AuthorPostsPage {
+                items: (56..=60).map(|e| fake_mix_item(&format!("v{e}"), e, 60)).collect(),
+                max_cursor: 60,
+                has_more: false,
+            },
+            false,
+        );
+        assert!(st.should_step_back_for_locate());
+
+        // Case 2: once v52 arrives via prepend, stepping back stops.
+        st.apply_page(
+            MixFetchMode::Prepend { start_cursor: 28 },
+            douyin::AuthorPostsPage {
+                items: (50..=55).map(|e| fake_mix_item(&format!("v{e}"), e, 60)).collect(),
+                max_cursor: 55,
+                has_more: true,
+            },
+            false,
+        );
+        assert!(!st.should_step_back_for_locate());
+        assert_eq!(st.position_of_id("v52"), Some(2));
+    }
+
+    #[test]
+    fn episode_number_fallback_accounts_for_start_cursor() {
+        let mut item = fake_mix_item("v49", 0, 60);
+        item.mix = None;
+        let st = MixState {
+            start_cursor: 48,
+            items: vec![item],
+            ..Default::default()
+        };
+        assert_eq!(st.episode_number_at(0), 49);
+    }
 }
