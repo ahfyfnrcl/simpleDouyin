@@ -698,6 +698,8 @@ struct CommentsState {
     total: u64,
     loading: bool,
     error: Option<String>,
+    item_heights: Vec<f32>,
+    heights_width_px: i32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -2441,8 +2443,11 @@ impl PlayerApp {
         if reset {
             self.comments.aweme_id = item.id.clone();
             self.comments.items.clear();
+            self.comments.item_heights.clear();
+            self.comments.heights_width_px = 0;
             if self.comments.items.capacity() > 64 {
                 self.comments.items.shrink_to_fit();
+                self.comments.item_heights.shrink_to_fit();
             }
             self.comments.cursor = 0;
             self.comments.has_more = false;
@@ -2763,7 +2768,14 @@ impl PlayerApp {
                         if page.total > 0 {
                             self.comments.total = page.total;
                         }
+                        let prev_len = self.comments.items.len();
+                        let appended = !page.items.is_empty();
                         self.comments.items.extend(page.items);
+                        if appended && prev_len > 0 && prev_len <= self.comments.item_heights.len()
+                        {
+                            // Previous last item now gets a trailing divider & spacing.
+                            self.comments.item_heights[prev_len - 1] = 0.0;
+                        }
                     }
                 }
                 FetchMsg::CommentsErr { aweme_id, err } => {
@@ -8557,8 +8569,31 @@ impl PlayerApp {
                 let right_pad = 16.0;
                 let body_w = (avail_w - left_pad - av_size - av_gap - right_pad).max(80.0);
                 let item_count = self.comments.items.len();
+                let body_w_px = body_w.round() as i32;
+                if self.comments.heights_width_px != body_w_px {
+                    self.comments.item_heights.clear();
+                    self.comments.heights_width_px = body_w_px;
+                }
+                if self.comments.item_heights.len() != item_count {
+                    self.comments.item_heights.resize(item_count, 0.0);
+                }
+                let cull_clip = ui.clip_rect().expand(260.0);
+                let CommentsState {
+                    items: comment_items,
+                    item_heights,
+                    ..
+                } = &mut self.comments;
 
-                for (idx, cm) in self.comments.items.iter().enumerate() {
+                for (idx, cm) in comment_items.iter().enumerate() {
+                    let item_top = ui.cursor().top();
+                    let cached_h = item_heights[idx];
+                    if cached_h > 0.0
+                        && (item_top + cached_h < cull_clip.top()
+                            || item_top > cull_clip.bottom())
+                    {
+                        ui.add_space(cached_h);
+                        continue;
+                    }
                     let has_profile = !cm.author_sec_uid.is_empty();
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
@@ -8909,6 +8944,8 @@ impl PlayerApp {
                         );
                         ui.add_space(10.0);
                     }
+                    let measured_h = (ui.cursor().top() - item_top).max(1.0);
+                    item_heights[idx] = measured_h;
                 }
 
                 ui.vertical_centered(|ui| {
@@ -9234,19 +9271,33 @@ impl PlayerApp {
                 }
 
                 let row_w = (ui.available_width() - 16.0).max(160.0);
+                let row_h = 66.0;
+                let row_gap = 3.0;
+                let cull_clip = ui.clip_rect().expand(220.0);
                 for idx in 0..total {
+                    let is_playing =
+                        !current_id.is_empty() && self.mix_state.items[idx].id == current_id;
+                    let row_top = ui.cursor().top();
+                    if row_top + row_h < cull_clip.top() || row_top > cull_clip.bottom() {
+                        let (_, rect) = ui.allocate_space(Vec2::new(row_w + 8.0, row_h));
+                        if is_playing && want_scroll_to_current {
+                            ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                            scrolled_to_current = true;
+                        }
+                        ui.add_space(row_gap);
+                        continue;
+                    }
                     let ep = &self.mix_state.items[idx];
                     let ep_id = ep.id.clone();
                     let ep_cover = ep.cover.clone();
                     let ep_desc = ep.desc.clone();
                     let ep_likes = ep.likes;
                     let ep_num = self.mix_state.episode_number_at(idx);
-                    let is_playing = !current_id.is_empty() && ep_id == current_id;
 
                     ui.horizontal(|ui| {
                         ui.add_space(8.0);
                         let (row_rect, resp) =
-                            ui.allocate_exact_size(Vec2::new(row_w, 66.0), Sense::click());
+                            ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
                         let hovered = resp.hovered();
                         if hovered {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -10547,101 +10598,106 @@ fn draw_comment_rich_text(
     }
 
     enum PlacedRun<'a> {
-        Text { line: usize, x: f32, s: String },
+        Text { line: usize, x: f32, s: &'a str },
         Emoji { line: usize, x: f32, name: &'a str, url: &'a str },
     }
 
     let emoji_size = 17.5f32;
     let emoji_advance = emoji_size + 2.0;
-    let painter = ui.painter();
-    let mut char_w_cache: HashMap<char, f32> = HashMap::new();
-    let mut measure_char = |ch: char| -> f32 {
-        *char_w_cache.entry(ch).or_insert_with(|| {
-            let mut buf = [0u8; 4];
-            let s = ch.encode_utf8(&mut buf);
-            painter
-                .layout_no_wrap(s.to_owned(), font.clone(), fg)
-                .size()
-                .x
-        })
-    };
 
     let mut runs: Vec<PlacedRun<'_>> = Vec::new();
     let mut line = 0usize;
     let mut cur_x = 0.0f32;
 
-    for tok in tokens {
-        match tok {
-            RichToken::Text(s) => {
-                let mut seg = String::new();
-                let mut seg_x = cur_x;
-                for ch in s.chars() {
-                    if ch == '\r' {
-                        continue;
-                    }
-                    if ch == '\n' {
-                        if !seg.is_empty() {
-                            runs.push(PlacedRun::Text {
-                                line,
-                                x: seg_x,
-                                s: std::mem::take(&mut seg),
-                            });
+    ui.ctx().fonts_mut(|fonts| {
+        for tok in tokens {
+            match tok {
+                RichToken::Text(s) => {
+                    let mut seg_start: Option<usize> = None;
+                    let mut seg_x = cur_x;
+                    for (byte_idx, ch) in s.char_indices() {
+                        if ch == '\r' {
+                            if let Some(start) = seg_start.take() {
+                                runs.push(PlacedRun::Text {
+                                    line,
+                                    x: seg_x,
+                                    s: &s[start..byte_idx],
+                                });
+                            }
+                            continue;
                         }
-                        line += 1;
-                        cur_x = 0.0;
-                        seg_x = 0.0;
-                        continue;
-                    }
-                    let cw = measure_char(ch);
-                    if cur_x > 0.0 && cur_x + cw > max_w {
-                        if !seg.is_empty() {
-                            runs.push(PlacedRun::Text {
-                                line,
-                                x: seg_x,
-                                s: std::mem::take(&mut seg),
-                            });
+                        if ch == '\n' {
+                            if let Some(start) = seg_start.take() {
+                                runs.push(PlacedRun::Text {
+                                    line,
+                                    x: seg_x,
+                                    s: &s[start..byte_idx],
+                                });
+                            }
+                            line += 1;
+                            cur_x = 0.0;
+                            seg_x = 0.0;
+                            continue;
                         }
-                        line += 1;
-                        cur_x = 0.0;
-                        seg_x = 0.0;
+                        let cw = fonts.glyph_width(&font, ch);
+                        if cur_x > 0.0 && cur_x + cw > max_w {
+                            if let Some(start) = seg_start.take() {
+                                runs.push(PlacedRun::Text {
+                                    line,
+                                    x: seg_x,
+                                    s: &s[start..byte_idx],
+                                });
+                            }
+                            line += 1;
+                            cur_x = 0.0;
+                            seg_x = 0.0;
+                        }
+                        if seg_start.is_none() {
+                            seg_start = Some(byte_idx);
+                            seg_x = cur_x;
+                        }
+                        cur_x += cw;
                     }
-                    if seg.is_empty() {
-                        seg_x = cur_x;
+                    if let Some(start) = seg_start {
+                        runs.push(PlacedRun::Text {
+                            line,
+                            x: seg_x,
+                            s: &s[start..],
+                        });
                     }
-                    seg.push(ch);
-                    cur_x += cw;
                 }
-                if !seg.is_empty() {
-                    runs.push(PlacedRun::Text {
+                RichToken::Emoji { name, url } => {
+                    if cur_x > 0.0 && cur_x + emoji_advance > max_w {
+                        line += 1;
+                        cur_x = 0.0;
+                    }
+                    runs.push(PlacedRun::Emoji {
                         line,
-                        x: seg_x,
-                        s: seg,
+                        x: cur_x,
+                        name,
+                        url,
                     });
+                    cur_x += emoji_advance;
                 }
-            }
-            RichToken::Emoji { name, url } => {
-                if cur_x > 0.0 && cur_x + emoji_advance > max_w {
-                    line += 1;
-                    cur_x = 0.0;
-                }
-                runs.push(PlacedRun::Emoji {
-                    line,
-                    x: cur_x,
-                    name,
-                    url,
-                });
-                cur_x += emoji_advance;
             }
         }
-    }
+    });
 
     let total_h = ((line + 1) as f32) * line_h;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(max_w, total_h), Sense::hover());
+    let is_visible = ui.is_rect_visible(rect);
+    let near_visible = ui.clip_rect().expand(220.0).intersects(rect);
+    if !is_visible && !near_visible {
+        return;
+    }
     let p = ui.painter();
 
     for run in runs {
         match run {
             PlacedRun::Text { line, x, s } => {
+                if !is_visible {
+                    continue;
+                }
                 let y = rect.top() + (line as f32) * line_h + line_h * 0.5;
                 p.text(
                     Pos2::new(rect.left() + x, y),
@@ -10652,6 +10708,10 @@ fn draw_comment_rich_text(
                 );
             }
             PlacedRun::Emoji { line, x, name, url } => {
+                if !is_visible {
+                    images.get_with_animate(url, 96, false);
+                    continue;
+                }
                 let cy = rect.top() + (line as f32) * line_h + line_h * 0.5;
                 let er = Rect::from_center_size(
                     Pos2::new(rect.left() + x + emoji_size * 0.5 + 1.0, cy),
