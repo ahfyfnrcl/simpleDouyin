@@ -5,10 +5,10 @@
   #define MyAppName "simpleDouyin"
 #endif
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.7"
+  #define MyAppVersion "0.1.8"
 #endif
 #ifndef MyAppFileVersion
-  #define MyAppFileVersion "0.1.7.0"
+  #define MyAppFileVersion "0.1.8.0"
 #endif
 #ifndef MyAppExeName
   #define MyAppExeName "simpleDouyin.exe"
@@ -20,13 +20,13 @@
   #define MyAppURL "https://github.com/ahfyfnrcl/simpleDouyin"
 #endif
 #ifndef StageDir
-  #define StageDir "..\dist\simpleDouyin-v0.1.7-windows-x86_64"
+  #define StageDir "..\dist\simpleDouyin-v0.1.8-windows-x86_64"
 #endif
 #ifndef OutputDirPath
   #define OutputDirPath "..\dist"
 #endif
 #ifndef OutputBaseName
-  #define OutputBaseName "simpleDouyin-v0.1.7-windows-x86_64-setup"
+  #define OutputBaseName "simpleDouyin-v0.1.8-windows-x86_64-setup"
 #endif
 
 [Setup]
