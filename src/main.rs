@@ -46,6 +46,8 @@ enum FetchReq {
     AuthorLikes { sec_uid: String, max_cursor: i64 },
     AuthorCollects { sec_uid: String, cursor: i64 },
     LoginCookie { raw: String },
+    SwitchAccount { sec_uid: String },
+    RemoveAccount { sec_uid: String },
     Logout,
     LikedPosts { sec_uid: String, max_cursor: i64 },
     CollectedPosts { cursor: i64 },
@@ -68,10 +70,26 @@ enum FetchReq {
 }
 
 enum FetchMsg {
-    SessionRestored(douyin::AuthorProfile),
-    LoginOk(douyin::AuthorProfile),
+    SessionRestored(douyin::SessionRestoreResult),
+    LoginOk {
+        profile: douyin::AuthorProfile,
+        accounts: Vec<douyin::SavedAccount>,
+    },
     LoginErr(String),
-    LoggedOut,
+    AccountSwitched {
+        profile: douyin::AuthorProfile,
+        accounts: Vec<douyin::SavedAccount>,
+    },
+    AccountSwitchErr {
+        err: String,
+    },
+    AccountRemoved {
+        was_active: bool,
+        accounts: Vec<douyin::SavedAccount>,
+    },
+    LoggedOut {
+        accounts: Vec<douyin::SavedAccount>,
+    },
     FeedPage(Vec<douyin::FeedItem>),
     FeedErr(String),
     CommentsPage {
@@ -182,7 +200,13 @@ struct RequestVersions {
 
 impl RequestVersions {
     fn register(&mut self, req: &FetchReq) -> Option<RequestToken> {
-        if matches!(req, FetchReq::LoginCookie { .. } | FetchReq::Logout) {
+        if matches!(
+            req,
+            FetchReq::LoginCookie { .. }
+                | FetchReq::SwitchAccount { .. }
+                | FetchReq::RemoveAccount { .. }
+                | FetchReq::Logout
+        ) {
             // Session changes stay FIFO and are never coalesced. Since the worker
             // is serial, older authenticated results arrive before login/logout.
             return None;
@@ -249,10 +273,14 @@ fn spawn_fetcher(ctx: egui::Context) -> (Fetcher, Receiver<FetchResponse>) {
     std::thread::spawn(move || {
         let mut client = match douyin::Client::new() {
             Ok(mut c) => {
-                if let Some(profile) = c.try_restore_session() {
+                let restored = c.try_restore_session();
+                if restored.active.is_some()
+                    || !restored.accounts.is_empty()
+                    || restored.expired_nickname.is_some()
+                {
                     let _ = msg_tx.send(FetchResponse {
                         token: None,
-                        msg: FetchMsg::SessionRestored(profile),
+                        msg: FetchMsg::SessionRestored(restored),
                     });
                 }
                 Some(c)
@@ -302,12 +330,23 @@ fn spawn_fetcher(ctx: egui::Context) -> (Fetcher, Receiver<FetchResponse>) {
                     Err(err) => FetchMsg::AuthorCollectsErr { sec_uid, err },
                 },
                 FetchReq::LoginCookie { raw } => match c.set_login_cookie(&raw) {
-                    Ok(profile) => FetchMsg::LoginOk(profile),
+                    Ok((profile, accounts)) => FetchMsg::LoginOk { profile, accounts },
                     Err(err) => FetchMsg::LoginErr(err),
                 },
+                FetchReq::SwitchAccount { sec_uid } => match c.switch_account(&sec_uid) {
+                    Ok((profile, accounts)) => FetchMsg::AccountSwitched { profile, accounts },
+                    Err(err) => FetchMsg::AccountSwitchErr { err },
+                },
+                FetchReq::RemoveAccount { sec_uid } => {
+                    let (was_active, accounts) = c.remove_account(&sec_uid);
+                    FetchMsg::AccountRemoved {
+                        was_active,
+                        accounts,
+                    }
+                }
                 FetchReq::Logout => {
-                    c.logout();
-                    FetchMsg::LoggedOut
+                    let accounts = c.switch_to_guest();
+                    FetchMsg::LoggedOut { accounts }
                 }
                 FetchReq::LikedPosts {
                     sec_uid,
@@ -863,6 +902,8 @@ struct PlayerApp {
 
     // Login / account state (Cookie mode)
     me: Option<douyin::AuthorProfile>,
+    saved_accounts: Vec<douyin::SavedAccount>,
+    switching_account: Option<String>,
     login_modal: LoginModalState,
     jump_modal: JumpModalState,
     account_menu_open: bool,
@@ -965,6 +1006,8 @@ impl PlayerApp {
             feed_paused_by_subview: false,
             prewarm_policy: playback_idle::PrewarmPolicy::default(),
             me: None,
+            saved_accounts: Vec::new(),
+            switching_account: None,
             login_modal: LoginModalState::default(),
             jump_modal: JumpModalState::default(),
             account_menu_open: false,
@@ -2382,7 +2425,95 @@ impl PlayerApp {
 
     fn logout(&mut self) {
         self.account_menu_open = false;
+        self.switching_account = None;
         let _ = self.fetcher.send(FetchReq::Logout);
+    }
+
+    fn switch_account(&mut self, sec_uid: String, label: &str) {
+        if self.me.as_ref().is_some_and(|m| m.sec_uid == sec_uid) {
+            self.account_menu_open = false;
+            return;
+        }
+        if self.switching_account.is_some() {
+            return;
+        }
+        self.account_menu_open = false;
+        self.switching_account = Some(sec_uid.clone());
+        let name = if label.trim().is_empty() { "目标账号" } else { label };
+        self.show_toast(format!("正在切换到 {}…", name));
+        let _ = self.fetcher.send(FetchReq::SwitchAccount { sec_uid });
+    }
+
+    fn remove_saved_account(&mut self, sec_uid: String) {
+        if self.switching_account.as_deref() == Some(sec_uid.as_str()) {
+            self.switching_account = None;
+        }
+        let _ = self.fetcher.send(FetchReq::RemoveAccount { sec_uid });
+    }
+
+    fn apply_logged_in_account(
+        &mut self,
+        profile: douyin::AuthorProfile,
+        accounts: Vec<douyin::SavedAccount>,
+        toast: String,
+    ) {
+        self.me = Some(profile);
+        self.saved_accounts = accounts;
+        self.switching_account = None;
+        self.liked_list.clear();
+        self.collected_list.clear();
+        self.following_list.clear();
+
+        match self.mode {
+            ViewMode::CollectionGrid(kind) => {
+                self.request_more_collection(kind, true);
+            }
+            ViewMode::CollectionPlayer(kind) => {
+                self.player.set_paused(true);
+                self.standby.stop();
+                self.mode = ViewMode::CollectionGrid(kind);
+                self.request_more_collection(kind, true);
+            }
+            ViewMode::Following => {
+                self.request_more_following(true);
+            }
+            ViewMode::AuthorGrid if !self.author_page.sec_uid.is_empty() => {
+                let sec_uid = self.author_page.sec_uid.clone();
+                self.author_page.posts.clear();
+                self.author_page.seen_post_ids.clear();
+                self.author_page.max_cursor = 0;
+                self.author_page.has_more = false;
+                self.author_page.posts_loading = true;
+                self.author_page.posts_error = None;
+                let _ = self.fetcher.send(FetchReq::AuthorPosts {
+                    sec_uid,
+                    max_cursor: 0,
+                });
+            }
+            _ => {}
+        }
+
+        if let Some(action) = self.login_modal.pending_after_login.take() {
+            match action {
+                PendingLoginAction::Collection(kind) => self.open_collection(kind),
+                PendingLoginAction::Following => self.open_following(),
+            }
+        }
+        self.show_toast(toast);
+    }
+
+    fn clear_active_account_state(&mut self) {
+        self.me = None;
+        self.switching_account = None;
+        self.liked_list.clear();
+        self.collected_list.clear();
+        self.following_list.clear();
+        if matches!(
+            self.mode,
+            ViewMode::CollectionGrid(_) | ViewMode::CollectionPlayer(_) | ViewMode::Following
+        ) {
+            self.return_to_feed();
+        }
     }
 
     fn return_to_author_grid(&mut self) {
@@ -2660,16 +2791,25 @@ impl PlayerApp {
                 continue;
             }
             match msg {
-                FetchMsg::SessionRestored(profile) => {
-                    let name = profile.nickname.clone();
-                    self.me = Some(profile);
-                    if !name.is_empty() {
-                        self.show_toast(format!("已自动恢复登录：{}", name));
+                FetchMsg::SessionRestored(restored) => {
+                    self.saved_accounts = restored.accounts;
+                    if let Some(profile) = restored.active {
+                        let name = profile.nickname.clone();
+                        self.me = Some(profile);
+                        if !name.is_empty() {
+                            self.show_toast(format!("已自动恢复登录：{}", name));
+                        }
+                    } else if let Some(expired_name) = restored.expired_nickname {
+                        let label = if expired_name.trim().is_empty() {
+                            "上次登录账号"
+                        } else {
+                            &expired_name
+                        };
+                        self.show_toast(format!("「{}」登录已过期，请重新登录", label));
                     }
                 }
-                FetchMsg::LoginOk(profile) => {
+                FetchMsg::LoginOk { profile, accounts } => {
                     let name = profile.nickname.clone();
-                    self.me = Some(profile);
                     self.login_modal.submitting = false;
                     self.login_modal.browser_session = None;
                     self.login_modal.browser_status = None;
@@ -2677,53 +2817,45 @@ impl PlayerApp {
                     self.login_modal.open = false;
                     self.login_modal.error = None;
                     self.login_modal.cookie_input.clear();
-                    self.liked_list.clear();
-                    self.collected_list.clear();
-                    self.following_list.clear();
-
-                    // If the user hit the guest pagination wall on an author's page,
-                    // immediately refresh that author's posts with logged-in pagination.
-                    if self.mode == ViewMode::AuthorGrid && !self.author_page.sec_uid.is_empty() {
-                        let sec_uid = self.author_page.sec_uid.clone();
-                        self.author_page.posts.clear();
-                        self.author_page.seen_post_ids.clear();
-                        self.author_page.max_cursor = 0;
-                        self.author_page.has_more = false;
-                        self.author_page.posts_loading = true;
-                        self.author_page.posts_error = None;
-                        let _ = self.fetcher.send(FetchReq::AuthorPosts {
-                            sec_uid,
-                            max_cursor: 0,
-                        });
-                    }
-
-                    if let Some(action) = self.login_modal.pending_after_login.take() {
-                        match action {
-                            PendingLoginAction::Collection(kind) => self.open_collection(kind),
-                            PendingLoginAction::Following => self.open_following(),
-                        }
-                    }
-                    self.show_toast(format!("登录成功：{}", name));
+                    self.apply_logged_in_account(profile, accounts, format!("登录成功：{}", name));
                 }
                 FetchMsg::LoginErr(err) => {
                     self.login_modal.submitting = false;
                     self.login_modal.browser_status = None;
                     self.login_modal.error = Some(err);
                 }
-                FetchMsg::LoggedOut => {
-                    self.me = None;
-                    self.liked_list.clear();
-                    self.collected_list.clear();
-                    self.following_list.clear();
-                    if matches!(
-                        self.mode,
-                        ViewMode::CollectionGrid(_)
-                            | ViewMode::CollectionPlayer(_)
-                            | ViewMode::Following
-                    ) {
-                        self.return_to_feed();
+                FetchMsg::AccountSwitched { profile, accounts } => {
+                    let name = profile.nickname.clone();
+                    self.apply_logged_in_account(
+                        profile,
+                        accounts,
+                        format!("已切换到账号：{}", name),
+                    );
+                }
+                FetchMsg::AccountSwitchErr { err } => {
+                    self.switching_account = None;
+                    self.show_toast(err);
+                }
+                FetchMsg::AccountRemoved {
+                    was_active,
+                    accounts,
+                } => {
+                    self.saved_accounts = accounts;
+                    if was_active {
+                        self.clear_active_account_state();
+                        self.show_toast("已移除当前账号并切回游客模式");
+                    } else {
+                        self.show_toast("已移除该已保存账号");
                     }
-                    self.show_toast("已退出登录，切回游客模式");
+                }
+                FetchMsg::LoggedOut { accounts } => {
+                    self.saved_accounts = accounts;
+                    self.clear_active_account_state();
+                    if self.saved_accounts.is_empty() {
+                        self.show_toast("已退出登录，切回游客模式");
+                    } else {
+                        self.show_toast("已切回游客模式，可随时从右上角一键切回账号");
+                    }
                 }
                 FetchMsg::FeedPage(items) => {
                     self.fetching = false;
@@ -3886,20 +4018,28 @@ impl PlayerApp {
             }
             pill_rect.left()
         } else {
+            let has_saved = !self.saved_accounts.is_empty();
+            let is_switching = self.switching_account.is_some();
+            let btn_w = if has_saved { 96.0 } else { 92.0 };
             let login_rect = Rect::from_min_size(
-                Pos2::new(right_edge - 92.0, bar_rect.center().y - 14.0),
-                Vec2::new(92.0, 28.0),
+                Pos2::new(right_edge - btn_w, bar_rect.center().y - 14.0),
+                Vec2::new(btn_w, 28.0),
             );
+            let tip = if has_saved {
+                "点击快速切换已保存账号，或扫码/导入添加新账号"
+            } else {
+                "扫码或导入浏览器 Cookie 登录，解锁全部作品翻页、我的喜欢与收藏"
+            };
             let resp = ui
                 .interact(login_rect, ui.make_persistent_id("top_login_btn"), Sense::click())
-                .on_hover_text("扫码或导入浏览器 Cookie 登录，解锁全部作品翻页、我的喜欢与收藏");
+                .on_hover_text(tip);
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             painter.rect_filled(
                 login_rect,
                 CornerRadius::same(14),
-                if resp.hovered() {
+                if (has_saved && self.account_menu_open) || resp.hovered() {
                     Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 58)
                 } else {
                     Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 34)
@@ -3911,16 +4051,27 @@ impl PlayerApp {
                 Stroke::new(1.0, Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 130)),
                 egui::StrokeKind::Inside,
             );
+            let label = if is_switching {
+                "切换中…"
+            } else if has_saved {
+                "游客 · 切号"
+            } else {
+                "登录 · Cookie"
+            };
             painter.text(
                 login_rect.center(),
                 Align2::CENTER_CENTER,
-                "登录 · Cookie",
+                label,
                 FontId::proportional(12.0),
                 Color32::from_rgba_unmultiplied(255, 255, 255, 238),
             );
             if resp.clicked() {
-                self.login_modal.pending_after_login = None;
-                self.open_login_modal();
+                if has_saved {
+                    self.account_menu_open = !self.account_menu_open;
+                } else {
+                    self.login_modal.pending_after_login = None;
+                    self.open_login_modal();
+                }
             }
             login_rect.left()
         };
@@ -5569,18 +5720,23 @@ impl PlayerApp {
         if !self.account_menu_open {
             return;
         }
-        let Some(me) = self.me.clone() else {
+        let me = self.me.clone();
+        let saved_accounts = self.saved_accounts.clone();
+        if me.is_none() && saved_accounts.is_empty() {
             self.account_menu_open = false;
             return;
-        };
+        }
+        let switching_uid = self.switching_account.clone();
 
         let mut close_menu = false;
         let mut go_collection: Option<CollectionKind> = None;
         let mut go_self_works = false;
         let mut open_cookie_modal = false;
         let mut do_logout = false;
+        let mut switch_to: Option<(String, String)> = None;
+        let mut remove_uid: Option<String> = None;
 
-        let panel_w = 248.0;
+        let panel_w = 272.0;
         let area_resp = egui::Area::new(id)
             .order(egui::Order::Foreground)
             .fixed_pos(Pos2::new((right_x - panel_w).max(12.0), top_y))
@@ -5592,46 +5748,6 @@ impl PlayerApp {
                     .inner_margin(egui::Margin::same(12))
                     .show(ui, |ui| {
                         ui.set_width(panel_w - 24.0);
-
-                        // User summary header
-                        ui.horizontal(|ui| {
-                            let (av_rect, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
-                            if let Some(tex) = self.images.get(&me.avatar, 128) {
-                                image_cache::paint_cover_image(
-                                    ui.painter(),
-                                    av_rect,
-                                    CornerRadius::same(19),
-                                    tex,
-                                    Color32::WHITE,
-                                );
-                            } else {
-                                ui.painter().circle_filled(av_rect.center(), 19.0, author_color(&me.nickname));
-                            }
-                            ui.add_space(6.0);
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                ui.label(
-                                    egui::RichText::new(&me.nickname)
-                                        .font(FontId::proportional(14.0))
-                                        .strong()
-                                        .color(Color32::WHITE),
-                                );
-                                let sub = if !me.handle.is_empty() {
-                                    format!("抖音号：{}", me.handle)
-                                } else {
-                                    format!("粉丝 {} · 喜欢 {}", short_count(me.followers), short_count(me.favoriting_count))
-                                };
-                                ui.label(
-                                    egui::RichText::new(sub)
-                                        .font(FontId::proportional(11.0))
-                                        .color(Color32::from_rgba_unmultiplied(255, 255, 255, 130)),
-                                );
-                            });
-                        });
-
-                        ui.add_space(10.0);
-                        ui.separator();
-                        ui.add_space(6.0);
 
                         let menu_item = |ui: &mut egui::Ui, label: &str, danger: bool| -> bool {
                             let (r, resp) = ui.allocate_exact_size(
@@ -5664,26 +5780,300 @@ impl PlayerApp {
                             resp.clicked()
                         };
 
-                        if menu_item(ui, "我的喜欢", false) {
-                            go_collection = Some(CollectionKind::Liked);
-                            close_menu = true;
+                        if let Some(ref me) = me {
+                            // Logged-in user summary header
+                            ui.horizontal(|ui| {
+                                let (av_rect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
+                                if let Some(tex) = self.images.get(&me.avatar, 128) {
+                                    image_cache::paint_cover_image(
+                                        ui.painter(),
+                                        av_rect,
+                                        CornerRadius::same(19),
+                                        tex,
+                                        Color32::WHITE,
+                                    );
+                                } else {
+                                    ui.painter().circle_filled(
+                                        av_rect.center(),
+                                        19.0,
+                                        author_color(&me.nickname),
+                                    );
+                                }
+                                ui.add_space(6.0);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.label(
+                                        egui::RichText::new(&me.nickname)
+                                            .font(FontId::proportional(14.0))
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    );
+                                    let sub = if !me.handle.is_empty() {
+                                        format!("抖音号：{}", me.handle)
+                                    } else {
+                                        format!(
+                                            "粉丝 {} · 喜欢 {}",
+                                            short_count(me.followers),
+                                            short_count(me.favoriting_count)
+                                        )
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(sub)
+                                            .font(FontId::proportional(11.0))
+                                            .color(Color32::from_rgba_unmultiplied(255, 255, 255, 130)),
+                                    );
+                                });
+                            });
+
+                            ui.add_space(10.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+
+                            if menu_item(ui, "我的喜欢", false) {
+                                go_collection = Some(CollectionKind::Liked);
+                                close_menu = true;
+                            }
+                            if menu_item(ui, "我的收藏", false) {
+                                go_collection = Some(CollectionKind::Collected);
+                                close_menu = true;
+                            }
+                            if menu_item(ui, "我的作品主页", false) {
+                                go_self_works = true;
+                                close_menu = true;
+                            }
+                        } else {
+                            ui.label(
+                                egui::RichText::new("游客模式")
+                                    .font(FontId::proportional(14.0))
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            );
+                            ui.add_space(2.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "已保存 {} 个账号，点击一键切换",
+                                    saved_accounts.len()
+                                ))
+                                .font(FontId::proportional(11.5))
+                                .color(Color32::from_rgba_unmultiplied(255, 255, 255, 135)),
+                            );
                         }
-                        if menu_item(ui, "我的收藏", false) {
-                            go_collection = Some(CollectionKind::Collected);
-                            close_menu = true;
+
+                        if !saved_accounts.is_empty() {
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "已保存账号（{}）",
+                                    saved_accounts.len()
+                                ))
+                                .font(FontId::proportional(11.0))
+                                .color(Color32::from_rgba_unmultiplied(255, 255, 255, 120)),
+                            );
+                            ui.add_space(4.0);
+
+                            let row_w = ui.available_width();
+                            egui::ScrollArea::vertical()
+                                .id_salt("saved_accounts_scroll")
+                                .max_height(196.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 3.0;
+                                    for acc in &saved_accounts {
+                                        let is_active = me
+                                            .as_ref()
+                                            .is_some_and(|m| m.sec_uid == acc.sec_uid);
+                                        let is_switching =
+                                            switching_uid.as_deref() == Some(acc.sec_uid.as_str());
+                                        let (row_rect, row_resp) = ui.allocate_exact_size(
+                                            Vec2::new(row_w, 36.0),
+                                            Sense::click(),
+                                        );
+                                        let del_rect = Rect::from_center_size(
+                                            Pos2::new(row_rect.right() - 15.0, row_rect.center().y),
+                                            Vec2::splat(22.0),
+                                        );
+                                        let del_resp = ui
+                                            .interact(
+                                                del_rect,
+                                                ui.make_persistent_id(("rm_acc", &acc.sec_uid)),
+                                                Sense::click(),
+                                            )
+                                            .on_hover_text("移除此已保存账号");
+
+                                        let row_hover = row_resp.hovered() && !del_resp.hovered();
+                                        if row_hover || del_resp.hovered() {
+                                            ui.ctx()
+                                                .set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+
+                                        let bg = if is_active {
+                                            Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 28)
+                                        } else if row_hover {
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 18)
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        };
+                                        if bg != Color32::TRANSPARENT {
+                                            ui.painter().rect_filled(
+                                                row_rect,
+                                                CornerRadius::same(8),
+                                                bg,
+                                            );
+                                        }
+                                        if is_active {
+                                            ui.painter().rect_stroke(
+                                                row_rect,
+                                                CornerRadius::same(8),
+                                                Stroke::new(
+                                                    1.0,
+                                                    Color32::from_rgba_unmultiplied(
+                                                        0xfe, 0x2c, 0x55, 95,
+                                                    ),
+                                                ),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                        }
+
+                                        let av_rect = Rect::from_center_size(
+                                            Pos2::new(row_rect.left() + 18.0, row_rect.center().y),
+                                            Vec2::splat(24.0),
+                                        );
+                                        let display_name = if acc.nickname.trim().is_empty() {
+                                            if acc.handle.trim().is_empty() {
+                                                "抖音账号"
+                                            } else {
+                                                acc.handle.as_str()
+                                            }
+                                        } else {
+                                            acc.nickname.as_str()
+                                        };
+                                        if let Some(tex) = self.images.get(&acc.avatar, 96) {
+                                            image_cache::paint_cover_image(
+                                                ui.painter(),
+                                                av_rect,
+                                                CornerRadius::same(12),
+                                                tex,
+                                                Color32::WHITE,
+                                            );
+                                        } else {
+                                            ui.painter().circle_filled(
+                                                av_rect.center(),
+                                                12.0,
+                                                author_color(display_name),
+                                            );
+                                            let initial = display_name
+                                                .chars()
+                                                .next()
+                                                .map(|c| c.to_uppercase().to_string())
+                                                .unwrap_or_else(|| "抖".into());
+                                            ui.painter().text(
+                                                av_rect.center(),
+                                                Align2::CENTER_CENTER,
+                                                initial,
+                                                FontId::proportional(11.0),
+                                                Color32::WHITE,
+                                            );
+                                        }
+
+                                        let badge_text = if is_switching {
+                                            Some(("切换中…", Color32::from_rgba_unmultiplied(255, 255, 255, 165)))
+                                        } else if is_active {
+                                            Some(("当前", ui_icons::ACCENT))
+                                        } else {
+                                            None
+                                        };
+                                        let badge_w = if badge_text.is_some() { 38.0 } else { 0.0 };
+                                        let name_left = av_rect.right() + 8.0;
+                                        let name_max_w =
+                                            (del_rect.left() - name_left - badge_w - 6.0).max(40.0);
+
+                                        let mut name_job = egui::text::LayoutJob::single_section(
+                                            display_name.to_owned(),
+                                            egui::TextFormat::simple(
+                                                FontId::proportional(12.5),
+                                                if is_active {
+                                                    Color32::WHITE
+                                                } else {
+                                                    Color32::from_rgba_unmultiplied(
+                                                        255, 255, 255, 224,
+                                                    )
+                                                },
+                                            ),
+                                        );
+                                        name_job.wrap = egui::text::TextWrapping {
+                                            max_width: name_max_w,
+                                            max_rows: 1,
+                                            break_anywhere: true,
+                                            overflow_character: Some('…'),
+                                        };
+                                        let name_g = ui.painter().layout_job(name_job);
+                                        ui.painter().galley(
+                                            Pos2::new(
+                                                name_left,
+                                                row_rect.center().y - name_g.size().y * 0.5,
+                                            ),
+                                            name_g,
+                                            Color32::WHITE,
+                                        );
+
+                                        if let Some((tag, col)) = badge_text {
+                                            ui.painter().text(
+                                                Pos2::new(
+                                                    del_rect.left() - 6.0,
+                                                    row_rect.center().y,
+                                                ),
+                                                Align2::RIGHT_CENTER,
+                                                tag,
+                                                FontId::proportional(10.5),
+                                                col,
+                                            );
+                                        }
+
+                                        if del_resp.hovered() {
+                                            ui.painter().rect_filled(
+                                                del_rect,
+                                                CornerRadius::same(6),
+                                                Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 42),
+                                            );
+                                        }
+                                        ui_icons::draw_close(
+                                            ui.painter(),
+                                            del_rect.center(),
+                                            9.5,
+                                            if del_resp.hovered() {
+                                                Color32::from_rgb(0xff, 0x80, 0x93)
+                                            } else {
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 110)
+                                            },
+                                        );
+
+                                        if del_resp.clicked() {
+                                            remove_uid = Some(acc.sec_uid.clone());
+                                        } else if row_resp.clicked()
+                                            && !del_resp.hovered()
+                                            && !is_active
+                                            && switching_uid.is_none()
+                                        {
+                                            switch_to = Some((
+                                                acc.sec_uid.clone(),
+                                                display_name.to_owned(),
+                                            ));
+                                        }
+                                    }
+                                });
                         }
-                        if menu_item(ui, "我的作品主页", false) {
-                            go_self_works = true;
-                            close_menu = true;
-                        }
-                        ui.add_space(4.0);
+
+                        ui.add_space(6.0);
                         ui.separator();
                         ui.add_space(4.0);
-                        if menu_item(ui, "更新 Cookie", false) {
+                        if menu_item(ui, "+ 添加 / 更新账号", false) {
                             open_cookie_modal = true;
                             close_menu = true;
                         }
-                        if menu_item(ui, "退出登录（切回游客）", true) {
+                        if me.is_some() && menu_item(ui, "切回游客模式", true) {
                             do_logout = true;
                             close_menu = true;
                         }
@@ -5702,10 +6092,16 @@ impl PlayerApp {
         if close_menu {
             self.account_menu_open = false;
         }
-        if let Some(kind) = go_collection {
+        if let Some(uid) = remove_uid {
+            self.remove_saved_account(uid);
+        } else if let Some((uid, name)) = switch_to {
+            self.switch_account(uid, &name);
+        } else if let Some(kind) = go_collection {
             self.open_collection(kind);
         } else if go_self_works {
-            self.open_author_page(me.sec_uid, me.nickname, me.avatar);
+            if let Some(me) = me {
+                self.open_author_page(me.sec_uid, me.nickname, me.avatar);
+            }
         } else if open_cookie_modal {
             self.login_modal.pending_after_login = None;
             self.open_login_modal();
@@ -5763,8 +6159,8 @@ impl PlayerApp {
                         // Header row
                         ui.horizontal(|ui| {
                             ui.label(
-                                egui::RichText::new(if self.me.is_some() {
-                                    "更新抖音登录状态"
+                                egui::RichText::new(if self.me.is_some() || !self.saved_accounts.is_empty() {
+                                    "添加 / 更新抖音账号"
                                 } else {
                                     "登录抖音账号（只读模式）"
                                 })
@@ -10768,6 +11164,16 @@ mod emoji_tests {
         versions.register(&request("b", 0));
         assert!(!versions.is_current(first));
         assert!(versions.register(&FetchReq::Logout).is_none());
+        assert!(versions
+            .register(&FetchReq::SwitchAccount {
+                sec_uid: "u1".into()
+            })
+            .is_none());
+        assert!(versions
+            .register(&FetchReq::RemoveAccount {
+                sec_uid: "u1".into()
+            })
+            .is_none());
     }
 
     #[test]
