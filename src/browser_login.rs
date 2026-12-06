@@ -9,10 +9,11 @@
 //! and hands the Cookie header back to the existing read-only `douyin::Client`.
 
 use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -25,6 +26,11 @@ const DOUYIN_LOGIN_URL: &str = "https://www.douyin.com/";
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 const UIFID_GRACE_WINDOW: Duration = Duration::from_secs(3);
 const CDP_POLL_INTERVAL: Duration = Duration::from_millis(750);
+const CDP_STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
+const CHILD_EXIT_CDP_GRACE_OK: Duration = Duration::from_secs(4);
+const CHILD_EXIT_CDP_GRACE_ERR: Duration = Duration::from_millis(1200);
+const NO_PAGE_CLOSE_STREAK: u32 = 4;
+const UNREACHABLE_CLOSE_STREAK: u32 = 3;
 
 #[derive(Debug, Clone)]
 pub enum BrowserLoginEvent {
@@ -42,14 +48,17 @@ pub struct BrowserLoginSession {
 
 impl BrowserLoginSession {
     pub fn start(ctx: eframe::egui::Context) -> Result<Self, String> {
-        let browser = find_chromium_browser().ok_or_else(|| {
-            "未检测到 Microsoft Edge 或 Google Chrome，请改用「手动导入 Cookie」登录".to_owned()
-        })?;
+        let browsers = find_chromium_browsers();
+        if browsers.is_empty() {
+            return Err(
+                "未检测到 Microsoft Edge 或 Google Chrome，请改用「手动导入 Cookie」登录".to_owned(),
+            );
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancel);
         let (tx, rx) = mpsc::channel();
         let worker = thread::spawn(move || {
-            run_login_flow(browser, cancel_worker, tx, ctx);
+            run_login_flow(browsers, cancel_worker, tx, ctx);
         });
         Ok(Self {
             cancel,
@@ -83,13 +92,13 @@ impl Drop for BrowserLoginSession {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct BrowserBinary {
     name: &'static str,
     path: PathBuf,
 }
 
-fn find_chromium_browser() -> Option<BrowserBinary> {
+fn find_chromium_browsers() -> Vec<BrowserBinary> {
     let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let mut candidates: Vec<(&'static str, PathBuf)> = vec![
         (
@@ -122,12 +131,99 @@ fn find_chromium_browser() -> Option<BrowserBinary> {
         ));
     }
 
+    let mut found = Vec::new();
+    let mut seen_paths = Vec::<String>::new();
     for (name, path) in candidates {
         if path.is_file() {
-            return Some(BrowserBinary { name, path });
+            let key = path.to_string_lossy().to_ascii_lowercase();
+            if !seen_paths.contains(&key) {
+                seen_paths.push(key);
+                found.push(BrowserBinary { name, path });
+            }
         }
     }
-    None
+    found
+}
+
+fn diag_log_path() -> PathBuf {
+    std::env::var("APPDATA")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|a| PathBuf::from(a).join("simpleDouyin").join("browser-login.log"))
+        .unwrap_or_else(|| PathBuf::from("simpleDouyin-browser-login.log"))
+}
+
+struct DiagLog {
+    file: Option<File>,
+    started: Instant,
+}
+
+impl DiagLog {
+    fn new() -> Self {
+        let path = diag_log_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .ok();
+        let unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if let Some(ref mut f) = file {
+            let _ = writeln!(f, "=== simpleDouyin browser-login (unix={unix}) ===");
+            let _ = f.flush();
+        }
+        Self {
+            file,
+            started: Instant::now(),
+        }
+    }
+
+    fn line(&mut self, msg: &str) {
+        if let Some(ref mut f) = self.file {
+            let ms = self.started.elapsed().as_millis();
+            let _ = writeln!(f, "[+{ms:>6}ms] {msg}");
+            let _ = f.flush();
+        }
+    }
+}
+
+fn sanitize_stderr_tail(raw: &[u8]) -> String {
+    const MAX_BYTES: usize = 1500;
+    let slice = if raw.len() > MAX_BYTES {
+        &raw[raw.len() - MAX_BYTES..]
+    } else {
+        raw
+    };
+    let text = String::from_utf8_lossy(slice);
+    let mut kept = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("cookie")
+            || lower.contains("sessionid")
+            || lower.contains("sid_tt")
+            || lower.contains("uifid")
+        {
+            continue;
+        }
+        let clean: String = trimmed
+            .chars()
+            .filter(|c| !c.is_control() || *c == '\t')
+            .collect();
+        if !clean.is_empty() {
+            kept.push(clean);
+        }
+    }
+    kept.join(" | ")
 }
 
 fn pick_free_loopback_port() -> io::Result<u16> {
@@ -143,10 +239,18 @@ fn send_event(tx: &Sender<BrowserLoginEvent>, ctx: &eframe::egui::Context, ev: B
 struct TempBrowserGuard {
     child: Child,
     profile_dir: PathBuf,
+    stderr_path: PathBuf,
     ws: Option<MiniWebSocket>,
 }
 
 impl TempBrowserGuard {
+    fn read_stderr_tail(&self) -> String {
+        match std::fs::read(&self.stderr_path) {
+            Ok(bytes) => sanitize_stderr_tail(&bytes),
+            Err(_) => String::new(),
+        }
+    }
+
     fn shutdown(mut self) {
         if let Some(mut ws) = self.ws.take() {
             let _ = ws.send_text(r#"{"id":99999,"method":"Browser.close"}"#);
@@ -175,74 +279,55 @@ impl TempBrowserGuard {
     }
 }
 
-fn run_login_flow(
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LaunchPlan {
     browser: BrowserBinary,
+    disable_gpu: bool,
+}
+
+fn build_fallback_plan(
+    browsers: &[BrowserBinary],
+    tried_browsers: usize,
+    tried_disable_gpu: bool,
+    exit_code: Option<i32>,
+) -> Option<LaunchPlan> {
+    if tried_browsers < browsers.len() {
+        return Some(LaunchPlan {
+            browser: browsers[tried_browsers].clone(),
+            disable_gpu: false,
+        });
+    }
+    if !tried_disable_gpu && exit_code.is_some_and(|code| code != 0) {
+        return browsers.first().cloned().map(|browser| LaunchPlan {
+            browser,
+            disable_gpu: true,
+        });
+    }
+    None
+}
+
+enum AttemptOutcome {
+    Done,
+    Retryable {
+        browser_name: &'static str,
+        exit_code: Option<i32>,
+        user_error: String,
+    },
+}
+
+fn run_login_flow(
+    browsers: Vec<BrowserBinary>,
     cancel: Arc<AtomicBool>,
     tx: Sender<BrowserLoginEvent>,
     ctx: eframe::egui::Context,
 ) {
-    let port = match pick_free_loopback_port() {
-        Ok(p) => p,
-        Err(e) => {
-            send_event(
-                &tx,
-                &ctx,
-                BrowserLoginEvent::Error(format!("无法分配本地调试端口：{e}")),
-            );
-            return;
-        }
-    };
-
-    let profile_dir = std::env::temp_dir().join(format!(
-        "simpleDouyin-login-{}-{}",
-        std::process::id(),
-        fastrand::u64(..)
-    ));
-    if let Err(e) = std::fs::create_dir_all(&profile_dir) {
-        send_event(
-            &tx,
-            &ctx,
-            BrowserLoginEvent::Error(format!("无法创建临时登录目录：{e}")),
-        );
-        return;
-    }
-
-    send_event(
-        &tx,
-        &ctx,
-        BrowserLoginEvent::Status(format!("正在打开 {} 登录窗口…", browser.name)),
-    );
-
-    let child = match Command::new(&browser.path)
-        .arg(format!("--app={DOUYIN_LOGIN_URL}"))
-        .arg(format!("--user-data-dir={}", profile_dir.display()))
-        .arg(format!("--remote-debugging-port={port}"))
-        .arg("--no-first-run")
-        .arg("--no-default-browser-check")
-        .arg("--disable-background-mode")
-        .arg("--window-size=980,740")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&profile_dir);
-            send_event(
-                &tx,
-                &ctx,
-                BrowserLoginEvent::Error(format!("启动 {} 失败：{e}", browser.name)),
-            );
-            return;
-        }
-    };
-
-    let mut guard = TempBrowserGuard {
-        child,
-        profile_dir,
-        ws: None,
-    };
+    let mut log = DiagLog::new();
+    let detected = browsers
+        .iter()
+        .map(|b| format!("{} ({})", b.name, b.path.display()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    log.line(&format!("detected browsers: {detected}"));
 
     let http = match reqwest::blocking::Client::builder()
         .no_proxy()
@@ -252,7 +337,7 @@ fn run_login_flow(
     {
         Ok(c) => c,
         Err(e) => {
-            guard.shutdown();
+            log.line(&format!("reqwest client build failed: {e}"));
             send_event(
                 &tx,
                 &ctx,
@@ -262,42 +347,241 @@ fn run_login_flow(
         }
     };
 
-    let ws_url = match wait_for_cdp_ws_url(&http, port, &mut guard.child, &cancel) {
-        Ok(url) => url,
-        Err(WaitErr::Cancelled) => {
-            guard.shutdown();
+    let mut plan = LaunchPlan {
+        browser: browsers[0].clone(),
+        disable_gpu: false,
+    };
+    let mut tried_browsers = 1usize;
+    let mut tried_disable_gpu = false;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            log.line("cancelled before launch attempt");
             send_event(&tx, &ctx, BrowserLoginEvent::Cancelled);
             return;
         }
-        Err(WaitErr::BrowserClosed) => {
-            guard.shutdown();
-            send_event(&tx, &ctx, BrowserLoginEvent::Cancelled);
-            return;
+        if plan.disable_gpu {
+            tried_disable_gpu = true;
         }
-        Err(WaitErr::Failed(msg)) => {
-            guard.shutdown();
-            send_event(&tx, &ctx, BrowserLoginEvent::Error(msg));
-            return;
+
+        match run_single_attempt(&plan, &http, &cancel, &tx, &ctx, &mut log) {
+            AttemptOutcome::Done => return,
+            AttemptOutcome::Retryable {
+                browser_name,
+                exit_code,
+                user_error,
+            } => {
+                if cancel.load(Ordering::Relaxed) {
+                    send_event(&tx, &ctx, BrowserLoginEvent::Cancelled);
+                    return;
+                }
+                if let Some(next_plan) =
+                    build_fallback_plan(&browsers, tried_browsers, tried_disable_gpu, exit_code)
+                {
+                    if !next_plan.disable_gpu {
+                        tried_browsers += 1;
+                    }
+                    let note = if next_plan.disable_gpu {
+                        format!(
+                            "{browser_name} 异常退出，正在以兼容模式（禁用 GPU 加速）重试…"
+                        )
+                    } else {
+                        format!(
+                            "{browser_name} 未能建立登录调试通道，正在改用 {} 打开登录窗口…",
+                            next_plan.browser.name
+                        )
+                    };
+                    log.line(&format!(
+                        "fallback -> {} (disable_gpu={})",
+                        next_plan.browser.name, next_plan.disable_gpu
+                    ));
+                    send_event(&tx, &ctx, BrowserLoginEvent::Status(note));
+                    plan = next_plan;
+                    continue;
+                }
+                log.line(&format!("giving up: {user_error}"));
+                send_event(&tx, &ctx, BrowserLoginEvent::Error(user_error));
+                return;
+            }
+        }
+    }
+}
+
+fn format_early_exit_error(browser_name: &str, status: ExitStatus) -> String {
+    match status.code() {
+        Some(0) => format!(
+            "{browser_name} 启动后被已有进程接管或提前退出（常见原因：启动增强 / 组策略限制远程调试或用户目录），可先结束后台进程重试，或改用「手动导入 Cookie」"
+        ),
+        Some(code) => format!(
+            "{browser_name} 异常退出（退出码 {code}，详见 %APPDATA%\\simpleDouyin\\browser-login.log），请重试或改用「手动导入 Cookie」"
+        ),
+        None => format!(
+            "{browser_name} 启动后异常终止（详见 %APPDATA%\\simpleDouyin\\browser-login.log），请重试或改用「手动导入 Cookie」"
+        ),
+    }
+}
+
+fn run_single_attempt(
+    plan: &LaunchPlan,
+    http: &reqwest::blocking::Client,
+    cancel: &AtomicBool,
+    tx: &Sender<BrowserLoginEvent>,
+    ctx: &eframe::egui::Context,
+    log: &mut DiagLog,
+) -> AttemptOutcome {
+    let browser = &plan.browser;
+    let port = match pick_free_loopback_port() {
+        Ok(p) => p,
+        Err(e) => {
+            log.line(&format!("pick_free_loopback_port failed: {e}"));
+            send_event(
+                tx,
+                ctx,
+                BrowserLoginEvent::Error(format!("无法分配本地调试端口：{e}")),
+            );
+            return AttemptOutcome::Done;
         }
     };
+
+    let profile_dir = std::env::temp_dir().join(format!(
+        "simpleDouyin-login-{}-{}",
+        std::process::id(),
+        fastrand::u64(..)
+    ));
+    if let Err(e) = std::fs::create_dir_all(&profile_dir) {
+        log.line(&format!("create_dir_all failed: {e}"));
+        send_event(
+            tx,
+            ctx,
+            BrowserLoginEvent::Error(format!("无法创建临时登录目录：{e}")),
+        );
+        return AttemptOutcome::Done;
+    }
+
+    let stderr_path = profile_dir.join("browser-stderr.log");
+    let stderr_stdio = File::create(&stderr_path)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+
+    send_event(
+        tx,
+        ctx,
+        BrowserLoginEvent::Status(format!("正在打开 {} 登录窗口…", browser.name)),
+    );
+
+    log.line(&format!(
+        "spawning {} (path={}, port={}, profile_dir={}, disable_gpu={})",
+        browser.name,
+        browser.path.display(),
+        port,
+        profile_dir.display(),
+        plan.disable_gpu
+    ));
+
+    let mut cmd = Command::new(&browser.path);
+    cmd.current_dir(&profile_dir)
+        .arg(format!("--app={DOUYIN_LOGIN_URL}"))
+        .arg(format!("--user-data-dir={}", profile_dir.display()))
+        .arg(format!("--remote-debugging-port={port}"))
+        .arg("--remote-allow-origins=*")
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .arg("--disable-background-mode")
+        .arg("--window-size=980,740");
+    if plan.disable_gpu {
+        cmd.arg("--disable-gpu");
+    }
+    let child = match cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr_stdio)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            log.line(&format!("spawn failed: {e}"));
+            let _ = std::fs::remove_dir_all(&profile_dir);
+            return AttemptOutcome::Retryable {
+                browser_name: browser.name,
+                exit_code: None,
+                user_error: format!("启动 {} 失败：{e}", browser.name),
+            };
+        }
+    };
+
+    log.line(&format!("spawned pid={}", child.id()));
+
+    let mut guard = TempBrowserGuard {
+        child,
+        profile_dir,
+        stderr_path,
+        ws: None,
+    };
+
+    let (mut ws_url, child_exited_early) =
+        match wait_for_cdp_ws_url(http, port, &mut guard.child, cancel, log) {
+            Ok(res) => res,
+            Err(WaitErr::Cancelled) => {
+                log.line("cancelled while waiting for CDP");
+                guard.shutdown();
+                send_event(tx, ctx, BrowserLoginEvent::Cancelled);
+                return AttemptOutcome::Done;
+            }
+            Err(WaitErr::ExitedBeforeCdp(status)) => {
+                let stderr_tail = guard.read_stderr_tail();
+                log.line(&format!(
+                    "exited before CDP ready: status={status}, stderr={stderr_tail}"
+                ));
+                guard.shutdown();
+                return AttemptOutcome::Retryable {
+                    browser_name: browser.name,
+                    exit_code: status.code(),
+                    user_error: format_early_exit_error(browser.name, status),
+                };
+            }
+            Err(WaitErr::Timeout) => {
+                let stderr_tail = guard.read_stderr_tail();
+                log.line(&format!(
+                    "CDP /json/version timed out after {}s, stderr={stderr_tail}",
+                    CDP_STARTUP_TIMEOUT.as_secs()
+                ));
+                guard.shutdown();
+                return AttemptOutcome::Retryable {
+                    browser_name: browser.name,
+                    exit_code: None,
+                    user_error:
+                        "等待浏览器调试接口超时，请关闭冲突窗口后重试，或改用「手动导入 Cookie」"
+                            .into(),
+                };
+            }
+        };
+
+    log.line(&format!(
+        "CDP ready (child_exited_early={})",
+        child_exited_early.is_some()
+    ));
 
     let ws = match MiniWebSocket::connect(&ws_url) {
         Ok(ws) => ws,
         Err(e) => {
+            let stderr_tail = guard.read_stderr_tail();
+            log.line(&format!(
+                "MiniWebSocket::connect failed: {e}, stderr={stderr_tail}"
+            ));
             guard.shutdown();
-            send_event(
-                &tx,
-                &ctx,
-                BrowserLoginEvent::Error(format!("连接浏览器登录通道失败：{e}")),
-            );
-            return;
+            return AttemptOutcome::Retryable {
+                browser_name: browser.name,
+                exit_code: None,
+                user_error: format!("连接浏览器登录通道失败：{e}"),
+            };
         }
     };
     guard.ws = Some(ws);
+    log.line("CDP WebSocket connected");
 
     send_event(
-        &tx,
-        &ctx,
+        tx,
+        ctx,
         BrowserLoginEvent::Status(format!(
             "已打开 {} 抖音官网窗口，请用手机抖音扫码登录（完成后自动关闭）",
             browser.name
@@ -305,39 +589,74 @@ fn run_login_flow(
     );
 
     let start = Instant::now();
-    let mut saw_page = false;
+    let mut monitor = SessionMonitor::new(child_exited_early.is_some());
     let mut auth_first_seen: Option<Instant> = None;
     let mut next_id: u64 = 1;
+    let mut last_target_summary = String::new();
+    let mut ws_timeout_streak: u32 = 0;
 
     loop {
         if cancel.load(Ordering::Relaxed) {
+            log.line("cancelled by user");
             guard.shutdown();
-            send_event(&tx, &ctx, BrowserLoginEvent::Cancelled);
-            return;
+            send_event(tx, ctx, BrowserLoginEvent::Cancelled);
+            return AttemptOutcome::Done;
         }
         if start.elapsed() > LOGIN_TIMEOUT {
+            log.line("login timed out");
             guard.shutdown();
             send_event(
-                &tx,
-                &ctx,
+                tx,
+                ctx,
                 BrowserLoginEvent::Error("扫码登录超时（5 分钟），请重试".into()),
             );
-            return;
+            return AttemptOutcome::Done;
         }
-        if matches!(guard.child.try_wait(), Ok(Some(_))) {
-            guard.shutdown();
-            send_event(&tx, &ctx, BrowserLoginEvent::Cancelled);
-            return;
+        if !monitor.child_exited {
+            if let Ok(Some(status)) = guard.child.try_wait() {
+                // Edge can hand off to a relaunched browser process while keeping CDP alive.
+                // Do NOT kill the active CDP session solely because the initial PID exited.
+                log.line(&format!(
+                    "initial browser child exited during active session: {status} (keeping CDP session alive)"
+                ));
+                monitor.child_exited = true;
+            }
         }
 
         // Track whether the user closed the login window while Edge kept a helper process alive.
-        if let Some(has_page) = browser_has_open_page(&http, port) {
-            if has_page {
-                saw_page = true;
-            } else if saw_page && auth_first_seen.is_none() {
+        let (probe, target_summary) = probe_open_pages(http, port);
+        if target_summary != last_target_summary {
+            log.line(&format!("targets changed: {target_summary}"));
+            last_target_summary = target_summary;
+        }
+        match monitor.on_page_probe(probe, auth_first_seen.is_some()) {
+            MonitorAction::Continue => {}
+            MonitorAction::UserClosed => {
+                log.line("closing session: no open pages for consecutive polls");
                 guard.shutdown();
-                send_event(&tx, &ctx, BrowserLoginEvent::Cancelled);
-                return;
+                send_event(tx, ctx, BrowserLoginEvent::Cancelled);
+                return AttemptOutcome::Done;
+            }
+            MonitorAction::CdpLost => {
+                let stderr_tail = guard.read_stderr_tail();
+                log.line(&format!(
+                    "CDP unreachable (saw_page={}, child_exited={}), stderr={stderr_tail}",
+                    monitor.saw_page, monitor.child_exited
+                ));
+                guard.shutdown();
+                if monitor.saw_page {
+                    send_event(tx, ctx, BrowserLoginEvent::Cancelled);
+                } else {
+                    send_event(
+                        tx,
+                        ctx,
+                        BrowserLoginEvent::Error(format!(
+                            "{} 调试连接中断（详见 %APPDATA%\\simpleDouyin\\browser-login.log），请重试或改用「手动导入 Cookie」",
+                            browser.name
+                        )),
+                    );
+                }
+                return AttemptOutcome::Done;
             }
         }
 
@@ -348,6 +667,7 @@ fn run_login_flow(
         next_id += 1;
         match cdp_get_cookies(ws, req_id) {
             Ok(cookies) => {
+                ws_timeout_streak = 0;
                 let now_unix = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_secs_f64())
@@ -357,39 +677,80 @@ fn run_login_flow(
                     let first = *auth_first_seen.get_or_insert_with(Instant::now);
                     if state.has_uifid || first.elapsed() >= UIFID_GRACE_WINDOW {
                         let header = state.header;
+                        log.line(&format!(
+                            "cookies ready (has_uifid={}, elapsed={}ms)",
+                            state.has_uifid,
+                            first.elapsed().as_millis()
+                        ));
                         send_event(
-                            &tx,
-                            &ctx,
+                            tx,
+                            ctx,
                             BrowserLoginEvent::Status("已检测到登录成功，正在验证账号…".into()),
                         );
                         guard.shutdown();
-                        send_event(&tx, &ctx, BrowserLoginEvent::CookiesReady(header));
-                        return;
+                        send_event(tx, ctx, BrowserLoginEvent::CookiesReady(header));
+                        return AttemptOutcome::Done;
                     }
                     send_event(
-                        &tx,
-                        &ctx,
+                        tx,
+                        ctx,
                         BrowserLoginEvent::Status("扫码已确认，正在同步完整登录凭据…".into()),
                     );
                 }
             }
-            Err(_) => {
-                // If the WebSocket closed because the user closed the browser window, exit cleanly.
-                if matches!(guard.child.try_wait(), Ok(Some(_)))
-                    || browser_has_open_page(&http, port) == Some(false)
-                {
+            Err(err) => {
+                log.line(&format!("cdp_get_cookies error: kind={:?}", err.kind()));
+                if matches!(err.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) {
+                    ws_timeout_streak += 1;
+                    if ws_timeout_streak < 3 {
+                        sleep_cancelable(CDP_POLL_INTERVAL, cancel);
+                        continue;
+                    }
+                }
+                // Check whether the browser's CDP endpoint is still alive; if so, reconnect
+                // the WebSocket instead of closing a healthy browser window.
+                if let Some(fresh_ws_url) = fetch_cdp_ws_url(http, port) {
+                    ws_url = fresh_ws_url;
+                    match MiniWebSocket::connect(&ws_url) {
+                        Ok(new_ws) => {
+                            log.line("reconnected CDP WebSocket after transient error");
+                            guard.ws = Some(new_ws);
+                            ws_timeout_streak = 0;
+                        }
+                        Err(e) => {
+                            log.line(&format!("CDP WebSocket reconnect failed: {e}"));
+                        }
+                    }
+                } else {
+                    let stderr_tail = guard.read_stderr_tail();
+                    log.line(&format!(
+                        "WS dropped and CDP endpoint gone (saw_page={}), stderr={stderr_tail}",
+                        monitor.saw_page
+                    ));
                     guard.shutdown();
-                    send_event(&tx, &ctx, BrowserLoginEvent::Cancelled);
-                    return;
+                    if monitor.saw_page {
+                        send_event(tx, ctx, BrowserLoginEvent::Cancelled);
+                    } else {
+                        send_event(
+                            tx,
+                            ctx,
+                            BrowserLoginEvent::Error(format!(
+                                "{} 登录窗口意外退出（详见 %APPDATA%\\simpleDouyin\\browser-login.log），请重试或改用「手动导入 Cookie」",
+                                browser.name
+                            )),
+                        );
+                    }
+                    return AttemptOutcome::Done;
                 }
             }
         }
 
-        sleep_cancelable(CDP_POLL_INTERVAL, &cancel);
+        sleep_cancelable(CDP_POLL_INTERVAL, cancel);
     }
 
     guard.shutdown();
-    send_event(&tx, &ctx, BrowserLoginEvent::Cancelled);
+    send_event(tx, ctx, BrowserLoginEvent::Cancelled);
+    AttemptOutcome::Done
 }
 
 fn sleep_cancelable(dur: Duration, cancel: &AtomicBool) {
@@ -405,8 +766,8 @@ fn sleep_cancelable(dur: Duration, cancel: &AtomicBool) {
 
 enum WaitErr {
     Cancelled,
-    BrowserClosed,
-    Failed(String),
+    ExitedBeforeCdp(ExitStatus),
+    Timeout,
 }
 
 #[derive(Deserialize)]
@@ -415,35 +776,53 @@ struct CdpVersion {
     ws_url: Option<String>,
 }
 
+fn fetch_cdp_ws_url(http: &reqwest::blocking::Client, port: u16) -> Option<String> {
+    let url = format!("http://127.0.0.1:{port}/json/version");
+    let body = http.get(&url).send().ok()?.text().ok()?;
+    let ver = serde_json::from_str::<CdpVersion>(&body).ok()?;
+    ver.ws_url.filter(|s| !s.trim().is_empty())
+}
+
 fn wait_for_cdp_ws_url(
     http: &reqwest::blocking::Client,
     port: u16,
     child: &mut Child,
     cancel: &AtomicBool,
-) -> Result<String, WaitErr> {
-    let url = format!("http://127.0.0.1:{port}/json/version");
-    let deadline = Instant::now() + Duration::from_secs(15);
+    log: &mut DiagLog,
+) -> Result<(String, Option<ExitStatus>), WaitErr> {
+    let deadline = Instant::now() + CDP_STARTUP_TIMEOUT;
+    let mut exited: Option<(Instant, ExitStatus)> = None;
     while Instant::now() < deadline {
         if cancel.load(Ordering::Relaxed) {
             return Err(WaitErr::Cancelled);
         }
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return Err(WaitErr::BrowserClosed);
+        if let Some(ws) = fetch_cdp_ws_url(http, port) {
+            return Ok((ws, exited.map(|(_, st)| st)));
         }
-        if let Ok(resp) = http.get(&url).send() {
-            if let Ok(body) = resp.text() {
-                if let Ok(ver) = serde_json::from_str::<CdpVersion>(&body) {
-                    if let Some(ws) = ver.ws_url.filter(|s| !s.trim().is_empty()) {
-                        return Ok(ws);
-                    }
-                }
+        if exited.is_none() {
+            if let Ok(Some(status)) = child.try_wait() {
+                log.line(&format!(
+                    "initial child exited while waiting for CDP: {status} (waiting grace period for relaunched process)"
+                ));
+                exited = Some((Instant::now(), status));
+            }
+        }
+        if let Some((exited_at, status)) = exited {
+            let grace = if status.success() {
+                CHILD_EXIT_CDP_GRACE_OK
+            } else {
+                CHILD_EXIT_CDP_GRACE_ERR
+            };
+            if exited_at.elapsed() >= grace {
+                return Err(WaitErr::ExitedBeforeCdp(status));
             }
         }
         thread::sleep(Duration::from_millis(200));
     }
-    Err(WaitErr::Failed(
-        "等待浏览器调试接口超时，请关闭冲突窗口后重试，或改用「手动导入 Cookie」".into(),
-    ))
+    if let Some((_, status)) = exited {
+        return Err(WaitErr::ExitedBeforeCdp(status));
+    }
+    Err(WaitErr::Timeout)
 }
 
 #[derive(Deserialize)]
@@ -452,11 +831,102 @@ struct CdpTarget {
     kind: String,
 }
 
-fn browser_has_open_page(http: &reqwest::blocking::Client, port: u16) -> Option<bool> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageProbe {
+    HasPage,
+    NoPage,
+    Unreachable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MonitorAction {
+    Continue,
+    UserClosed,
+    CdpLost,
+}
+
+#[derive(Debug, Default)]
+struct SessionMonitor {
+    saw_page: bool,
+    child_exited: bool,
+    no_page_streak: u32,
+    unreachable_streak: u32,
+}
+
+impl SessionMonitor {
+    fn new(child_exited: bool) -> Self {
+        Self {
+            saw_page: false,
+            child_exited,
+            no_page_streak: 0,
+            unreachable_streak: 0,
+        }
+    }
+
+    fn on_page_probe(&mut self, probe: PageProbe, has_auth_seen: bool) -> MonitorAction {
+        match probe {
+            PageProbe::HasPage => {
+                self.saw_page = true;
+                self.no_page_streak = 0;
+                self.unreachable_streak = 0;
+                MonitorAction::Continue
+            }
+            PageProbe::NoPage => {
+                self.unreachable_streak = 0;
+                if self.saw_page && !has_auth_seen {
+                    self.no_page_streak += 1;
+                    if self.no_page_streak >= NO_PAGE_CLOSE_STREAK {
+                        return MonitorAction::UserClosed;
+                    }
+                } else {
+                    self.no_page_streak = 0;
+                }
+                MonitorAction::Continue
+            }
+            PageProbe::Unreachable => {
+                self.unreachable_streak += 1;
+                let threshold = if self.child_exited {
+                    2
+                } else {
+                    UNREACHABLE_CLOSE_STREAK
+                };
+                if self.unreachable_streak >= threshold {
+                    MonitorAction::CdpLost
+                } else {
+                    MonitorAction::Continue
+                }
+            }
+        }
+    }
+}
+
+fn is_visible_page_target(kind: &str) -> bool {
+    matches!(kind, "page" | "app")
+}
+
+fn probe_open_pages(http: &reqwest::blocking::Client, port: u16) -> (PageProbe, String) {
     let url = format!("http://127.0.0.1:{port}/json/list");
-    let body = http.get(&url).send().ok()?.text().ok()?;
-    let targets: Vec<CdpTarget> = serde_json::from_str(&body).ok()?;
-    Some(targets.iter().any(|t| t.kind == "page"))
+    let Ok(resp) = http.get(&url).send() else {
+        return (PageProbe::Unreachable, "unreachable".into());
+    };
+    let Ok(body) = resp.text() else {
+        return (PageProbe::Unreachable, "read_err".into());
+    };
+    let Ok(targets) = serde_json::from_str::<Vec<CdpTarget>>(&body) else {
+        return (PageProbe::Unreachable, "parse_err".into());
+    };
+    let summary = targets
+        .iter()
+        .map(|t| t.kind.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    let has_page = targets.iter().any(|t| is_visible_page_target(&t.kind));
+    let probe = if has_page {
+        PageProbe::HasPage
+    } else {
+        PageProbe::NoPage
+    };
+    (probe, format!("[{summary}]"))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -889,5 +1359,108 @@ mod tests {
         let key = random_ws_key();
         assert_eq!(key.len(), 24);
         assert!(key.ends_with("=="));
+    }
+
+    #[test]
+    fn session_monitor_debounces_transient_empty_pages_and_handles_relaunch() {
+        let mut mon = SessionMonitor::new(true);
+        // Before any page appears, empty polls must not prematurely close the browser.
+        for _ in 0..6 {
+            assert_eq!(mon.on_page_probe(PageProbe::NoPage, false), MonitorAction::Continue);
+        }
+        assert!(!mon.saw_page);
+
+        // Once a page appears, a brief empty-page dip (navigation/redirect) must not kill it.
+        assert_eq!(mon.on_page_probe(PageProbe::HasPage, false), MonitorAction::Continue);
+        assert!(mon.saw_page);
+        for _ in 0..(NO_PAGE_CLOSE_STREAK - 1) {
+            assert_eq!(mon.on_page_probe(PageProbe::NoPage, false), MonitorAction::Continue);
+        }
+        // Page comes back -> streak resets.
+        assert_eq!(mon.on_page_probe(PageProbe::HasPage, false), MonitorAction::Continue);
+        for _ in 0..(NO_PAGE_CLOSE_STREAK - 1) {
+            assert_eq!(mon.on_page_probe(PageProbe::NoPage, false), MonitorAction::Continue);
+        }
+        // Only after NO_PAGE_CLOSE_STREAK consecutive empty polls do we treat it as user-closed.
+        assert_eq!(mon.on_page_probe(PageProbe::NoPage, false), MonitorAction::UserClosed);
+    }
+
+    #[test]
+    fn session_monitor_detects_cdp_loss_faster_when_child_exited() {
+        let mut mon = SessionMonitor::new(true);
+        assert_eq!(mon.on_page_probe(PageProbe::Unreachable, false), MonitorAction::Continue);
+        assert_eq!(mon.on_page_probe(PageProbe::Unreachable, false), MonitorAction::CdpLost);
+
+        let mut alive_child = SessionMonitor::new(false);
+        assert_eq!(
+            alive_child.on_page_probe(PageProbe::Unreachable, false),
+            MonitorAction::Continue
+        );
+        assert_eq!(
+            alive_child.on_page_probe(PageProbe::Unreachable, false),
+            MonitorAction::Continue
+        );
+        assert_eq!(
+            alive_child.on_page_probe(PageProbe::Unreachable, false),
+            MonitorAction::CdpLost
+        );
+    }
+
+    #[test]
+    fn fallback_plan_tries_chrome_then_disable_gpu_on_crash() {
+        let edge = BrowserBinary {
+            name: "Microsoft Edge",
+            path: PathBuf::from("msedge.exe"),
+        };
+        let chrome = BrowserBinary {
+            name: "Google Chrome",
+            path: PathBuf::from("chrome.exe"),
+        };
+
+        let both = vec![edge.clone(), chrome.clone()];
+        assert_eq!(
+            build_fallback_plan(&both, 1, false, Some(0)),
+            Some(LaunchPlan {
+                browser: chrome.clone(),
+                disable_gpu: false,
+            })
+        );
+        assert_eq!(build_fallback_plan(&both, 2, false, Some(0)), None);
+        assert_eq!(
+            build_fallback_plan(&both, 2, false, Some(-1073741819)),
+            Some(LaunchPlan {
+                browser: edge.clone(),
+                disable_gpu: true,
+            })
+        );
+        assert_eq!(build_fallback_plan(&both, 2, true, Some(-1073741819)), None);
+
+        let edge_only = vec![edge.clone()];
+        assert_eq!(build_fallback_plan(&edge_only, 1, false, Some(0)), None);
+        assert_eq!(
+            build_fallback_plan(&edge_only, 1, false, Some(21)),
+            Some(LaunchPlan {
+                browser: edge,
+                disable_gpu: true,
+            })
+        );
+    }
+
+    #[test]
+    fn visible_page_target_accepts_page_and_app_only() {
+        assert!(is_visible_page_target("page"));
+        assert!(is_visible_page_target("app"));
+        assert!(!is_visible_page_target("service_worker"));
+        assert!(!is_visible_page_target("background_page"));
+    }
+
+    #[test]
+    fn sanitize_stderr_tail_strips_sensitive_lines_and_control_chars() {
+        let raw = b"normal warning\r\ncookie: sessionid=secret\r\n[ERROR] gpu\x07crash\r\n";
+        let clean = sanitize_stderr_tail(raw);
+        assert!(clean.contains("normal warning"));
+        assert!(clean.contains("[ERROR] gpucrash"));
+        assert!(!clean.contains("secret"));
+        assert!(!clean.contains("sessionid"));
     }
 }
