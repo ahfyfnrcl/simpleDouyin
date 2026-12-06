@@ -282,6 +282,21 @@ pub struct CommentPage {
     pub total: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedAccount {
+    pub sec_uid: String,
+    pub nickname: String,
+    pub handle: String,
+    pub avatar: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SessionRestoreResult {
+    pub active: Option<AuthorProfile>,
+    pub accounts: Vec<SavedAccount>,
+    pub expired_nickname: Option<String>,
+}
+
 #[derive(Clone, Debug, Default)]
 struct LoginCookies {
     cookie: String,
@@ -290,9 +305,78 @@ struct LoginCookies {
     verify_fp: String,
 }
 
-#[derive(Deserialize, Serialize)]
-struct StoredSession {
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct StoredAccount {
+    sec_uid: String,
+    #[serde(default)]
+    nickname: String,
+    #[serde(default)]
+    handle: String,
+    #[serde(default)]
+    avatar: String,
     cookie: String,
+}
+
+impl StoredAccount {
+    fn summary(&self) -> SavedAccount {
+        SavedAccount {
+            sec_uid: self.sec_uid.clone(),
+            nickname: self.nickname.clone(),
+            handle: self.handle.clone(),
+            avatar: self.avatar.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct StoredSessionStore {
+    #[serde(default)]
+    active_sec_uid: Option<String>,
+    #[serde(default)]
+    accounts: Vec<StoredAccount>,
+    /// Legacy single-account field kept for backwards-compatible deserialization.
+    #[serde(default, skip_serializing)]
+    cookie: String,
+}
+
+impl StoredSessionStore {
+    fn summaries(&self) -> Vec<SavedAccount> {
+        self.accounts.iter().map(StoredAccount::summary).collect()
+    }
+
+    fn upsert_and_activate(&mut self, profile: &AuthorProfile, cookie: &str) {
+        let key = if !profile.sec_uid.trim().is_empty() {
+            profile.sec_uid.clone()
+        } else if !profile.handle.trim().is_empty() {
+            profile.handle.clone()
+        } else {
+            "default".to_owned()
+        };
+        let entry = StoredAccount {
+            sec_uid: key.clone(),
+            nickname: profile.nickname.clone(),
+            handle: profile.handle.clone(),
+            avatar: profile.avatar.clone(),
+            cookie: cookie.to_owned(),
+        };
+        if let Some(existing) = self.accounts.iter_mut().find(|a| a.sec_uid == key) {
+            *existing = entry;
+        } else {
+            self.accounts.push(entry);
+        }
+        self.active_sec_uid = Some(key);
+        self.cookie.clear();
+    }
+
+    fn remove(&mut self, sec_uid: &str) -> bool {
+        self.accounts.retain(|a| a.sec_uid != sec_uid);
+        if self.active_sec_uid.as_deref() == Some(sec_uid) {
+            self.active_sec_uid = None;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -319,42 +403,54 @@ fn legacy_session_path() -> PathBuf {
     PathBuf::from(".douyin-egui-session.json")
 }
 
-fn read_cookie_file(path: &Path) -> Option<String> {
+fn read_session_store_file(path: &Path) -> Option<StoredSessionStore> {
     let raw = std::fs::read_to_string(path).ok()?;
-    let parsed: StoredSession = serde_json::from_str(&raw).ok()?;
-    if parsed.cookie.trim().is_empty() {
+    let mut parsed: StoredSessionStore = serde_json::from_str(&raw).ok()?;
+    parsed.accounts.retain(|a| !a.cookie.trim().is_empty());
+    if parsed.accounts.is_empty() && parsed.cookie.trim().is_empty() {
         None
     } else {
-        Some(parsed.cookie)
+        Some(parsed)
     }
 }
 
-fn write_session_cookie_to(path: &Path, cookie: &str) {
+fn write_session_store_to(path: &Path, store: &StoredSessionStore) {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(json) = serde_json::to_string_pretty(&StoredSession {
-        cookie: cookie.to_owned(),
-    }) {
+    if let Ok(json) = serde_json::to_string_pretty(store) {
         let _ = std::fs::write(path, json);
     }
 }
 
-fn load_or_migrate_cookie_from(primary: &Path, legacy: &Path) -> Option<String> {
+fn load_or_migrate_session_store_from(primary: &Path, legacy: &Path) -> StoredSessionStore {
     if primary.exists() {
-        return read_cookie_file(primary);
+        return read_session_store_file(primary).unwrap_or_default();
     }
-    let cookie = read_cookie_file(legacy)?;
-    write_session_cookie_to(primary, &cookie);
-    Some(cookie)
+    let Some(store) = read_session_store_file(legacy) else {
+        return StoredSessionStore::default();
+    };
+    // Preserve raw legacy content when copying to primary so single-account
+    // cookies survive until upgraded with full profile metadata.
+    if let Ok(raw) = std::fs::read_to_string(legacy) {
+        if let Some(parent) = primary.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(primary, raw);
+    }
+    store
 }
 
-fn load_saved_cookie() -> Option<String> {
-    load_or_migrate_cookie_from(&session_path(), &legacy_session_path())
+fn load_saved_session_store() -> StoredSessionStore {
+    load_or_migrate_session_store_from(&session_path(), &legacy_session_path())
 }
 
-fn save_session_cookie(cookie: &str) {
-    write_session_cookie_to(&session_path(), cookie);
+fn save_session_store(store: &StoredSessionStore) {
+    if store.accounts.is_empty() && store.cookie.trim().is_empty() {
+        clear_session_cookie();
+    } else {
+        write_session_store_to(&session_path(), store);
+    }
 }
 
 fn clear_session_cookie() {
@@ -454,6 +550,7 @@ pub struct Client {
     http: reqwest::blocking::Client,
     guest_cookie: String,
     login: Option<LoginCookies>,
+    store: StoredSessionStore,
     signer: Signer,
     refresh_index: u32,
 }
@@ -495,6 +592,7 @@ impl Client {
             http,
             guest_cookie,
             login: None,
+            store: StoredSessionStore::default(),
             signer: Signer::new(UA),
             refresh_index: 0,
         })
@@ -504,35 +602,144 @@ impl Client {
         self.login.is_some()
     }
 
-    /// Tries to restore a previously saved Cookie session on startup.
-    pub fn try_restore_session(&mut self) -> Option<AuthorProfile> {
-        let saved = load_saved_cookie()?;
-        let parsed = parse_cookie_input(&saved).ok()?;
-        match self.self_profile_with(Some(&parsed)) {
-            Ok(profile) => {
-                self.login = Some(parsed);
-                Some(profile)
+    pub fn saved_accounts(&self) -> Vec<SavedAccount> {
+        self.store.summaries()
+    }
+
+    /// Tries to restore saved accounts and the last active session on startup.
+    pub fn try_restore_session(&mut self) -> SessionRestoreResult {
+        self.store = load_saved_session_store();
+
+        // Upgrade legacy single-account `{"cookie": "..."}` store when present.
+        if self.store.accounts.is_empty() && !self.store.cookie.trim().is_empty() {
+            let legacy_cookie = self.store.cookie.clone();
+            if let Ok(parsed) = parse_cookie_input(&legacy_cookie) {
+                if let Ok(profile) = self.self_profile_with(Some(&parsed)) {
+                    self.store.upsert_and_activate(&profile, &parsed.cookie);
+                    save_session_store(&self.store);
+                    self.login = Some(parsed);
+                    return SessionRestoreResult {
+                        active: Some(profile),
+                        accounts: self.saved_accounts(),
+                        expired_nickname: None,
+                    };
+                }
             }
-            Err(_) => None,
+            return SessionRestoreResult::default();
+        }
+
+        let Some(active_uid) = self.store.active_sec_uid.clone() else {
+            return SessionRestoreResult {
+                active: None,
+                accounts: self.saved_accounts(),
+                expired_nickname: None,
+            };
+        };
+
+        let Some(acc) = self
+            .store
+            .accounts
+            .iter()
+            .find(|a| a.sec_uid == active_uid)
+            .cloned()
+        else {
+            self.store.active_sec_uid = None;
+            save_session_store(&self.store);
+            return SessionRestoreResult {
+                active: None,
+                accounts: self.saved_accounts(),
+                expired_nickname: None,
+            };
+        };
+
+        let restored = parse_cookie_input(&acc.cookie)
+            .ok()
+            .and_then(|parsed| self.self_profile_with(Some(&parsed)).ok().map(|p| (parsed, p)));
+
+        match restored {
+            Some((parsed, profile)) => {
+                self.store.upsert_and_activate(&profile, &parsed.cookie);
+                save_session_store(&self.store);
+                self.login = Some(parsed);
+                SessionRestoreResult {
+                    active: Some(profile),
+                    accounts: self.saved_accounts(),
+                    expired_nickname: None,
+                }
+            }
+            None => {
+                // Keep the expired account in the list so the user can see and re-login.
+                self.login = None;
+                SessionRestoreResult {
+                    active: None,
+                    accounts: self.saved_accounts(),
+                    expired_nickname: Some(acc.nickname),
+                }
+            }
         }
     }
 
     /// Validates pasted browser cookies against `/aweme/v1/web/user/profile/self/`,
-    /// activates them on success, and persists them locally.
-    pub fn set_login_cookie(&mut self, raw: &str) -> Result<AuthorProfile, String> {
+    /// saves/updates the account in the local multi-account store, and activates it.
+    pub fn set_login_cookie(
+        &mut self,
+        raw: &str,
+    ) -> Result<(AuthorProfile, Vec<SavedAccount>), String> {
         let parsed = parse_cookie_input(raw)?;
         let profile = self.self_profile_with(Some(&parsed))?;
-        save_session_cookie(&parsed.cookie);
+        self.store.upsert_and_activate(&profile, &parsed.cookie);
+        save_session_store(&self.store);
         self.login = Some(parsed);
         self.refresh_index = 0;
-        Ok(profile)
+        Ok((profile, self.saved_accounts()))
     }
 
-    /// Clears login cookies and reverts to guest mode.
-    pub fn logout(&mut self) {
+    /// Switches active session to a previously saved account by `sec_uid`.
+    pub fn switch_account(
+        &mut self,
+        sec_uid: &str,
+    ) -> Result<(AuthorProfile, Vec<SavedAccount>), String> {
+        let acc = self
+            .store
+            .accounts
+            .iter()
+            .find(|a| a.sec_uid == sec_uid)
+            .cloned()
+            .ok_or_else(|| "未找到已保存的账号".to_owned())?;
+        let parsed = parse_cookie_input(&acc.cookie)?;
+        let profile = self.self_profile_with(Some(&parsed)).map_err(|_| {
+            let label = if acc.nickname.is_empty() {
+                "该账号"
+            } else {
+                &acc.nickname
+            };
+            format!("「{label}」的登录状态已过期，请重新登录更新")
+        })?;
+        self.store.upsert_and_activate(&profile, &parsed.cookie);
+        save_session_store(&self.store);
+        self.login = Some(parsed);
+        self.refresh_index = 0;
+        Ok((profile, self.saved_accounts()))
+    }
+
+    /// Switches to guest mode while keeping saved accounts for one-click re-entry.
+    pub fn switch_to_guest(&mut self) -> Vec<SavedAccount> {
         self.login = None;
         self.refresh_index = 0;
-        clear_session_cookie();
+        self.store.active_sec_uid = None;
+        save_session_store(&self.store);
+        self.saved_accounts()
+    }
+
+    /// Removes a saved account; returns `(was_active, remaining_accounts)`.
+    pub fn remove_account(&mut self, sec_uid: &str) -> (bool, Vec<SavedAccount>) {
+        let was_active = self.store.remove(sec_uid);
+        if was_active {
+            self.login = None;
+            self.refresh_index = 0;
+        }
+        save_session_store(&self.store);
+        (was_active, self.saved_accounts())
     }
 
     fn request_signed(
@@ -2416,20 +2623,58 @@ mod tests {
         let primary = base.join("simpleDouyin").join("session.json");
         let legacy = base.join("douyin-egui").join("session.json");
 
-        write_session_cookie_to(&legacy, "sessionid=abc123; ttwid=xyz");
-        let loaded = load_or_migrate_cookie_from(&primary, &legacy);
-        assert_eq!(loaded.as_deref(), Some("sessionid=abc123; ttwid=xyz"));
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, r#"{"cookie":"sessionid=abc123; ttwid=xyz"}"#).unwrap();
+
+        let loaded = load_or_migrate_session_store_from(&primary, &legacy);
+        assert_eq!(loaded.cookie, "sessionid=abc123; ttwid=xyz");
+        assert!(loaded.accounts.is_empty());
         assert_eq!(
-            read_cookie_file(&primary).as_deref(),
-            Some("sessionid=abc123; ttwid=xyz")
+            read_session_store_file(&primary).map(|s| s.cookie),
+            Some("sessionid=abc123; ttwid=xyz".to_owned())
         );
 
-        // Primary takes precedence once present.
-        write_session_cookie_to(&primary, "sessionid=newer");
-        assert_eq!(
-            load_or_migrate_cookie_from(&primary, &legacy).as_deref(),
-            Some("sessionid=newer")
-        );
+        // Primary takes precedence once present and supports multi-account store.
+        let mut store = StoredSessionStore::default();
+        let p1 = AuthorProfile {
+            sec_uid: "u1".into(),
+            uid: String::new(),
+            nickname: "账号A".into(),
+            avatar: String::new(),
+            signature: String::new(),
+            following: 0,
+            followers: 0,
+            liked: 0,
+            works: 0,
+            favoriting_count: 0,
+            show_favorite_list: true,
+            public_collects_count: 0,
+            handle: "a_handle".into(),
+            place: String::new(),
+        };
+        let p2 = AuthorProfile {
+            sec_uid: "u2".into(),
+            nickname: "账号B".into(),
+            ..p1.clone()
+        };
+        store.upsert_and_activate(&p1, "sessionid=one");
+        store.upsert_and_activate(&p2, "sessionid=two");
+        // Updating existing account does not duplicate entries.
+        store.upsert_and_activate(&p1, "sessionid=one_new");
+        write_session_store_to(&primary, &store);
+
+        let reloaded = load_or_migrate_session_store_from(&primary, &legacy);
+        assert_eq!(reloaded.active_sec_uid.as_deref(), Some("u1"));
+        assert_eq!(reloaded.accounts.len(), 2);
+        assert_eq!(reloaded.accounts[0].cookie, "sessionid=one_new");
+        assert_eq!(reloaded.accounts[1].sec_uid, "u2");
+
+        // Removing active clears active_sec_uid while keeping the other account.
+        let mut updated = reloaded;
+        assert!(updated.remove("u1"));
+        assert!(updated.active_sec_uid.is_none());
+        assert_eq!(updated.accounts.len(), 1);
+        assert_eq!(updated.accounts[0].sec_uid, "u2");
 
         let _ = std::fs::remove_dir_all(&base);
     }
