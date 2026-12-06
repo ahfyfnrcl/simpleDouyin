@@ -2,7 +2,9 @@
 //! avatars, emojis, and comment images/stickers (static JPEG/WebP/PNG plus
 //! animated GIF, animated WebP, and APNG).
 
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::io::{Cursor, Read};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
@@ -38,7 +40,86 @@ const BLUR_DIM: u32 = 72;
 const BLUR_RADIUS: usize = 5;
 const BLUR_PASSES: usize = 3;
 
-type ImageKey = (String, u32, bool);
+#[derive(Clone, Debug)]
+struct ImageKey {
+    url: Arc<str>,
+    max_dim: u32,
+    blurred: bool,
+}
+
+impl ImageKey {
+    fn new(url: &str, max_dim: u32, blurred: bool) -> Self {
+        Self {
+            url: Arc::from(url),
+            max_dim,
+            blurred,
+        }
+    }
+}
+
+trait ImageKeyRef {
+    fn key_parts(&self) -> (&str, u32, bool);
+}
+
+impl ImageKeyRef for ImageKey {
+    #[inline]
+    fn key_parts(&self) -> (&str, u32, bool) {
+        (&self.url, self.max_dim, self.blurred)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ImageKeyLookup<'a> {
+    url: &'a str,
+    max_dim: u32,
+    blurred: bool,
+}
+
+impl ImageKeyRef for ImageKeyLookup<'_> {
+    #[inline]
+    fn key_parts(&self) -> (&str, u32, bool) {
+        (self.url, self.max_dim, self.blurred)
+    }
+}
+
+impl<'a> Borrow<dyn ImageKeyRef + 'a> for ImageKey {
+    #[inline]
+    fn borrow(&self) -> &(dyn ImageKeyRef + 'a) {
+        self
+    }
+}
+
+impl PartialEq for ImageKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for ImageKey {}
+
+impl Hash for ImageKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+
+impl PartialEq for dyn ImageKeyRef + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for dyn ImageKeyRef + '_ {}
+
+impl Hash for dyn ImageKeyRef + '_ {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
 
 enum DecodedImage {
     Static(egui::ColorImage),
@@ -90,6 +171,11 @@ impl CacheEntry {
     }
 }
 
+struct TimedEntry {
+    entry: CacheEntry,
+    last_used: u64,
+}
+
 struct QueueState {
     pending: VecDeque<ImageKey>,
     shutdown: bool,
@@ -99,9 +185,9 @@ pub struct ImageCache {
     ctx: egui::Context,
     queue: Arc<(Mutex<QueueState>, Condvar)>,
     rx: Receiver<LoadedImage>,
-    textures: HashMap<ImageKey, CacheEntry>,
+    textures: HashMap<ImageKey, TimedEntry>,
     in_flight: HashSet<ImageKey>,
-    order: VecDeque<ImageKey>,
+    lru_clock: u64,
     texture_bytes: usize,
 }
 
@@ -129,9 +215,15 @@ impl ImageCache {
             rx,
             textures: HashMap::new(),
             in_flight: HashSet::new(),
-            order: VecDeque::new(),
+            lru_clock: 0,
             texture_bytes: 0,
         }
+    }
+
+    #[inline]
+    fn next_stamp(&mut self) -> u64 {
+        self.lru_clock += 1;
+        self.lru_clock
     }
 
     /// Uploads any newly decoded images into GPU textures (non-blocking).
@@ -147,7 +239,7 @@ impl ImageCache {
                 Some(DecodedImage::Static(img)) => {
                     let bytes = color_image_bytes(&img);
                     let texture = ctx.load_texture(
-                        format!("img:{:?}", done.key),
+                        format!("img:{}:{}:{}", done.key.url, done.key.max_dim, done.key.blurred),
                         img,
                         egui::TextureOptions::LINEAR,
                     );
@@ -164,7 +256,10 @@ impl ImageCache {
                         .max(MIN_FRAME_DELAY_MS);
                     let first = Arc::clone(&frames[0]);
                     let texture = ctx.load_texture(
-                        format!("anim:{:?}", done.key),
+                        format!(
+                            "anim:{}:{}:{}",
+                            done.key.url, done.key.max_dim, done.key.blurred
+                        ),
                         egui::ImageData::Color(first),
                         egui::TextureOptions::LINEAR,
                     );
@@ -180,17 +275,24 @@ impl ImageCache {
                 }
             };
 
+            let stamp = self.next_stamp();
             self.texture_bytes += entry.bytes();
-            if let Some(prev) = self.textures.insert(done.key.clone(), entry) {
-                self.texture_bytes = self.texture_bytes.saturating_sub(prev.bytes());
+            if let Some(prev) = self.textures.insert(
+                done.key,
+                TimedEntry {
+                    entry,
+                    last_used: stamp,
+                },
+            ) {
+                self.texture_bytes = self.texture_bytes.saturating_sub(prev.entry.bytes());
             }
-            touch_lru(&mut self.order, &done.key);
 
-            while self.order.len() > MAX_TEXTURES || self.texture_bytes > MAX_TEXTURE_BYTES {
-                if let Some(old) = self.order.pop_front() {
-                    if let Some(evicted) = self.textures.remove(&old) {
-                        self.texture_bytes = self.texture_bytes.saturating_sub(evicted.bytes());
-                    }
+            while self.textures.len() > MAX_TEXTURES || self.texture_bytes > MAX_TEXTURE_BYTES {
+                let Some(old_key) = least_recently_used_key(&self.textures) else {
+                    break;
+                };
+                if let Some(evicted) = self.textures.remove(&old_key) {
+                    self.texture_bytes = self.texture_bytes.saturating_sub(evicted.entry.bytes());
                 }
             }
         }
@@ -230,13 +332,20 @@ impl ImageCache {
         if url.is_empty() {
             return None;
         }
-        let key = (url.to_owned(), max_dim.clamp(1, MAX_DIM), blurred);
-        if self.textures.contains_key(&key) {
-            touch_lru(&mut self.order, &key);
+        let max_dim = max_dim.clamp(1, MAX_DIM);
+        let lookup = ImageKeyLookup {
+            url,
+            max_dim,
+            blurred,
+        };
+        let lookup_ref: &dyn ImageKeyRef = &lookup;
+        if let Some(slot) = self.textures.get_mut(lookup_ref) {
+            self.lru_clock += 1;
+            slot.last_used = self.lru_clock;
             let ctx = &self.ctx;
-            return match self.textures.get_mut(&key) {
-                Some(CacheEntry::Static { texture, .. }) => Some(texture),
-                Some(CacheEntry::Animated(anim)) => {
+            return match &mut slot.entry {
+                CacheEntry::Static { texture, .. } => Some(texture),
+                CacheEntry::Animated(anim) => {
                     if animate && anim.frames.len() > 1 {
                         let elapsed_ms = anim.started_at.elapsed().as_millis() as u64;
                         let (frame_idx, remaining_ms) =
@@ -254,13 +363,14 @@ impl ImageCache {
                     }
                     Some(&anim.texture)
                 }
-                Some(CacheEntry::Failed) | None => None,
+                CacheEntry::Failed => None,
             };
         }
-        if !self.in_flight.contains(&key) && self.in_flight.len() < MAX_PENDING {
+        if !self.in_flight.contains(lookup_ref) && self.in_flight.len() < MAX_PENDING {
             let (lock, cv) = &*self.queue;
             if let Ok(mut q) = lock.lock() {
                 if !q.shutdown {
+                    let key = ImageKey::new(url, max_dim, blurred);
                     q.pending.push_back(key.clone());
                     self.in_flight.insert(key);
                     cv.notify_one();
@@ -276,8 +386,14 @@ impl ImageCache {
         if url.is_empty() {
             return None;
         }
-        let key = (url.to_owned(), max_dim.clamp(1, MAX_DIM), false);
-        self.textures.get(&key).and_then(CacheEntry::resolution_vec2)
+        let lookup = ImageKeyLookup {
+            url,
+            max_dim: max_dim.clamp(1, MAX_DIM),
+            blurred: false,
+        };
+        self.textures
+            .get(&lookup as &dyn ImageKeyRef)
+            .and_then(|slot| slot.entry.resolution_vec2())
     }
 
     /// Returns `true` if a previous fetch/decode for `(url, max_dim)` failed.
@@ -285,8 +401,18 @@ impl ImageCache {
         if url.is_empty() {
             return false;
         }
-        let key = (url.to_owned(), max_dim.clamp(1, MAX_DIM), false);
-        matches!(self.textures.get(&key), Some(CacheEntry::Failed))
+        let lookup = ImageKeyLookup {
+            url,
+            max_dim: max_dim.clamp(1, MAX_DIM),
+            blurred: false,
+        };
+        matches!(
+            self.textures.get(&lookup as &dyn ImageKeyRef),
+            Some(TimedEntry {
+                entry: CacheEntry::Failed,
+                ..
+            })
+        )
     }
 }
 
@@ -343,11 +469,11 @@ fn normalize_frame_delay_ms(delay: image::Delay) -> u64 {
     }
 }
 
-fn touch_lru(order: &mut VecDeque<ImageKey>, key: &ImageKey) {
-    if let Some(index) = order.iter().position(|entry| entry == key) {
-        order.remove(index);
-    }
-    order.push_back(key.clone());
+fn least_recently_used_key(textures: &HashMap<ImageKey, TimedEntry>) -> Option<ImageKey> {
+    textures
+        .iter()
+        .min_by_key(|(_, slot)| slot.last_used)
+        .map(|(key, _)| key.clone())
 }
 
 fn worker_loop(
@@ -370,7 +496,7 @@ fn worker_loop(
 
     let (lock, cv) = &*queue;
     loop {
-        let (url, max_dim, blurred) = {
+        let job = {
             let mut q = match lock.lock() {
                 Ok(q) => q,
                 Err(_) => return,
@@ -390,12 +516,9 @@ fn worker_loop(
             job
         };
 
-        let image = fetch_and_decode(&http, &url, max_dim, blurred);
+        let image = fetch_and_decode(&http, &job.url, job.max_dim, job.blurred);
         if tx
-            .send(LoadedImage {
-                key: (url, max_dim, blurred),
-                image,
-            })
+            .send(LoadedImage { key: job, image })
             .is_err()
         {
             return;
@@ -775,14 +898,36 @@ mod tests {
     use image::ImageEncoder;
 
     #[test]
-    fn lru_hit_moves_key_to_back_without_duplicates() {
-        let small = ("image".to_owned(), 96, false);
-        let large = ("image".to_owned(), 1280, false);
-        let mut order = VecDeque::new();
-        touch_lru(&mut order, &small);
-        touch_lru(&mut order, &large);
-        touch_lru(&mut order, &small);
-        assert_eq!(order.into_iter().collect::<Vec<_>>(), vec![large, small]);
+    fn lru_hit_refreshes_entry_and_borrowed_lookup_matches() {
+        let small = ImageKey::new("image", 96, false);
+        let large = ImageKey::new("image", 1280, false);
+        let mut textures = HashMap::new();
+        textures.insert(
+            small.clone(),
+            TimedEntry {
+                entry: CacheEntry::Failed,
+                last_used: 1,
+            },
+        );
+        textures.insert(
+            large.clone(),
+            TimedEntry {
+                entry: CacheEntry::Failed,
+                last_used: 2,
+            },
+        );
+
+        let lookup = ImageKeyLookup {
+            url: "image",
+            max_dim: 96,
+            blurred: false,
+        };
+        let slot = textures
+            .get_mut(&lookup as &dyn ImageKeyRef)
+            .expect("borrowed lookup should hit");
+        slot.last_used = 3;
+
+        assert_eq!(least_recently_used_key(&textures), Some(large));
     }
 
     #[test]
