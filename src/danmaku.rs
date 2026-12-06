@@ -14,8 +14,77 @@ pub const WINDOW_MS: u64 = 32_000;
 const BASE_FLIGHT_SECS: f32 = 8.5;
 const LANE_GAP_X: f32 = 34.0;
 const DEDUP_WINDOW_MS: u64 = 6_000;
+/// Shared GPU texture cache bucket for Douyin inline emojis (matches comment rich text).
+const EMOJI_TEX_DIM: u32 = 96;
+/// Pre-fetch upcoming danmaku emoji textures this many seconds before entering the stage.
+const EMOJI_PREFETCH_SECS: f64 = 2.0;
 /// Default danmaku refresh cap: 48fps (exact 144/3 divisor on 144Hz panels, smooth and light).
 pub const DEFAULT_DANMAKU_FPS: u32 = 48;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RichToken<'a> {
+    Text(&'a str),
+    Emoji { name: &'a str, url: &'a str },
+}
+
+/// Splits text containing Douyin bracketed emoji codes like `[流泪]` into text and emoji runs.
+pub fn split_emoji_tokens<'a>(
+    text: &'a str,
+    emojis: &'a HashMap<String, String>,
+) -> Vec<RichToken<'a>> {
+    if emojis.is_empty() || !text.contains('[') {
+        return vec![RichToken::Text(text)];
+    }
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            let mut end = None;
+            let mut char_count = 0usize;
+            for (off, ch) in text[i + 1..].char_indices() {
+                if ch == ']' {
+                    if (1..=10).contains(&char_count) {
+                        end = Some(i + 1 + off);
+                    }
+                    break;
+                }
+                if ch == '[' || ch == '\n' || ch == '\r' || char_count >= 10 {
+                    break;
+                }
+                char_count += 1;
+            }
+            if let Some(close_idx) = end {
+                let candidate = &text[i..=close_idx];
+                if let Some(url) = emojis.get(candidate) {
+                    if i > seg_start {
+                        out.push(RichToken::Text(&text[seg_start..i]));
+                    }
+                    out.push(RichToken::Emoji {
+                        name: candidate,
+                        url: url.as_str(),
+                    });
+                    i = close_idx + 1;
+                    seg_start = i;
+                    continue;
+                }
+            }
+        }
+        let ch_len = text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        i += ch_len;
+    }
+
+    if seg_start < text.len() {
+        out.push(RichToken::Text(&text[seg_start..]));
+    }
+    out
+}
+
+fn danmaku_emoji_size(font_size: f32) -> f32 {
+    (font_size * 1.18).round().clamp(16.0, 34.0)
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -190,12 +259,18 @@ impl MotionFrame {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum DanmakuRun {
+    Text { x: f32, text: String },
+    Emoji { x: f32, url: String },
+}
+
 #[derive(Clone, Debug)]
 struct PlacedDanmaku {
     start_sec: f64,
     flight_sec: f64,
     lane: usize,
-    text: String,
+    runs: Vec<DanmakuRun>,
     text_w: f32,
     badge_text: Option<String>,
     badge_w: f32,
@@ -213,6 +288,7 @@ struct LayoutKey {
     dedup: bool,
     raw_len: usize,
     raw_rev: u64,
+    emoji_count: usize,
 }
 
 pub struct DanmakuOverlay {
@@ -389,6 +465,7 @@ impl DanmakuOverlay {
 
     /// Lays out and paints all active scrolling bullet comments inside `stage_rect`.
     /// Returns `true` if any danmaku is currently flying (so caller can keep repainting).
+    #[allow(clippy::too_many_arguments)]
     pub fn paint(
         &mut self,
         ctx: &egui::Context,
@@ -398,6 +475,8 @@ impl DanmakuOverlay {
         paused: bool,
         playback_speed: f64,
         settings: &DanmakuSettings,
+        emojis: &HashMap<String, String>,
+        mut images: Option<&mut crate::image_cache::ImageCache>,
     ) -> bool {
         if !settings.enabled || self.raw.is_empty() || stage_rect.width() < 120.0 || stage_rect.height() < 80.0 {
             self.last_motion_state = None;
@@ -418,12 +497,13 @@ impl DanmakuOverlay {
             dedup: settings.dedup,
             raw_len: self.raw.len(),
             raw_rev: self.raw_rev,
+            emoji_count: emojis.len(),
         };
 
         let lane_h = (settings.font_size * 1.48).round().max(22.0);
         let layout_changed = self.layout_key != Some(key);
         if layout_changed {
-            self.rebuild_layout(painter, stage_rect, lane_h, settings);
+            self.rebuild_layout(painter, stage_rect, lane_h, settings, emojis);
             self.layout_key = Some(key);
         }
         let motion_state = (paused, playback_speed, settings.fps);
@@ -433,12 +513,20 @@ impl DanmakuOverlay {
 
         let font = FontId::proportional(settings.font_size);
         let badge_font = FontId::proportional((settings.font_size * 0.68).clamp(10.0, 16.0));
+        let emoji_size = danmaku_emoji_size(settings.font_size);
         let clip = painter.with_clip_rect(stage_rect);
+        let text_row_h = clip
+            .layout_no_wrap("国".to_owned(), font.clone(), Color32::WHITE)
+            .size()
+            .y
+            .max(settings.font_size);
         let top_pad = 12.0;
         let alpha_fg = (settings.opacity.clamp(0.25, 1.0) * 255.0).round() as u8;
         let alpha_shadow = (settings.opacity.clamp(0.25, 1.0) * 190.0).round() as u8;
         let fg = Color32::from_rgba_unmultiplied(255, 255, 255, alpha_fg);
         let shadow = Color32::from_rgba_unmultiplied(0, 0, 0, alpha_shadow);
+        let emoji_tint = Color32::from_rgba_unmultiplied(255, 255, 255, alpha_fg);
+        let emoji_placeholder = Color32::from_rgba_unmultiplied(255, 255, 255, (alpha_fg / 6).max(16));
         let badge_bg = Color32::from_rgba_unmultiplied(18, 22, 28, (alpha_fg as f32 * 0.72) as u8);
         let badge_fg = Color32::from_rgba_unmultiplied(105, 232, 245, alpha_fg);
 
@@ -447,9 +535,20 @@ impl DanmakuOverlay {
 
         for dm in &self.placed {
             let elapsed = pos - dm.start_sec;
-            if elapsed < 0.0 {
-                // `self.placed` is ordered by `start_sec`; remaining items are in the future.
+            if elapsed < -EMOJI_PREFETCH_SECS {
+                // `self.placed` is ordered by `start_sec`; remaining items are further in the future.
                 break;
+            }
+            if elapsed < 0.0 {
+                // Pre-fetch upcoming emoji textures off-screen so they appear ready on entry.
+                if let Some(img_cache) = images.as_deref_mut() {
+                    for run in &dm.runs {
+                        if let DanmakuRun::Emoji { url, .. } = run {
+                            let _ = img_cache.get_with_animate(url, EMOJI_TEX_DIM, false);
+                        }
+                    }
+                }
+                continue;
             }
             if elapsed > dm.flight_sec {
                 continue;
@@ -465,17 +564,45 @@ impl DanmakuOverlay {
 
             // egui owns the galley cache and invalidates it when the atlas resets.
             // Reacquire visible text every UI pass, even when motion is frame-capped.
-            let galley = clip.layout_no_wrap(dm.text.clone(), font.clone(), Color32::WHITE);
-            clip.galley_with_override_text_color(
-                Pos2::new(x + 1.2, y + 1.4), Arc::clone(&galley), shadow,
-            );
-            clip.galley_with_override_text_color(Pos2::new(x, y), galley, fg);
+            for run in &dm.runs {
+                match run {
+                    DanmakuRun::Text { x: rx, text } => {
+                        let galley = clip.layout_no_wrap(text.clone(), font.clone(), Color32::WHITE);
+                        clip.galley_with_override_text_color(
+                            Pos2::new(x + *rx + 1.2, y + 1.4),
+                            Arc::clone(&galley),
+                            shadow,
+                        );
+                        clip.galley_with_override_text_color(Pos2::new(x + *rx, y), galley, fg);
+                    }
+                    DanmakuRun::Emoji { x: rx, url } => {
+                        let er = Rect::from_center_size(
+                            Pos2::new(x + *rx + emoji_size * 0.5 + 1.0, y + text_row_h * 0.5),
+                            Vec2::splat(emoji_size),
+                        );
+                        if let Some(tex) = images
+                            .as_deref_mut()
+                            .and_then(|c| c.get(url, EMOJI_TEX_DIM))
+                        {
+                            crate::image_cache::paint_contain_image(
+                                &clip,
+                                er,
+                                CornerRadius::ZERO,
+                                tex,
+                                emoji_tint,
+                            );
+                        } else {
+                            clip.circle_filled(er.center(), emoji_size * 0.30, emoji_placeholder);
+                        }
+                    }
+                }
+            }
 
             if let Some(badge_text) = &dm.badge_text {
                 if dm.badge_w > 0.0 {
                     let bx = x + dm.text_w + 5.0;
                     let bh = (settings.font_size * 0.92).max(15.0);
-                    let by = y + (settings.font_size - bh) * 0.5 + 1.0;
+                    let by = y + (text_row_h - bh) * 0.5;
                     let brect = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(dm.badge_w, bh));
                     clip.rect_filled(brect, CornerRadius::same((bh * 0.5) as u8), badge_bg);
                     let galley = clip.layout_no_wrap(badge_text.clone(), badge_font.clone(), Color32::WHITE);
@@ -497,6 +624,7 @@ impl DanmakuOverlay {
         stage_rect: Rect,
         lane_h: f32,
         settings: &DanmakuSettings,
+        emojis: &HashMap<String, String>,
     ) {
         self.placed.clear();
         let usable_h = ((stage_rect.height() - 56.0) * settings.area_ratio.clamp(0.25, 1.0)).max(lane_h);
@@ -505,6 +633,7 @@ impl DanmakuOverlay {
         let flight = settings.flight_secs() as f64;
         let font = FontId::proportional(settings.font_size);
         let badge_font = FontId::proportional((settings.font_size * 0.68).clamp(10.0, 16.0));
+        let emoji_advance = danmaku_emoji_size(settings.font_size) + 2.0;
 
         // Optional deduplication within DEDUP_WINDOW_MS.
         let mut merged: Vec<(u64, String, u32)> = Vec::with_capacity(self.raw.len());
@@ -535,7 +664,34 @@ impl DanmakuOverlay {
 
         for (offset_ms, text, count) in merged {
             let start_sec = offset_ms as f64 / 1000.0;
-            let text_w = painter.layout_no_wrap(text.clone(), font.clone(), Color32::WHITE).size().x;
+            let tokens = split_emoji_tokens(&text, emojis);
+            let mut runs = Vec::with_capacity(tokens.len());
+            let mut cur_x = 0.0f32;
+            for tok in tokens {
+                match tok {
+                    RichToken::Text(seg) if !seg.is_empty() => {
+                        let seg_owned = seg.to_owned();
+                        let w = painter
+                            .layout_no_wrap(seg_owned.clone(), font.clone(), Color32::WHITE)
+                            .size()
+                            .x;
+                        runs.push(DanmakuRun::Text {
+                            x: cur_x,
+                            text: seg_owned,
+                        });
+                        cur_x += w;
+                    }
+                    RichToken::Text(_) => {}
+                    RichToken::Emoji { url, .. } => {
+                        runs.push(DanmakuRun::Emoji {
+                            x: cur_x,
+                            url: url.to_owned(),
+                        });
+                        cur_x += emoji_advance;
+                    }
+                }
+            }
+            let text_w = cur_x;
             let badge_text = (count > 1).then(|| format!("×{count}"));
             let badge_w = badge_text.as_ref().map(|text| {
                 painter.layout_no_wrap(text.clone(), badge_font.clone(), Color32::WHITE).size().x + 10.0
@@ -578,7 +734,7 @@ impl DanmakuOverlay {
                     start_sec,
                     flight_sec: flight,
                     lane,
-                    text,
+                    runs,
                     text_w,
                     badge_text,
                     badge_w,
@@ -661,10 +817,21 @@ mod tests {
             DanmakuItem { offset_ms: 1, text: "test text".into() },
         ]);
         let settings = DanmakuSettings::default();
+        let emojis = HashMap::new();
         let stage = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
         let paint = |overlay: &mut DanmakuOverlay| {
             let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                assert!(overlay.paint(&ctx, ui.painter(), stage, 1.0, true, 1.0, &settings));
+                assert!(overlay.paint(
+                    &ctx,
+                    ui.painter(),
+                    stage,
+                    1.0,
+                    true,
+                    1.0,
+                    &settings,
+                    &emojis,
+                    None,
+                ));
             });
             output.drop_without_applying_deltas();
         };
@@ -675,8 +842,82 @@ mod tests {
         paint(&mut overlay);
         let new = ctx.fonts_mut(|f| f.layout_no_wrap("test text".into(), FontId::proportional(settings.font_size), Color32::WHITE));
         assert!(!Arc::ptr_eq(&old, &new));
-        assert_eq!(overlay.placed[0].text, "test text");
+        assert_eq!(
+            overlay.placed[0].runs,
+            vec![DanmakuRun::Text {
+                x: 0.0,
+                text: "test text".to_owned(),
+            }]
+        );
         assert_eq!(overlay.placed[0].badge_text.as_deref(), Some("×2"));
+    }
+
+    #[test]
+    fn danmaku_layout_parses_inline_emojis_and_rebuilds_when_emoji_map_arrives() {
+        let ctx = egui::Context::default();
+        let mut overlay = DanmakuOverlay::default();
+        overlay.reset_for_video("emoji_test", 32_000);
+        overlay.ingest_window(
+            "emoji_test",
+            0,
+            vec![DanmakuItem {
+                offset_ms: 0,
+                text: "快跑[流泪][流泪][流泪]".into(),
+            }],
+        );
+        let settings = DanmakuSettings::default();
+        let stage = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+
+        // Before emoji map arrives, the raw text stays intact.
+        let empty_emojis = HashMap::new();
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(overlay.paint(
+                &ctx,
+                ui.painter(),
+                stage,
+                1.0,
+                true,
+                1.0,
+                &settings,
+                &empty_emojis,
+                None,
+            ));
+        });
+        out.drop_without_applying_deltas();
+        assert_eq!(overlay.placed[0].runs.len(), 1);
+        assert!(matches!(&overlay.placed[0].runs[0], DanmakuRun::Text { text, .. } if text == "快跑[流泪][流泪][流泪]"));
+
+        // Once the official emoji map arrives, LayoutKey invalidates and rebuilds with emoji runs.
+        let mut emojis = HashMap::new();
+        emojis.insert("[流泪]".into(), "https://e/cry.png".into());
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(overlay.paint(
+                &ctx,
+                ui.painter(),
+                stage,
+                1.0,
+                true,
+                1.0,
+                &settings,
+                &emojis,
+                None,
+            ));
+        });
+        out.drop_without_applying_deltas();
+        let runs = &overlay.placed[0].runs;
+        assert_eq!(runs.len(), 4);
+        assert!(matches!(&runs[0], DanmakuRun::Text { x, text } if *x == 0.0 && text == "快跑"));
+        let adv = danmaku_emoji_size(settings.font_size) + 2.0;
+        let x1 = match &runs[1] {
+            DanmakuRun::Emoji { x, url } => {
+                assert_eq!(url, "https://e/cry.png");
+                *x
+            }
+            other => panic!("expected emoji run, got {other:?}"),
+        };
+        assert!(matches!(&runs[2], DanmakuRun::Emoji { x, .. } if (*x - (x1 + adv)).abs() < 0.01));
+        assert!(matches!(&runs[3], DanmakuRun::Emoji { x, .. } if (*x - (x1 + 2.0 * adv)).abs() < 0.01));
+        assert!((overlay.placed[0].text_w - (x1 + 3.0 * adv)).abs() < 0.01);
     }
 
     #[test]

@@ -19,6 +19,7 @@ const TOKEN: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234
 pub struct VideoQuality {
     pub name: String,
     pub url: String,
+    pub backup_urls: Vec<String>,
     pub size: u64,
 }
 
@@ -80,6 +81,7 @@ pub struct FeedItem {
     pub author: String,
     pub author_sec_uid: String,
     pub play_url: String,
+    pub backup_urls: Vec<String>,
     pub qualities: Vec<VideoQuality>,
     pub cover: String,
     pub avatar: String,
@@ -127,6 +129,30 @@ impl FeedItem {
             return (&last.url, &last.name);
         }
         (&self.play_url, "智能")
+    }
+
+    /// Returns ordered playable candidate URLs (primary + backup CDN mirrors) for `pref`.
+    pub fn resolve_candidate_urls(&self, pref: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut push_unique = |u: &str| {
+            if !u.is_empty() && !out.iter().any(|existing: &String| existing == u) {
+                out.push(u.to_owned());
+            }
+        };
+        let (primary, resolved_label) = self.resolve_url(pref);
+        push_unique(primary);
+        if resolved_label != "智能" {
+            if let Some(q) = self.qualities.iter().find(|q| q.name == resolved_label) {
+                for b in &q.backup_urls {
+                    push_unique(b);
+                }
+            }
+        }
+        for b in &self.backup_urls {
+            push_unique(b);
+        }
+        push_unique(&self.play_url);
+        out
     }
 }
 
@@ -1653,21 +1679,45 @@ struct Addr {
     data_size: u64,
 }
 
-fn pick_play_url(addr: &Addr) -> Option<String> {
-    let urls = addr.url_list.as_ref()?;
-    urls.iter()
-        .find(|u| u.contains("aweme/v1/play"))
-        .or_else(|| urls.first())
-        .filter(|u| !u.is_empty())
-        .cloned()
+/// Collects non-empty deduplicated video URLs from Douyin's `url_list`, preferring
+/// `/aweme/v1/play` first (Douyin's `*-web-prime.douyinvod.com` direct URLs return
+/// HTTP 403 without browser-only auth, while `/aweme/v1/play` 302-redirects to a
+/// playable `weba.douyinvod.com` CDN stream) and keeping non-prime mirrors as backups.
+fn collect_play_urls(addr: &Addr) -> Vec<String> {
+    let Some(urls) = addr.url_list.as_ref() else {
+        return Vec::new();
+    };
+    let mut play_gateway = Vec::new();
+    let mut direct_other = Vec::new();
+    for u in urls {
+        if u.is_empty() {
+            continue;
+        }
+        if u.contains("aweme/v1/play") {
+            if !play_gateway.contains(u) {
+                play_gateway.push(u.clone());
+            }
+        } else if !u.contains("-web-prime.douyinvod.com") && !direct_other.contains(u) {
+            direct_other.push(u.clone());
+        }
+    }
+    play_gateway.extend(direct_other);
+    if play_gateway.is_empty() {
+        for u in urls {
+            if !u.is_empty() && !play_gateway.contains(u) {
+                play_gateway.push(u.clone());
+            }
+        }
+    }
+    play_gateway
 }
 
-/// Prefers a direct CDN URL over the `/aweme/v1/play` 302-redirect endpoint so
-/// short 实况 (Live Photo) clips start playing without an extra redirect RTT.
+/// Prefers a direct CDN URL over `/aweme/v1/play` for short 实况 (Live Photo) clips
+/// (which use `weba.douyinvod.com` directly without a 302 redirect RTT).
 fn pick_direct_play_url(addr: &Addr) -> Option<String> {
     let urls = addr.url_list.as_ref()?;
     urls.iter()
-        .find(|u| !u.is_empty() && !u.contains("aweme/v1/play"))
+        .find(|u| !u.is_empty() && !u.contains("aweme/v1/play") && !u.contains("-web-prime.douyinvod.com"))
         .or_else(|| urls.iter().find(|u| !u.is_empty()))
         .cloned()
 }
@@ -1912,6 +1962,7 @@ impl Aweme {
                     author,
                     author_sec_uid,
                     play_url: music_url.clone(),
+                    backup_urls: Vec::new(),
                     qualities: Vec::new(),
                     cover,
                     avatar,
@@ -1937,7 +1988,11 @@ impl Aweme {
         }
 
         let video = self.video?;
-        let top_url = video.play_addr.as_ref().and_then(pick_play_url);
+        let top_urls = video
+            .play_addr
+            .as_ref()
+            .map(collect_play_urls)
+            .unwrap_or_default();
 
         // Extract selectable quality tiers (4K, 2K, 1080P, 720P, 540P) with audio.
         // Skip DASH gears since they are video-only without audio.
@@ -1945,9 +2000,9 @@ impl Aweme {
         // (`format == "mp4"`), keep `adapt*` gears since Douyin serves 4K/2K UHD
         // muxed streams under `adapt_*` names.
         const TIERS: [&str; 5] = ["4K", "2K", "1080P", "720P", "540P"];
-        let mut h264_by_tier: [Option<(String, u64)>; 5] = Default::default();
-        let mut h265_by_tier: [Option<(String, u64)>; 5] = Default::default();
-        let mut smart_pick: Option<(String, u64)> = None;
+        let mut h264_by_tier: [Option<(Vec<String>, u64)>; 5] = Default::default();
+        let mut h265_by_tier: [Option<(Vec<String>, u64)>; 5] = Default::default();
+        let mut smart_pick: Option<(Vec<String>, u64)> = None;
 
         if let Some(gears) = video.bit_rate.as_ref() {
             for g in gears {
@@ -1959,9 +2014,10 @@ impl Aweme {
                 let Some(addr) = g.play_addr.as_ref() else {
                     continue;
                 };
-                let Some(url) = pick_play_url(addr) else {
+                let urls = collect_play_urls(addr);
+                if urls.is_empty() {
                     continue;
-                };
+                }
                 let Some(tier_name) = match_quality_class(addr.width, addr.height) else {
                     continue;
                 };
@@ -1969,7 +2025,7 @@ impl Aweme {
                     continue;
                 };
                 let size = addr.data_size;
-                let better = |prev: &Option<(String, u64)>, sz: u64| match prev {
+                let better = |prev: &Option<(Vec<String>, u64)>, sz: u64| match prev {
                     None => true,
                     Some((_, old_sz)) => {
                         if *old_sz == 0 {
@@ -1984,16 +2040,16 @@ impl Aweme {
                         continue;
                     }
                     if better(&smart_pick, size) {
-                        smart_pick = Some((url.clone(), size));
+                        smart_pick = Some((urls.clone(), size));
                     }
                     if better(&h264_by_tier[ti], size) {
-                        h264_by_tier[ti] = Some((url, size));
+                        h264_by_tier[ti] = Some((urls, size));
                     }
                 } else if fmt.eq_ignore_ascii_case("mp4")
                     || (fmt.is_empty() && !gname.starts_with("adapt"))
                 {
                     if better(&h265_by_tier[ti], size) {
-                        h265_by_tier[ti] = Some((url, size));
+                        h265_by_tier[ti] = Some((urls, size));
                     }
                 }
             }
@@ -2001,19 +2057,34 @@ impl Aweme {
 
         let mut qualities = Vec::new();
         for (i, &name) in TIERS.iter().enumerate() {
-            if let Some((url, size)) = h264_by_tier[i].take().or_else(|| h265_by_tier[i].take()) {
+            if let Some((mut urls, size)) =
+                h264_by_tier[i].take().or_else(|| h265_by_tier[i].take())
+            {
+                let url = urls.remove(0);
                 qualities.push(VideoQuality {
                     name: name.to_owned(),
                     url,
+                    backup_urls: urls,
                     size,
                 });
             }
         }
 
         // Default "智能" stream: prefer top play_addr or compact H.264 stream with audio.
-        let play_url = top_url
-            .or_else(|| smart_pick.map(|(u, _)| u))
-            .or_else(|| qualities.first().map(|q| q.url.clone()))?;
+        let mut default_urls = if !top_urls.is_empty() {
+            top_urls
+        } else if let Some((urls, _)) = smart_pick {
+            urls
+        } else if let Some(q) = qualities.first() {
+            let mut v = Vec::with_capacity(1 + q.backup_urls.len());
+            v.push(q.url.clone());
+            v.extend(q.backup_urls.iter().cloned());
+            v
+        } else {
+            return None;
+        };
+        let play_url = default_urls.remove(0);
+        let backup_urls = default_urls;
 
         let cover = {
             let c1 = best_image_url(video.cover.as_ref());
@@ -2032,6 +2103,7 @@ impl Aweme {
             author,
             author_sec_uid,
             play_url,
+            backup_urls,
             qualities,
             cover,
             avatar,
@@ -2424,5 +2496,61 @@ mod tests {
 
         assert!(!page.items[1].is_album());
         assert_eq!(page.items[1].id, "vid1");
+    }
+
+    #[test]
+    fn play_urls_prefer_aweme_play_and_skip_web_prime_403() {
+        let raw: Aweme = serde_json::from_str(
+            r#"{
+                "aweme_id": "v_cdn",
+                "desc": "长视频",
+                "video": {
+                    "play_addr": {
+                        "url_list": [
+                            "https://v26-web-prime.douyinvod.com/a.mp4",
+                            "https://v11-weba.douyinvod.com/b.mp4",
+                            "https://www.douyin.com/aweme/v1/play/?video_id=abc"
+                        ]
+                    },
+                    "bit_rate": [
+                        {
+                            "gear_name": "normal_1080_0",
+                            "is_h265": 0,
+                            "format": "mp4",
+                            "play_addr": {
+                                "width": 1080,
+                                "height": 1920,
+                                "data_size": 3000000,
+                                "url_list": [
+                                    "https://v26-web-prime.douyinvod.com/1080_a.mp4",
+                                    "https://v11-weba.douyinvod.com/1080_b.mp4",
+                                    "https://www.douyin.com/aweme/v1/play/?video_id=1080"
+                                ]
+                            }
+                        }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+        let item = raw.into_item().unwrap();
+        assert_eq!(
+            item.play_url,
+            "https://www.douyin.com/aweme/v1/play/?video_id=abc"
+        );
+        assert_eq!(
+            item.resolve_candidate_urls("智能"),
+            vec![
+                "https://www.douyin.com/aweme/v1/play/?video_id=abc",
+                "https://v11-weba.douyinvod.com/b.mp4",
+            ]
+        );
+        assert_eq!(
+            item.resolve_candidate_urls("1080P")[..2],
+            [
+                "https://www.douyin.com/aweme/v1/play/?video_id=1080",
+                "https://v11-weba.douyinvod.com/1080_b.mp4",
+            ]
+        );
     }
 }

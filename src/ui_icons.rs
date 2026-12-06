@@ -733,3 +733,29 @@ pub fn draw_chevron_lr(painter: &egui::Painter, center: Pos2, size: f32, left: b
     ];
     painter.add(Shape::line(pts, st));
 }
+
+/// Crisp crosshair / target icon for locating the currently playing episode.
+pub fn draw_locate(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let r = size * 0.32;
+    let outer = size * 0.48;
+    let st = Stroke::new((size * 0.11).max(1.3), color);
+    painter.circle_stroke(center, r, st);
+    painter.circle_filled(center, (size * 0.12).max(1.4), color);
+    let inner = r + 0.4;
+    painter.line_segment(
+        [Pos2::new(center.x, center.y - outer), Pos2::new(center.x, center.y - inner)],
+        st,
+    );
+    painter.line_segment(
+        [Pos2::new(center.x, center.y + inner), Pos2::new(center.x, center.y + outer)],
+        st,
+    );
+    painter.line_segment(
+        [Pos2::new(center.x - outer, center.y), Pos2::new(center.x - inner, center.y)],
+        st,
+    );
+    painter.line_segment(
+        [Pos2::new(center.x + inner, center.y), Pos2::new(center.x + outer, center.y)],
+        st,
+    );
+}
