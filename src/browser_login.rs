@@ -241,6 +241,7 @@ struct TempBrowserGuard {
     profile_dir: PathBuf,
     stderr_path: PathBuf,
     ws: Option<MiniWebSocket>,
+    done: bool,
 }
 
 impl TempBrowserGuard {
@@ -251,7 +252,11 @@ impl TempBrowserGuard {
         }
     }
 
-    fn shutdown(mut self) {
+    fn shutdown(&mut self) {
+        if self.done {
+            return;
+        }
+        self.done = true;
         if let Some(mut ws) = self.ws.take() {
             let _ = ws.send_text(r#"{"id":99999,"method":"Browser.close"}"#);
         }
@@ -276,6 +281,12 @@ impl TempBrowserGuard {
             }
             thread::sleep(Duration::from_millis(150));
         }
+    }
+}
+
+impl Drop for TempBrowserGuard {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -516,6 +527,7 @@ fn run_single_attempt(
         profile_dir,
         stderr_path,
         ws: None,
+        done: false,
     };
 
     let (mut ws_url, child_exited_early) =

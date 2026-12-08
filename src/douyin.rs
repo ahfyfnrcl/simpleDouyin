@@ -2,7 +2,9 @@
 //! importing browser cookies to unlock full pagination, My Likes, and My Collects.
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -403,23 +405,43 @@ fn legacy_session_path() -> PathBuf {
     PathBuf::from(".douyin-egui-session.json")
 }
 
+fn parse_session_store(raw: &str) -> Option<StoredSessionStore> {
+    let mut parsed: StoredSessionStore = serde_json::from_str(raw).ok()?;
+    parsed.accounts.retain(|a| !a.cookie.trim().is_empty());
+    (!parsed.accounts.is_empty() || !parsed.cookie.trim().is_empty()).then_some(parsed)
+}
+
 fn read_session_store_file(path: &Path) -> Option<StoredSessionStore> {
     let raw = std::fs::read_to_string(path).ok()?;
-    let mut parsed: StoredSessionStore = serde_json::from_str(&raw).ok()?;
-    parsed.accounts.retain(|a| !a.cookie.trim().is_empty());
-    if parsed.accounts.is_empty() && parsed.cookie.trim().is_empty() {
-        None
-    } else {
-        Some(parsed)
+    parse_session_store(&raw)
+}
+
+fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
     }
+    // Write to a same-directory temp file, fsync, then atomically replace so a
+    // crash never truncates the only copy of saved accounts.
+    let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), fastrand::u64(..)));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
 }
 
 fn write_session_store_to(path: &Path, store: &StoredSessionStore) {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(store) {
-        let _ = std::fs::write(path, json);
+    if let Ok(json) = serde_json::to_vec_pretty(store) {
+        let _ = atomic_write_bytes(path, &json);
     }
 }
 
@@ -427,17 +449,15 @@ fn load_or_migrate_session_store_from(primary: &Path, legacy: &Path) -> StoredSe
     if primary.exists() {
         return read_session_store_file(primary).unwrap_or_default();
     }
-    let Some(store) = read_session_store_file(legacy) else {
+    let Ok(raw) = std::fs::read_to_string(legacy) else {
+        return StoredSessionStore::default();
+    };
+    let Some(store) = parse_session_store(&raw) else {
         return StoredSessionStore::default();
     };
     // Preserve raw legacy content when copying to primary so single-account
     // cookies survive until upgraded with full profile metadata.
-    if let Ok(raw) = std::fs::read_to_string(legacy) {
-        if let Some(parent) = primary.parent().filter(|p| !p.as_os_str().is_empty()) {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(primary, raw);
-    }
+    let _ = atomic_write_bytes(primary, raw.as_bytes());
     store
 }
 
@@ -548,6 +568,7 @@ fn parse_cookie_input(raw: &str) -> Result<LoginCookies, String> {
 
 pub struct Client {
     http: reqwest::blocking::Client,
+    no_redirect: OnceLock<reqwest::blocking::Client>,
     guest_cookie: String,
     login: Option<LoginCookies>,
     store: StoredSessionStore,
@@ -590,6 +611,7 @@ impl Client {
 
         Ok(Self {
             http,
+            no_redirect: OnceLock::new(),
             guest_cookie,
             login: None,
             store: StoredSessionStore::default(),
@@ -1137,12 +1159,18 @@ impl Client {
     /// Resolves a `v.douyin.com` short share link by following HTTP 3xx `Location`
     /// headers without downloading the final destination page.
     pub fn resolve_short_link(&self, raw_url: &str) -> Result<String, String> {
-        let no_redirect = reqwest::blocking::Client::builder()
-            .user_agent(UA)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(std::time::Duration::from_secs(8))
-            .build()
-            .map_err(|e| format!("短链客户端初始化失败：{e}"))?;
+        let no_redirect = match self.no_redirect.get() {
+            Some(client) => client,
+            None => {
+                let built = reqwest::blocking::Client::builder()
+                    .user_agent(UA)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(std::time::Duration::from_secs(8))
+                    .build()
+                    .map_err(|e| format!("短链客户端初始化失败：{e}"))?;
+                self.no_redirect.get_or_init(|| built)
+            }
+        };
 
         let mut current = raw_url.trim().to_owned();
         for _ in 0..5 {

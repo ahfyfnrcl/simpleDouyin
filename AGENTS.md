@@ -36,7 +36,7 @@
 - `src/settings_store.rs`：设置加载与后台保存（400ms 防抖、同目录临时文件原子替换、失败保留快照重试、退出 flush）。设置变更统一走 `SettingsWriter::schedule`，不要在 UI 线程直接写盘。
 - `src/feed_history.rs`：推荐流上限 300 条，超限时保留当前条及最多 100 条前序历史，同步修正索引和去重集合；`feed_offset` 保持显示条数连续。
 - `src/download.rs`：固定 2 个工作线程、32 项等待队列的后台流式无水印视频下载器（通过 Win32 `SHGetKnownFolderPath(FOLDERID_Downloads)` 定位系统「下载」文件夹、`.mp4.part` 原子落盘、自动清洗文件名与防重名、右键资源管理器定位文件）。
-- `src/image_cache.rs`：4 线程异步图片下载与解码缓存（容量 384，提供 `paint_cover_image` 裁剪填充与 `paint_contain_image` 等比完整展示）。
+- `src/image_cache.rs`：2 线程异步图片下载与解码缓存（容量上限 192 条 / 56MB，提供 `paint_cover_image` 裁剪填充与 `paint_contain_image` 等比完整展示；解码线程具备 `catch_unwind` 隔离，LRU 查找 O(1)，淘汰全表扫描 192 项）。
 - `src/ui_icons.rs`：矢量控件图标、渐变与嵌入的 128×128 平滑抗锯齿 PNG 图标集（`IconSet`）。
 - `assets/`：
   - `assets/icon.png`（256×256 应用图标，用于任务栏与左上角 Logo）
@@ -46,7 +46,7 @@
 - `vendor/glutin-winit/`：基于 `glutin-winit 0.5.0` 的最小补丁（通过 `[patch.crates-io]` 提供 `simpledouyin_prefer_egl` 开关以在 Windows 上优先选择 ANGLE/EGL）。
 - `installer/simpleDouyin.iss`：Inno Setup 6 安装包脚本（免 UAC 安装到 `%LocalAppData%\Programs\simpleDouyin`，自动解压运行库并创建桌面与开始菜单快捷方式）。
 - `scripts/package-windows.ps1`：本地一键构建与打包脚本（生成安装版 `.exe`、便携版 `.zip` 及 `.sha256`）。
-- `.cargo/config.toml`：本地构建节流与 MinGW 工具链配置（gitignored）。
+- `.cargo/config.toml`：本地构建节流与 MinGW 工具链配置（gitignored；同 `mpv-dev/`、`angle-dev/` 一样，在重新克隆或跨机器拷贝仓库时需单独准备）。
 
 ## 3. 构建、测试与启动规范（重要）
 ### 硬件节流红线

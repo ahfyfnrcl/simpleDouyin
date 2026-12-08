@@ -262,6 +262,61 @@ impl Fetcher {
     }
 }
 
+fn error_msg_for_req(req: FetchReq, err: String) -> FetchMsg {
+    match req {
+        FetchReq::Feed => FetchMsg::FeedErr(err),
+        FetchReq::Comments { aweme_id, .. } => FetchMsg::CommentsErr { aweme_id, err },
+        FetchReq::AuthorProfile { sec_uid } => FetchMsg::AuthorProfileErr { sec_uid, err },
+        FetchReq::AuthorPosts { sec_uid, .. } => FetchMsg::AuthorPostsErr { sec_uid, err },
+        FetchReq::AuthorLikes { sec_uid, .. } => FetchMsg::AuthorLikesErr { sec_uid, err },
+        FetchReq::AuthorCollects { sec_uid, .. } => FetchMsg::AuthorCollectsErr { sec_uid, err },
+        FetchReq::LoginCookie { .. } => FetchMsg::LoginErr(err),
+        FetchReq::SwitchAccount { .. } | FetchReq::RemoveAccount { .. } | FetchReq::Logout => {
+            FetchMsg::AccountSwitchErr { err }
+        }
+        FetchReq::LikedPosts { sec_uid, .. } => FetchMsg::LikedPostsErr { sec_uid, err },
+        FetchReq::CollectedPosts { .. } => FetchMsg::CollectedPostsErr(err),
+        FetchReq::MixPosts {
+            mix_id, seq, mode, ..
+        } => FetchMsg::MixPostsErr {
+            mix_id,
+            seq,
+            mode,
+            err,
+        },
+        FetchReq::Danmaku {
+            aweme_id, start_ms, ..
+        } => FetchMsg::DanmakuErr {
+            aweme_id,
+            start_ms,
+            err,
+        },
+        FetchReq::Emojis => FetchMsg::EmojisErr(err),
+        FetchReq::Jump { seq, .. } => FetchMsg::JumpErr { seq, err },
+        FetchReq::RefreshVideoUrl { aweme_id } => FetchMsg::RefreshVideoUrlErr { aweme_id, err },
+        FetchReq::FollowFeed { .. } => FetchMsg::FollowFeedErr(err),
+    }
+}
+
+fn try_init_client(
+    msg_tx: &Sender<FetchResponse>,
+    ctx: &egui::Context,
+) -> Result<douyin::Client, String> {
+    let mut c = douyin::Client::new()?;
+    let restored = c.try_restore_session();
+    if restored.active.is_some()
+        || !restored.accounts.is_empty()
+        || restored.expired_nickname.is_some()
+    {
+        let _ = msg_tx.send(FetchResponse {
+            token: None,
+            msg: FetchMsg::SessionRestored(restored),
+        });
+        ctx.request_repaint();
+    }
+    Ok(c)
+}
+
 /// Own the client on a worker; discard superseded queued work and responses.
 /// Keep authenticated requests serial so login/logout ordering stays deterministic.
 fn spawn_fetcher(ctx: egui::Context) -> (Fetcher, Receiver<FetchResponse>) {
@@ -271,25 +326,17 @@ fn spawn_fetcher(ctx: egui::Context) -> (Fetcher, Receiver<FetchResponse>) {
     let worker_versions = Arc::clone(&versions);
 
     std::thread::spawn(move || {
-        let mut client = match douyin::Client::new() {
-            Ok(mut c) => {
-                let restored = c.try_restore_session();
-                if restored.active.is_some()
-                    || !restored.accounts.is_empty()
-                    || restored.expired_nickname.is_some()
-                {
-                    let _ = msg_tx.send(FetchResponse {
-                        token: None,
-                        msg: FetchMsg::SessionRestored(restored),
-                    });
-                }
-                Some(c)
-            }
+        const INIT_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
+        let mut last_init_err: Option<(Instant, String)> = None;
+        let mut client = match try_init_client(&msg_tx, &ctx) {
+            Ok(c) => Some(c),
             Err(e) => {
                 let _ = msg_tx.send(FetchResponse {
                     token: None,
-                    msg: FetchMsg::FeedErr(e),
+                    msg: FetchMsg::FeedErr(e.clone()),
                 });
+                ctx.request_repaint();
+                last_init_err = Some((Instant::now(), e));
                 None
             }
         };
@@ -297,7 +344,40 @@ fn spawn_fetcher(ctx: egui::Context) -> (Fetcher, Receiver<FetchResponse>) {
             if !worker_versions.lock().unwrap().is_current(token) {
                 continue;
             }
-            let Some(c) = client.as_mut() else { break };
+            if client.is_none() {
+                let cooldown_err = last_init_err
+                    .as_ref()
+                    .filter(|(t, _)| t.elapsed() < INIT_RETRY_COOLDOWN)
+                    .map(|(_, e)| e.clone());
+                let init_err = match cooldown_err {
+                    Some(e) => Some(e),
+                    None => match try_init_client(&msg_tx, &ctx) {
+                        Ok(c) => {
+                            last_init_err = None;
+                            client = Some(c);
+                            None
+                        }
+                        Err(e) => {
+                            last_init_err = Some((Instant::now(), e.clone()));
+                            Some(e)
+                        }
+                    },
+                };
+                if let Some(err) = init_err {
+                    if msg_tx
+                        .send(FetchResponse {
+                            token,
+                            msg: error_msg_for_req(req, err),
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    ctx.request_repaint();
+                    continue;
+                }
+            }
+            let Some(c) = client.as_mut() else { continue };
             let msg = match req {
                 FetchReq::Feed => match c.feed() {
                     Ok(items) => FetchMsg::FeedPage(items),
@@ -666,11 +746,13 @@ struct AlbumPlayState {
     index: usize,
     paused: bool,
     last_advance: Instant,
-    /// Non-zero while `self.standby` is playing the current 实况 (Live Photo) clip.
+    /// Non-zero while `self.player` is playing the current 实况 (Live Photo) clip.
     live_seq: u64,
     live_url: String,
     live_paused: bool,
     live_muted: bool,
+    /// Non-empty while `self.album_audio` is playing the active album's background music.
+    music_url: String,
 }
 
 impl Default for AlbumPlayState {
@@ -684,6 +766,7 @@ impl Default for AlbumPlayState {
             live_url: String::new(),
             live_paused: false,
             live_muted: true,
+            music_url: String::new(),
         }
     }
 }
@@ -882,8 +965,10 @@ impl StreamRecoveryState {
 }
 
 struct PlayerApp {
+    egui_ctx: egui::Context,
     player: mpv_player::Player,
     standby: mpv_player::Player,
+    album_audio: Option<mpv_player::Player>,
     images: image_cache::ImageCache,
     fetcher: Fetcher,
     responses: Receiver<FetchResponse>,
@@ -989,8 +1074,10 @@ impl PlayerApp {
         let icons = ui_icons::IconSet::load(&cc.egui_ctx);
 
         Self {
+            egui_ctx: cc.egui_ctx.clone(),
             player,
             standby,
+            album_audio: None,
             images,
             fetcher,
             responses,
@@ -1114,8 +1201,55 @@ impl PlayerApp {
             .is_some_and(douyin::AlbumPhoto::is_live)
     }
 
-    /// Keeps `self.standby` synced to the active 实况 (Live Photo) clip while an
-    /// album is showing a live photo, without spawning a third mpv instance.
+    fn ensure_album_audio(&mut self) -> &mut mpv_player::Player {
+        let ctx = self.egui_ctx.clone();
+        self.album_audio
+            .get_or_insert_with(|| mpv_player::Player::spawn_audio_only(ctx))
+    }
+
+    fn stop_album_audio(&mut self) {
+        self.album_play.music_url.clear();
+        if let Some(audio) = self.album_audio.as_mut() {
+            if !audio.current_url().is_empty() {
+                audio.stop();
+            }
+        }
+    }
+
+    fn stop_prewarmed_album_audio(&mut self) {
+        if self.album_play.music_url.is_empty() {
+            if let Some(audio) = self.album_audio.as_mut() {
+                if !audio.current_url().is_empty() {
+                    audio.stop();
+                }
+            }
+        }
+    }
+
+    fn is_active_playback_playing(&self) -> bool {
+        if self.current().is_some_and(douyin::FeedItem::is_album) {
+            !self.album_play.paused
+        } else {
+            !self.player.status().paused
+        }
+    }
+
+    fn pause_active_playback(&mut self) {
+        if self.current().is_some_and(douyin::FeedItem::is_album) {
+            self.album_play.paused = true;
+            self.album_play.last_advance = Instant::now();
+            if !self.album_play.music_url.is_empty() {
+                if let Some(audio) = self.album_audio.as_mut() {
+                    audio.set_paused(true);
+                }
+            }
+        }
+        self.player.set_paused(true);
+    }
+
+    /// Keeps `self.player` synced to the active 实况 (Live Photo) clip while an
+    /// album is showing a live photo, keeping `self.standby` dedicated to
+    /// pre-warming the next upcoming item.
     fn sync_album_live_clip(&mut self) {
         let desired = if self.mode.is_grid() || self.listen_mode {
             None
@@ -1132,11 +1266,17 @@ impl PlayerApp {
 
         if let Some((item_id, live_url, has_music)) = desired {
             let clip_muted = self.muted || has_music;
-            if self.album_play.live_url != live_url || self.standby.current_url() != live_url {
+            if self.album_play.live_url != live_url || self.player.current_url() != live_url {
+                let mut swapped_standby = false;
                 // If `self.standby` already pre-warmed this exact Live Photo clip,
-                // promote it in-place for instant playback instead of reopening.
-                let seq = if self.standby.current_url() == live_url {
-                    let s = self.standby.activate(
+                // promote it into `self.player` so `self.standby` stays free for the next item.
+                let seq = if self.standby.current_url() == live_url
+                    && !self.standby.has_stream_error()
+                {
+                    std::mem::swap(&mut self.player, &mut self.standby);
+                    self.standby.stop();
+                    swapped_standby = true;
+                    let s = self.player.activate(
                         clip_muted,
                         self.volume,
                         1.0,
@@ -1145,13 +1285,13 @@ impl PlayerApp {
                         None,
                     );
                     if self.album_play.paused {
-                        self.standby.set_paused(true);
+                        self.player.set_paused(true);
                     }
                     s
                 } else {
                     // Never attach dynaudnorm (`loudness_norm=true, meta=None`) to short
                     // Live Photo clips: its 15-frame Gaussian lookahead stalls start by ~2s.
-                    self.standby.load_at(
+                    self.player.load_at(
                         &item_id,
                         &live_url,
                         0.0,
@@ -1164,23 +1304,28 @@ impl PlayerApp {
                         None,
                     )
                 };
+                self.current_load_seq = seq;
                 self.album_play.live_seq = seq;
                 self.album_play.live_url = live_url;
                 self.album_play.live_paused = self.album_play.paused;
                 self.album_play.live_muted = clip_muted;
+                if swapped_standby {
+                    self.prewarm_next();
+                }
             } else {
                 if self.album_play.live_paused != self.album_play.paused {
-                    self.standby.set_paused(self.album_play.paused);
+                    self.player.set_paused(self.album_play.paused);
                     self.album_play.live_paused = self.album_play.paused;
                 }
                 if self.album_play.live_muted != clip_muted {
-                    self.standby.set_muted(clip_muted);
+                    self.player.set_muted(clip_muted);
                     self.album_play.live_muted = clip_muted;
                 }
             }
         } else if !self.album_play.live_url.is_empty() {
-            if self.standby.current_url() == self.album_play.live_url {
-                self.standby.stop();
+            if self.player.current_url() == self.album_play.live_url {
+                self.player.stop();
+                self.current_load_seq = 0;
             }
             self.album_play.live_seq = 0;
             self.album_play.live_url.clear();
@@ -1194,12 +1339,10 @@ impl PlayerApp {
             if item.is_album() {
                 self.album_play.paused = !self.album_play.paused;
                 self.album_play.last_advance = Instant::now();
-                if item
-                    .album
-                    .as_ref()
-                    .is_some_and(|a| !a.music_url.is_empty())
-                {
-                    self.player.set_paused(self.album_play.paused);
+                if !self.album_play.music_url.is_empty() {
+                    if let Some(audio) = self.album_audio.as_mut() {
+                        audio.set_paused(self.album_play.paused);
+                    }
                 }
                 self.sync_album_live_clip();
                 return;
@@ -1231,10 +1374,7 @@ impl PlayerApp {
 
     fn load_video_item(&mut self, item: &douyin::FeedItem, slide_dir: f32) {
         self.eof_handled_seq = 0;
-        let prev_live_url = std::mem::take(&mut self.album_play.live_url);
-        if !prev_live_url.is_empty() && self.standby.current_url() == prev_live_url {
-            self.standby.stop();
-        }
+        let prev_music_url = std::mem::take(&mut self.album_play.music_url);
         self.album_play = AlbumPlayState {
             aweme_id: item.id.clone(),
             index: 0,
@@ -1244,6 +1384,7 @@ impl PlayerApp {
             live_url: String::new(),
             live_paused: false,
             live_muted: true,
+            music_url: String::new(),
         };
 
         if let Some(album) = &item.album {
@@ -1259,22 +1400,45 @@ impl PlayerApp {
             }
             if let Some(second) = album.photos.get(1) {
                 let _ = self.images.get(&second.url, 1280);
+                let _ = self.images.get_blurred(&second.url);
             }
             if !album.music_url.is_empty() {
-                self.current_load_seq = self.player.load_playing(
-                    &item.id,
-                    &album.music_url,
-                    self.muted,
-                    self.volume,
-                    1.0,
-                    true,
-                    self.settings.loudness_norm && item.loudness.is_some(),
-                    item.loudness,
-                );
-            } else {
-                self.player.stop();
+                let hit_prewarmed_audio = prev_music_url.is_empty()
+                    && self.album_audio.as_ref().is_some_and(|a| {
+                        a.current_url() == album.music_url && !a.has_stream_error()
+                    });
+                let loudness_enabled = self.settings.loudness_norm && item.loudness.is_some();
+                let muted = self.muted;
+                let volume = self.volume;
+                let loudness = item.loudness;
+                let audio = self.ensure_album_audio();
+                if hit_prewarmed_audio {
+                    audio.activate(muted, volume, 1.0, true, loudness_enabled, loudness);
+                } else {
+                    audio.load_playing(
+                        &item.id,
+                        &album.music_url,
+                        muted,
+                        volume,
+                        1.0,
+                        true,
+                        loudness_enabled,
+                        loudness,
+                    );
+                }
+                self.album_play.music_url = album.music_url.clone();
+            } else if let Some(audio) = self.album_audio.as_mut() {
+                if !audio.current_url().is_empty() {
+                    audio.stop();
+                }
             }
-            self.sync_album_live_clip();
+            self.prewarm_policy.on_playback_started(self.mode.is_grid());
+            if self.is_live_photo_active() {
+                self.sync_album_live_clip();
+            } else if !self.player.current_url().is_empty() {
+                self.player.stop();
+                self.current_load_seq = 0;
+            }
             self.danmaku_overlay.reset_for_video(&item.id, 0);
             if self.comments.open && self.drawer_tab == DrawerTab::Comments {
                 self.load_comments_for(item, true);
@@ -1288,11 +1452,18 @@ impl PlayerApp {
                     }
                 }
             }
-            self.prewarm_policy.on_playback_started(self.mode.is_grid());
             self.prewarm_next();
             self.dragging_progress = false;
             self.scroll = 0.0;
             return;
+        }
+
+        if !prev_music_url.is_empty() {
+            if let Some(audio) = self.album_audio.as_mut() {
+                if !audio.current_url().is_empty() {
+                    audio.stop();
+                }
+            }
         }
 
         if self.stream_recovery.aweme_id != item.id {
@@ -1771,9 +1942,8 @@ impl PlayerApp {
                 if let Some(item) = self.direct_video.clone() {
                     self.mode = ViewMode::DirectPlayer;
                     self.load_video_item(&item, 0.0);
-                    if !self.is_live_photo_active() {
-                        self.standby.stop();
-                    }
+                    self.standby.stop();
+                    self.stop_prewarmed_album_audio();
                 } else {
                     self.return_to_feed();
                 }
@@ -1787,7 +1957,7 @@ impl PlayerApp {
         self.page_fullscreen = false;
         self.comments.open = false;
         if self.mode == ViewMode::Feed {
-            self.feed_paused_by_subview = !self.player.status().paused;
+            self.feed_paused_by_subview = self.is_active_playback_playing();
         }
         if self.mode != ViewMode::DirectPlayer {
             self.direct_return_mode = Some(self.mode);
@@ -1795,9 +1965,8 @@ impl PlayerApp {
         self.direct_video = Some(item.clone());
         self.mode = ViewMode::DirectPlayer;
         self.load_video_item(&item, 0.0);
-        if !self.is_live_photo_active() {
-            self.standby.stop();
-        }
+        self.standby.stop();
+        self.stop_prewarmed_album_audio();
     }
 
     fn return_from_direct(&mut self) {
@@ -1960,10 +2129,10 @@ impl PlayerApp {
         match next_item {
             Some(next) => {
                 if next.is_album() {
-                    if let Some(first) = next.album.as_ref().and_then(|a| a.photos.first()) {
-                        let _ = self.images.get(&first.url, 1280);
-                        let _ = self.images.get_blurred(&first.url);
-                        if !self.is_live_photo_active() {
+                    if let Some(album) = next.album.as_ref() {
+                        if let Some(first) = album.photos.first() {
+                            let _ = self.images.get(&first.url, 1280);
+                            let _ = self.images.get_blurred(&first.url);
                             if first.is_live() {
                                 if self.standby.current_url() != first.live_video_url {
                                     self.standby.prewarm(&next.id, &first.live_video_url);
@@ -1971,28 +2140,43 @@ impl PlayerApp {
                             } else if !self.standby.current_url().is_empty() {
                                 self.standby.stop();
                             }
+                        } else if !self.standby.current_url().is_empty() {
+                            self.standby.stop();
                         }
-                    } else if !self.is_live_photo_active() && !self.standby.current_url().is_empty() {
-                        self.standby.stop();
+                        if self.album_play.music_url.is_empty() {
+                            if !album.music_url.is_empty() {
+                                let audio = self.ensure_album_audio();
+                                if audio.current_url() != album.music_url {
+                                    audio.prewarm(&next.id, &album.music_url);
+                                }
+                            } else {
+                                self.stop_prewarmed_album_audio();
+                            }
+                        }
+                    } else {
+                        if !self.standby.current_url().is_empty() {
+                            self.standby.stop();
+                        }
+                        self.stop_prewarmed_album_audio();
                     }
                 } else {
-                    if !self.is_live_photo_active() {
-                        let (next_url, _) = next.resolve_url(&self.quality_pref);
-                        if self.standby.current_url() != next_url {
-                            self.standby.prewarm(&next.id, next_url);
-                        }
+                    let (next_url, _) = next.resolve_url(&self.quality_pref);
+                    if self.standby.current_url() != next_url {
+                        self.standby.prewarm(&next.id, next_url);
                     }
                     if !next.cover.is_empty()
                         && (next.height == 0 || (next.width as f32 / next.height as f32) < 1.35)
                     {
                         let _ = self.images.get_blurred(&next.cover);
                     }
+                    self.stop_prewarmed_album_audio();
                 }
             }
             None => {
-                if !self.is_live_photo_active() && !self.standby.current_url().is_empty() {
+                if !self.standby.current_url().is_empty() {
                     self.standby.stop();
                 }
+                self.stop_prewarmed_album_audio();
             }
         }
     }
@@ -2007,15 +2191,13 @@ impl PlayerApp {
         let resume = self.prewarm_policy.update(
             Instant::now(), effectively_paused, minimized, self.mode.is_grid(),
         );
-        if self.is_live_photo_active() {
-            return;
-        }
         if self.prewarm_policy.suspended {
             // The old player may still own the outgoing slide frame. Do not
             // stop/reuse its texture until that animation has finished.
             if self.slide.is_none() && !self.standby.current_url().is_empty() {
                 self.standby.stop();
             }
+            self.stop_prewarmed_album_audio();
         } else if resume {
             self.prewarm_next();
         }
@@ -2032,10 +2214,11 @@ impl PlayerApp {
 
         // Pause the currently playing video while browsing the author's profile grid.
         if self.mode == ViewMode::Feed {
-            self.feed_paused_by_subview = !self.player.status().paused;
+            self.feed_paused_by_subview = self.is_active_playback_playing();
         }
-        self.player.set_paused(true);
+        self.pause_active_playback();
         self.standby.stop();
+        self.stop_prewarmed_album_audio();
         self.mode = ViewMode::AuthorGrid;
 
         if self.author_page.sec_uid == sec_uid {
@@ -2179,7 +2362,7 @@ impl PlayerApp {
         self.comments.open = false;
 
         if self.mode == ViewMode::Feed {
-            self.feed_paused_by_subview = !self.player.status().paused;
+            self.feed_paused_by_subview = self.is_active_playback_playing();
         }
         self.mode = ViewMode::Following;
         if !self.following_list.items.is_empty() {
@@ -2187,6 +2370,7 @@ impl PlayerApp {
             self.play_following_index(idx, 0.0);
         } else {
             self.player.stop();
+            self.stop_album_audio();
             self.standby.stop();
             if !self.following_list.loading {
                 self.request_more_following(true);
@@ -2278,10 +2462,11 @@ impl PlayerApp {
         self.comments.open = false;
 
         if self.mode == ViewMode::Feed {
-            self.feed_paused_by_subview = !self.player.status().paused;
+            self.feed_paused_by_subview = self.is_active_playback_playing();
         }
-        self.player.set_paused(true);
+        self.pause_active_playback();
         self.standby.stop();
+        self.stop_prewarmed_album_audio();
         self.mode = ViewMode::CollectionGrid(kind);
 
         if !self.collection(kind).loaded_once && !self.collection(kind).loading {
@@ -2322,8 +2507,9 @@ impl PlayerApp {
         self.close_control_popovers();
         self.page_fullscreen = false;
         self.comments.open = false;
-        self.player.set_paused(true);
+        self.pause_active_playback();
         self.standby.stop();
+        self.stop_prewarmed_album_audio();
         self.mode = ViewMode::CollectionGrid(kind);
     }
 
@@ -2469,8 +2655,9 @@ impl PlayerApp {
                 self.request_more_collection(kind, true);
             }
             ViewMode::CollectionPlayer(kind) => {
-                self.player.set_paused(true);
+                self.pause_active_playback();
                 self.standby.stop();
+                self.stop_prewarmed_album_audio();
                 self.mode = ViewMode::CollectionGrid(kind);
                 self.request_more_collection(kind, true);
             }
@@ -2520,8 +2707,9 @@ impl PlayerApp {
         self.close_control_popovers();
         self.page_fullscreen = false;
         self.comments.open = false;
-        self.player.set_paused(true);
+        self.pause_active_playback();
         self.standby.stop();
+        self.stop_prewarmed_album_audio();
         self.mode = ViewMode::AuthorGrid;
     }
 
@@ -2534,18 +2722,39 @@ impl PlayerApp {
         self.comments.open = false;
         self.mode = ViewMode::Feed;
 
-        // If the player still has the current feed video loaded, just resume it;
+        // If the player still has the current feed item loaded, just resume it;
         // otherwise reload the feed item cleanly.
         if let Some(item) = self.items.get(self.index).cloned() {
-            let same_video = (!item.id.is_empty() && self.player.current_id() == item.id)
-                || self.player.current_url() == item.play_url;
-            if same_video {
-                if self.feed_paused_by_subview {
-                    self.player.set_paused(false);
+            if item.is_album() {
+                let same_album = !item.id.is_empty() && self.album_play.aweme_id == item.id;
+                if same_album {
+                    if self.feed_paused_by_subview {
+                        self.album_play.paused = false;
+                        self.album_play.last_advance = Instant::now();
+                        if !self.album_play.music_url.is_empty() {
+                            if let Some(audio) = self.album_audio.as_mut() {
+                                audio.set_paused(false);
+                            }
+                        }
+                    }
+                    self.sync_album_live_clip();
+                    self.prewarm_policy.on_playback_started(false);
+                    self.prewarm_next();
+                } else {
+                    self.load_video_item(&item, 0.0);
                 }
-                self.prewarm_next();
             } else {
-                self.load_video_item(&item, 0.0);
+                let same_video = (!item.id.is_empty() && self.player.current_id() == item.id)
+                    || self.player.current_url() == item.play_url;
+                if same_video {
+                    if self.feed_paused_by_subview {
+                        self.player.set_paused(false);
+                    }
+                    self.prewarm_policy.on_playback_started(false);
+                    self.prewarm_next();
+                } else {
+                    self.load_video_item(&item, 0.0);
+                }
             }
         }
         self.feed_paused_by_subview = false;
@@ -3328,8 +3537,17 @@ impl PlayerApp {
     fn toggle_loudness_norm(&mut self) {
         self.settings.loudness_norm = !self.settings.loudness_norm;
         self.settings_writer.schedule(&self.settings);
+        let is_album = self.current().is_some_and(douyin::FeedItem::is_album);
         let meta = self.current().and_then(|it| it.loudness);
-        self.player.set_loudness(self.settings.loudness_norm, meta);
+        if is_album {
+            if !self.album_play.music_url.is_empty() {
+                if let Some(audio) = self.album_audio.as_mut() {
+                    audio.set_loudness(self.settings.loudness_norm && meta.is_some(), meta);
+                }
+            }
+        } else {
+            self.player.set_loudness(self.settings.loudness_norm, meta);
+        }
         self.show_toast(if self.settings.loudness_norm {
             "音量均衡：已开启"
         } else {
@@ -3425,10 +3643,21 @@ impl PlayerApp {
         let changed = (self.volume - next_vol).abs() > 0.01 || self.muted != next_muted;
         self.volume = next_vol;
         self.muted = next_muted;
-        self.player.set_muted(self.muted);
-        self.player.set_volume(self.volume);
+        let has_album_music = !self.album_play.music_url.is_empty();
         if self.album_play.live_seq != 0 {
-            self.standby.set_volume(self.volume);
+            let clip_muted = self.muted || has_album_music;
+            self.player.set_muted(clip_muted);
+            self.player.set_volume(self.volume);
+            self.album_play.live_muted = clip_muted;
+        } else {
+            self.player.set_muted(self.muted);
+            self.player.set_volume(self.volume);
+        }
+        if has_album_music {
+            if let Some(audio) = self.album_audio.as_mut() {
+                audio.set_muted(self.muted);
+                audio.set_volume(self.volume);
+            }
         }
         if changed {
             self.persist_audio_settings();
@@ -3436,15 +3665,29 @@ impl PlayerApp {
     }
 
     fn toggle_muted(&mut self, show_toast: bool) {
+        let has_album_music = !self.album_play.music_url.is_empty();
         if self.muted && self.volume < 1.0 {
             self.volume = 50.0;
             self.player.set_volume(self.volume);
-            if self.album_play.live_seq != 0 {
-                self.standby.set_volume(self.volume);
+            if has_album_music {
+                if let Some(audio) = self.album_audio.as_mut() {
+                    audio.set_volume(self.volume);
+                }
             }
         }
         self.muted = !self.muted;
-        self.player.set_muted(self.muted);
+        if self.album_play.live_seq != 0 {
+            let clip_muted = self.muted || has_album_music;
+            self.player.set_muted(clip_muted);
+            self.album_play.live_muted = clip_muted;
+        } else {
+            self.player.set_muted(self.muted);
+        }
+        if has_album_music {
+            if let Some(audio) = self.album_audio.as_mut() {
+                audio.set_muted(self.muted);
+            }
+        }
         self.persist_audio_settings();
         if show_toast {
             self.show_toast(if self.muted { "已静音" } else { "已取消静音" });
@@ -3466,7 +3709,9 @@ impl PlayerApp {
 
     fn set_speed(&mut self, sp: f64) {
         self.speed = sp;
-        self.player.set_speed(sp);
+        if !self.current().is_some_and(douyin::FeedItem::is_album) {
+            self.player.set_speed(sp);
+        }
         self.show_toast(format!("倍速：{}x", format_speed(sp)));
     }
 
@@ -3475,6 +3720,11 @@ impl PlayerApp {
         self.settings.quality_pref = self.quality_pref.clone();
         self.settings_writer.schedule(&self.settings);
         if let Some(item) = self.current().cloned() {
+            if item.is_album() {
+                self.prewarm_next();
+                self.show_toast(format!("默认清晰度：{pref}"));
+                return;
+            }
             let (url, label) = item.resolve_url(&self.quality_pref);
             let url = url.to_owned();
             let label = label.to_owned();
@@ -3938,7 +4188,7 @@ impl PlayerApp {
 
         // Right: Account pill (logged-in avatar + nickname, or Cookie Login button)
         let right_edge = div_x - 10.0;
-        let account_left = if let Some(me) = self.me.clone() {
+        let account_left = if let Some(me) = self.me.as_ref() {
             let display_name: String = if me.nickname.chars().count() > 10 {
                 format!("{}…", me.nickname.chars().take(10).collect::<String>())
             } else if me.nickname.is_empty() {
@@ -7514,6 +7764,7 @@ impl PlayerApp {
                     live_url: String::new(),
                     live_paused: false,
                     live_muted: true,
+                    music_url: String::new(),
                 };
             }
             let total = alb.photos.len();
@@ -7555,36 +7806,25 @@ impl PlayerApp {
             0
         };
 
-        if !self.listen_mode && !is_album {
+        if !self.listen_mode && (!is_album || live_clip_seq != 0) {
             if let Some(cb) = self.player.paint_callback(stage) {
                 painter.add(cb);
             }
-            if self.slide.is_none()
-                && (self.standby.needs_standby_pre_render() || self.standby.needs_gl_maintenance())
-            {
-                if let Some(cb) = self.standby.paint_callback(stage) {
-                    painter.add(cb);
-                }
+        } else if self.player.needs_gl_maintenance() {
+            if let Some(cb) = self.player.paint_callback(stage) {
+                painter.add(cb);
             }
-        } else {
-            if self.player.needs_gl_maintenance() {
-                if let Some(cb) = self.player.paint_callback(stage) {
-                    painter.add(cb);
-                }
-            }
-            if live_clip_seq != 0 {
-                if let Some(cb) = self.standby.paint_callback(stage) {
-                    painter.add(cb);
-                }
-            } else if self.slide.is_none() && self.standby.needs_gl_maintenance() {
-                if let Some(cb) = self.standby.paint_callback(stage) {
-                    painter.add(cb);
-                }
+        }
+        if self.slide.is_none()
+            && (self.standby.needs_standby_pre_render() || self.standby.needs_gl_maintenance())
+        {
+            if let Some(cb) = self.standby.paint_callback(stage) {
+                painter.add(cb);
             }
         }
 
         let live_ready_aspect = if live_clip_seq != 0 {
-            self.standby.ready_aspect(live_clip_seq)
+            self.player.ready_aspect(live_clip_seq)
         } else {
             None
         };
@@ -7709,7 +7949,7 @@ impl PlayerApp {
             let total = alb.photos.len();
             let cur_idx = self.album_play.index.min(total.saturating_sub(1));
             if let Some(photo) = alb.photos.get(cur_idx) {
-                let live_tex_id = live_ready_aspect.and_then(|_| self.standby.texture_id());
+                let live_tex_id = live_ready_aspect.and_then(|_| self.player.texture_id());
                 if let (Some(live_aspect), Some(tex_id)) = (live_ready_aspect, live_tex_id) {
                     let placed = fit_contain(in_rect, live_aspect);
                     painter.image(
@@ -7747,10 +7987,11 @@ impl PlayerApp {
                         );
                     }
                 }
-                // Preload the next photo in the album for instant transitions
+                // Preload the next photo (and its blurred backdrop) in the album for instant transitions
                 if total > 1 {
                     let next_p = &alb.photos[(cur_idx + 1) % total];
                     let _ = self.images.get(&next_p.url, 1280);
+                    let _ = self.images.get_blurred(&next_p.url);
                 }
             }
         } else if let Some(tex_id) = video_tex_id {
@@ -8200,17 +8441,6 @@ impl PlayerApp {
         let mix_bar_h = if item.mix.is_some() { 34.0 } else { 0.0 };
 
         let clean_desc = item.desc.replace(['\r', '\n'], " ");
-        let wrap = egui::text::TextWrapping {
-            max_width: max_w,
-            max_rows: 2,
-            break_anywhere: true,
-            overflow_character: Some('…'),
-        };
-        let mut shadow_job = egui::text::LayoutJob::single_section(
-            clean_desc.clone(),
-            egui::TextFormat::simple(FontId::proportional(14.0), Color32::from_black_alpha(155)),
-        );
-        shadow_job.wrap = wrap.clone();
         let mut desc_job = egui::text::LayoutJob::single_section(
             clean_desc,
             egui::TextFormat::simple(
@@ -8218,9 +8448,13 @@ impl PlayerApp {
                 Color32::from_rgba_unmultiplied(255, 255, 255, 232),
             ),
         );
-        desc_job.wrap = wrap;
+        desc_job.wrap = egui::text::TextWrapping {
+            max_width: max_w,
+            max_rows: 2,
+            break_anywhere: true,
+            overflow_character: Some('…'),
+        };
 
-        let shadow_galley = painter.layout_job(shadow_job);
         let desc_galley = painter.layout_job(desc_job);
         let desc_block_h = desc_galley.size().y;
 
@@ -8265,9 +8499,9 @@ impl PlayerApp {
             );
         }
 
-        painter.galley(
+        painter.galley_with_override_text_color(
             Pos2::new(left, desc_top + 1.2),
-            shadow_galley,
+            Arc::clone(&desc_galley),
             Color32::from_black_alpha(155),
         );
         painter.galley(
@@ -10269,8 +10503,14 @@ impl PlayerApp {
                     Color32::from_rgba_unmultiplied(255, 255, 255, 215)
                 },
             );
-            let q_tip = format!("切换清晰度 · {}\n右键或 F8 打开播放诊断", self.player.decode_label());
-            let q_resp = q_resp.on_hover_text(q_tip);
+            let q_resp = if q_resp.hovered() {
+                q_resp.on_hover_text(format!(
+                    "切换清晰度 · {}\n右键或 F8 打开播放诊断",
+                    self.player.decode_label()
+                ))
+            } else {
+                q_resp
+            };
             if q_resp.secondary_clicked() {
                 self.close_control_popovers();
                 self.diagnostics_open = true;
@@ -11536,6 +11776,9 @@ impl eframe::App for PlayerApp {
         self.settings_writer.flush();
         self.player.destroy_gl(gl);
         self.standby.destroy_gl(gl);
+        if let Some(audio) = &self.album_audio {
+            audio.destroy_gl(None);
+        }
     }
 }
 

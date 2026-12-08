@@ -533,7 +533,11 @@ impl DanmakuOverlay {
         let mut any_visible = false;
         let stage_w = stage_rect.width() as f64;
 
-        for dm in &self.placed {
+        // `self.placed` is ordered by `start_sec` with uniform `flight_sec`, so expired items form a prefix.
+        let first_live = self
+            .placed
+            .partition_point(|dm| pos - dm.start_sec > dm.flight_sec);
+        for dm in &self.placed[first_live..] {
             let elapsed = pos - dm.start_sec;
             if elapsed < -EMOJI_PREFETCH_SECS {
                 // `self.placed` is ordered by `start_sec`; remaining items are further in the future.

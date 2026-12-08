@@ -26,15 +26,22 @@ const FIELD_ORDER: [usize; 50] = [
 ];
 
 pub struct Signer {
-    pub user_agent: String,
     browser_info: String,
+    browser_info_len: usize,
+    ud: [u8; 32],
 }
 
 impl Signer {
     pub fn new(user_agent: impl Into<String>) -> Self {
+        let user_agent = user_agent.into();
+        let encoded = b64(
+            &rc4(&[0, 1, 14], &js_bytes(user_agent.trim())),
+            ALPHABET_S3,
+        );
         Self {
-            user_agent: user_agent.into(),
             browser_info: DEFAULT_BROWSER_INFO.to_string(),
+            browser_info_len: js_bytes(DEFAULT_BROWSER_INFO).len(),
+            ud: sm3(encoded.as_bytes()),
         }
     }
 
@@ -84,11 +91,6 @@ impl Signer {
     fn fields(&self, query: &str, body: &str, now: i64) -> [u8; 128] {
         let qd = digest_twice(query);
         let bd = digest_twice(body);
-        let encoded = b64(
-            &rc4(&[0, 1, 14], &js_bytes(self.user_agent.trim())),
-            ALPHABET_S3,
-        );
-        let ud = sm3(encoded.as_bytes());
 
         let mut f = [0u8; 128];
         f[24] = 41;
@@ -100,8 +102,8 @@ impl Signer {
         f[38] = 0x21;
         f[39] = 0;
         f[66] = 3;
-        f[79] = js_bytes(&self.browser_info).len() as u8;
-        f[80] = (js_bytes(&self.browser_info).len() >> 8) as u8;
+        f[79] = self.browser_info_len as u8;
+        f[80] = (self.browser_info_len >> 8) as u8;
 
         let tail = js_bytes(&format!("{},", (now + 3) & 0xFF));
         f[84] = tail.len() as u8;
@@ -116,7 +118,7 @@ impl Signer {
 
         chain(&mut f, &qd, [48, 49, 51], 9, 18, [3, 11, 12]);
         chain(&mut f, &bd, [52, 53, 55], 10, 19, [4, 8, 9]);
-        chain(&mut f, &ud, [56, 57, 59], 11, 21, [5, 12, 13]);
+        chain(&mut f, &self.ud, [56, 57, 59], 11, 21, [5, 12, 13]);
         f
     }
 }

@@ -573,15 +573,28 @@ pub struct Player {
 
 impl Player {
     pub fn spawn(ctx: egui::Context, gl: Option<Arc<glow::Context>>) -> Self {
+        Self::spawn_inner(ctx, gl, false)
+    }
+
+    /// Spawns a lightweight audio-only mpv instance (`vo=null`, `vid=no`, no
+    /// OpenGL context or FBOs) for photo-album background music playback and
+    /// pre-warming so `player` + `standby` remain dedicated to video/Live Photo.
+    pub fn spawn_audio_only(ctx: egui::Context) -> Self {
+        Self::spawn_inner(ctx, None, true)
+    }
+
+    fn spawn_inner(ctx: egui::Context, gl: Option<Arc<glow::Context>>, audio_only: bool) -> Self {
         let (cmd_tx, cmd_rx) = channel();
         let status = Arc::new(Mutex::new(Status::default()));
         let diagnostics = Arc::new(Mutex::new(PlaybackDiagnostics::default()));
-        if let Some(gl) = gl.as_deref() {
-            diagnostics.lock().unwrap().gl_renderer = unsafe { gl.get_parameter_string(glow::RENDERER) };
-        }
-        #[cfg(target_os = "windows")]
-        if let Some(note) = crate::angle_backend::startup_note() {
-            diagnostics.lock().unwrap().log(note);
+        if !audio_only {
+            if let Some(gl) = gl.as_deref() {
+                diagnostics.lock().unwrap().gl_renderer = unsafe { gl.get_parameter_string(glow::RENDERER) };
+            }
+            #[cfg(target_os = "windows")]
+            if let Some(note) = crate::angle_backend::startup_note() {
+                diagnostics.lock().unwrap().log(note);
+            }
         }
         let gate = Arc::new(Mutex::new(RenderGate::default()));
         let viewport_w = Arc::new(AtomicU32::new(1280));
@@ -597,19 +610,23 @@ impl Player {
 
         #[cfg(target_os = "windows")]
         let surface = {
-            match init_mpv_handle(&diagnostics) {
+            match init_mpv_handle(&diagnostics, audio_only) {
                 Ok(handle) => {
-                    let surf = match gl.as_deref() {
-                        Some(gl_ctx) => match GlSurface::new_with_gl(handle, gl_ctx, Arc::clone(&notify)) {
-                            Ok(s) => Some(s),
-                            Err(e) => {
-                                diagnostics.lock().unwrap().init_error = Some(e);
+                    let surf = if audio_only {
+                        None
+                    } else {
+                        match gl.as_deref() {
+                            Some(gl_ctx) => match GlSurface::new_with_gl(handle, gl_ctx, Arc::clone(&notify)) {
+                                Ok(s) => Some(s),
+                                Err(e) => {
+                                    diagnostics.lock().unwrap().init_error = Some(e);
+                                    None
+                                }
+                            },
+                            None => {
+                                diagnostics.lock().unwrap().init_error = Some("没有可用的 OpenGL 上下文".into());
                                 None
                             }
-                        },
-                        None => {
-                            diagnostics.lock().unwrap().init_error = Some("没有可用的 OpenGL 上下文".into());
-                            None
                         }
                     };
                     let handle_ptr = MpvHandlePtr(handle);
@@ -625,6 +642,7 @@ impl Player {
                             shared_diagnostics,
                             shared_gate,
                             worker_ctx,
+                            audio_only,
                         );
                     });
                     Arc::new(Mutex::new(surf))
@@ -638,7 +656,7 @@ impl Player {
 
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (cmd_rx, gl, ctx);
+            let _ = (cmd_rx, gl, ctx, audio_only);
         }
 
         Self {
@@ -1049,7 +1067,10 @@ fn compute_render_size(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, 
 }
 
 #[cfg(target_os = "windows")]
-fn init_mpv_handle(diagnostics: &Mutex<PlaybackDiagnostics>) -> Result<*mut libmpv2_sys::mpv_handle, String> {
+fn init_mpv_handle(
+    diagnostics: &Mutex<PlaybackDiagnostics>,
+    audio_only: bool,
+) -> Result<*mut libmpv2_sys::mpv_handle, String> {
     use libmpv2_sys as sys;
     use std::ffi::CString;
 
@@ -1068,51 +1089,59 @@ fn init_mpv_handle(diagnostics: &Mutex<PlaybackDiagnostics>) -> Result<*mut libm
             }
         };
         set("terminal", "no");
-        set("vo", "libmpv");
-        // Opt-in experiment only; ordinary launches retain the safe default.
         #[cfg(feature = "interop-probe")]
-        let probe_hwdec = std::env::var("SIMPLEDOUYIN_PROBE_HWDEC").ok();
+        let probe_hwdec = (!audio_only)
+            .then(|| std::env::var("SIMPLEDOUYIN_PROBE_HWDEC").ok())
+            .flatten();
         #[cfg(not(feature = "interop-probe"))]
         let probe_hwdec: Option<String> = None;
-        let hwdec = probe_hwdec.as_deref().filter(|value|
-            matches!(*value, "auto-safe" | "d3d11va" | "dxva2" | "nvdec" | "no")
-        ).unwrap_or("auto-safe");
-        set("hwdec", hwdec);
-        #[cfg(feature = "interop-probe")]
-        let probe_interop = std::env::var("SIMPLEDOUYIN_PROBE_INTEROP").ok();
-        #[cfg(not(feature = "interop-probe"))]
-        let probe_interop: Option<String> = None;
-        let explicit_interop = probe_interop.as_deref().filter(|value|
-            matches!(*value, "auto" | "d3d11va" | "d3d11-egl" | "dxva2-dxinterop" | "cuda" | "no")
-        );
-        let default_interop = {
-            let gl_renderer = diagnostics.lock().unwrap().gl_renderer.clone();
-            if crate::angle_backend::is_current() && is_hardware_d3d11_angle_renderer(&gl_renderer) {
-                "d3d11-egl"
-            } else {
-                if crate::angle_backend::is_current() {
-                    diagnostics.lock().unwrap().log(&format!(
-                        "angle: renderer '{gl_renderer}' is not hardware Direct3D11; keeping gpu-hwdec-interop=auto"
-                    ));
+
+        if audio_only {
+            set("vo", "null");
+            set("vid", "no");
+        } else {
+            set("vo", "libmpv");
+            // Opt-in experiment only; ordinary launches retain the safe default.
+            let hwdec = probe_hwdec.as_deref().filter(|value|
+                matches!(*value, "auto-safe" | "d3d11va" | "dxva2" | "nvdec" | "no")
+            ).unwrap_or("auto-safe");
+            set("hwdec", hwdec);
+            #[cfg(feature = "interop-probe")]
+            let probe_interop = std::env::var("SIMPLEDOUYIN_PROBE_INTEROP").ok();
+            #[cfg(not(feature = "interop-probe"))]
+            let probe_interop: Option<String> = None;
+            let explicit_interop = probe_interop.as_deref().filter(|value|
+                matches!(*value, "auto" | "d3d11va" | "d3d11-egl" | "dxva2-dxinterop" | "cuda" | "no")
+            );
+            let default_interop = {
+                let gl_renderer = diagnostics.lock().unwrap().gl_renderer.clone();
+                if crate::angle_backend::is_current() && is_hardware_d3d11_angle_renderer(&gl_renderer) {
+                    "d3d11-egl"
+                } else {
+                    if crate::angle_backend::is_current() {
+                        diagnostics.lock().unwrap().log(&format!(
+                            "angle: renderer '{gl_renderer}' is not hardware Direct3D11; keeping gpu-hwdec-interop=auto"
+                        ));
+                    }
+                    "auto"
                 }
-                "auto"
-            }
-        };
-        let interop = explicit_interop.unwrap_or(default_interop);
-        set("gpu-hwdec-interop", interop);
-        // Disable dumb mode explicitly (auto still enters dumb mode with bilinear/no-dither),
-        // because pass_render_frame_dumb drops D3D11VA coded-width cropping on d3d11-egl
-        // and exposes right-edge green padding / horizontal squash. Keep all other lightweight
-        // options so 4K60 stays fast on integrated GPUs.
-        set("gpu-dumb-mode", "no");
-        set("scale", "bilinear");
-        set("cscale", "bilinear");
-        set("dscale", "bilinear");
-        set("dither-depth", "no");
-        set("deband", "no");
-        set("correct-downscaling", "no");
-        set("sigmoid-upscaling", "no");
-        set("fbo-format", "rgba8");
+            };
+            let interop = explicit_interop.unwrap_or(default_interop);
+            set("gpu-hwdec-interop", interop);
+            // Disable dumb mode explicitly (auto still enters dumb mode with bilinear/no-dither),
+            // because pass_render_frame_dumb drops D3D11VA coded-width cropping on d3d11-egl
+            // and exposes right-edge green padding / horizontal squash. Keep all other lightweight
+            // options so 4K60 stays fast on integrated GPUs.
+            set("gpu-dumb-mode", "no");
+            set("scale", "bilinear");
+            set("cscale", "bilinear");
+            set("dscale", "bilinear");
+            set("dither-depth", "no");
+            set("deband", "no");
+            set("correct-downscaling", "no");
+            set("sigmoid-upscaling", "no");
+            set("fbo-format", "rgba8");
+        }
         set("audio-display", "no");
         set("keep-open", "yes");
         set("loop-file", "inf");
@@ -1120,9 +1149,15 @@ fn init_mpv_handle(diagnostics: &Mutex<PlaybackDiagnostics>) -> Result<*mut libm
         set("osc", "no");
         set("cache", "yes");
         set("cache-on-disk", "no");
-        set("demuxer-max-bytes", "48MiB");
-        set("demuxer-max-back-bytes", "12MiB");
-        set("demuxer-readahead-secs", "20");
+        if audio_only {
+            set("demuxer-max-bytes", "8MiB");
+            set("demuxer-max-back-bytes", "2MiB");
+            set("demuxer-readahead-secs", "15");
+        } else {
+            set("demuxer-max-bytes", "48MiB");
+            set("demuxer-max-back-bytes", "12MiB");
+            set("demuxer-readahead-secs", "20");
+        }
         set(
             "stream-lavf-o",
             "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=3",
@@ -1189,6 +1224,7 @@ fn run_worker(
     diagnostics: Arc<Mutex<PlaybackDiagnostics>>,
     gate: Arc<Mutex<RenderGate>>,
     ctx: egui::Context,
+    audio_only: bool,
 ) {
     use libmpv2_sys as sys;
     use std::ffi::{CString, c_void};
@@ -1215,11 +1251,11 @@ fn run_worker(
         let c_demux_max = prop("demuxer-max-bytes");
         let c_demux_back = prop("demuxer-max-back-bytes");
         let c_demux_ahead = prop("demuxer-readahead-secs");
-        let c_active_max = prop("48MiB");
-        let c_active_back = prop("12MiB");
-        let c_active_ahead = prop("20");
-        let c_standby_max = prop("16MiB");
-        let c_standby_back = prop("2MiB");
+        let c_active_max = prop(if audio_only { "8MiB" } else { "48MiB" });
+        let c_active_back = prop(if audio_only { "2MiB" } else { "12MiB" });
+        let c_active_ahead = prop(if audio_only { "15" } else { "20" });
+        let c_standby_max = prop(if audio_only { "4MiB" } else { "16MiB" });
+        let c_standby_back = prop(if audio_only { "1MiB" } else { "2MiB" });
         let c_standby_ahead = prop("8");
         let c_yes = prop("yes");
         let c_no = prop("no");
@@ -1654,7 +1690,12 @@ fn run_worker(
             }
 
             // Once playback_ready is true, publish verified dimensions to the GL render gate.
-            if current_seq != 0 && started_target && playback_ready && (src_w <= 0 || src_h <= 0) {
+            if !audio_only
+                && current_seq != 0
+                && started_target
+                && playback_ready
+                && (src_w <= 0 || src_h <= 0)
+            {
                 let rc = sys::mpv_get_property(
                     handle,
                     c_dwidth.as_ptr(),
@@ -1681,7 +1722,11 @@ fn run_worker(
             }
 
             let diagnostic_interval = if is_standby || paused_for_poll { 2000 } else { 500 };
-            if started_target && playback_ready && last_diagnostics.elapsed() >= Duration::from_millis(diagnostic_interval) {
+            if !audio_only
+                && started_target
+                && playback_ready
+                && last_diagnostics.elapsed() >= Duration::from_millis(diagnostic_interval)
+            {
                 last_diagnostics = Instant::now();
                 let sample = sample_video_diagnostics(handle);
                 diagnostics.lock().unwrap().publish(current_seq, sample);
@@ -1756,7 +1801,7 @@ fn run_worker(
             // unlike sleep. Render callbacks remain driven by mpv frame updates.
             let wait_ms = if target_url.is_empty() { 250 }
                 else if !playback_ready { 16 }
-                else if is_standby || paused_for_poll { 100 }
+                else if is_standby || paused_for_poll || audio_only { 100 }
                 else { 16 };
             match commands.recv_timeout(Duration::from_millis(wait_ms)) {
                 Ok(command) => pending_command = Some(command),

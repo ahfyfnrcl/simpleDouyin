@@ -64,16 +64,26 @@ fn save_loop(
     mut save: impl FnMut(&AppSettings) -> io::Result<()>,
 ) {
     let mut pending = None;
+    let base_delay = delay;
+    let max_delay = base_delay.max(Duration::from_secs(30));
+    let mut retry_delay = base_delay;
     loop {
         let msg = if pending.is_some() {
-            rx.recv_timeout(delay)
+            rx.recv_timeout(retry_delay)
         } else {
             rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
         };
         match msg {
-            Ok(SaveMsg::Update(settings)) => pending = Some(settings),
+            Ok(SaveMsg::Update(settings)) => {
+                pending = Some(settings);
+                retry_delay = base_delay;
+            }
             Ok(SaveMsg::Flush(ack)) => {
-                let _ = ack.send(save_pending(&mut pending, &mut save));
+                let res = save_pending(&mut pending, &mut save);
+                if res.is_ok() {
+                    retry_delay = base_delay;
+                }
+                let _ = ack.send(res);
             }
             Ok(SaveMsg::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                 if let Err(e) = save_pending(&mut pending, &mut save) {
@@ -82,9 +92,12 @@ fn save_loop(
                 return;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                // Keep the latest snapshot on failure and retry after another delay.
+                // Keep the latest snapshot on failure and retry with exponential backoff.
                 if let Err(e) = save_pending(&mut pending, &mut save) {
                     eprintln!("settings save failed: {e}");
+                    retry_delay = retry_delay.saturating_mul(2).min(max_delay);
+                } else {
+                    retry_delay = base_delay;
                 }
             }
         }
@@ -286,5 +299,30 @@ mod tests {
         assert_eq!(load_settings_from(&primary, &legacy).quality_pref, "4K");
 
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn failed_save_backs_off_retry_delay() {
+        let (tx, rx) = mpsc::channel();
+        let (attempt_tx, attempt_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let mut attempts = 0usize;
+            save_loop(rx, Duration::from_millis(25), |_| {
+                attempts += 1;
+                let _ = attempt_tx.send((attempts, std::time::Instant::now()));
+                if attempts < 3 {
+                    Err(io::Error::other("disk full"))
+                } else {
+                    Ok(())
+                }
+            })
+        });
+        tx.send(SaveMsg::Update(AppSettings::default())).unwrap();
+        let (_, t1) = attempt_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (_, t2) = attempt_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (_, t3) = attempt_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(t3.duration_since(t2) > t2.duration_since(t1));
+        tx.send(SaveMsg::Stop).unwrap();
+        worker.join().unwrap();
     }
 }

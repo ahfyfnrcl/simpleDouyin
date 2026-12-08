@@ -516,7 +516,15 @@ fn worker_loop(
             job
         };
 
-        let image = fetch_and_decode(&http, &job.url, job.max_dim, job.blurred);
+        let image = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fetch_and_decode(&http, &job.url, job.max_dim, job.blurred)
+        })) {
+            Ok(image) => image,
+            Err(_) => {
+                eprintln!("image_cache: decode panicked for {}", job.url);
+                None
+            }
+        };
         if tx
             .send(LoadedImage { key: job, image })
             .is_err()
