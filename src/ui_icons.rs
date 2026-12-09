@@ -759,3 +759,42 @@ pub fn draw_locate(painter: &egui::Painter, center: Pos2, size: f32, color: Colo
         st,
     );
 }
+
+/// Crisp clock / watch-history icon for the dock navigation rail.
+pub fn draw_history(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let r = size * 0.42;
+    let st = Stroke::new((size * 0.095).max(1.45), color);
+    // Open arc (~305 degrees) ending at upper-left for the rewind arrow head.
+    let start_ang = -PI * 0.78;
+    let sweep = PI * 1.72;
+    let steps = 22;
+    let arc: Vec<Pos2> = (0..=steps)
+        .map(|i| {
+            let a = start_ang + sweep * (i as f32 / steps as f32);
+            Pos2::new(center.x + a.cos() * r, center.y + a.sin() * r)
+        })
+        .collect();
+    painter.add(Shape::line(arc, st));
+
+    // Counter-clockwise arrowhead at the start of the arc (upper-left).
+    let tip = Pos2::new(center.x + start_ang.cos() * r, center.y + start_ang.sin() * r);
+    let ah = r * 0.42;
+    painter.add(Shape::line(
+        vec![
+            Pos2::new(tip.x - ah * 0.12, tip.y - ah * 0.85),
+            tip,
+            Pos2::new(tip.x + ah * 0.88, tip.y + ah * 0.12),
+        ],
+        st,
+    ));
+
+    // Clock hands (12 o'clock and ~4 o'clock).
+    painter.add(Shape::line(
+        vec![
+            Pos2::new(center.x, center.y - r * 0.50),
+            center,
+            Pos2::new(center.x + r * 0.40, center.y + r * 0.24),
+        ],
+        st,
+    ));
+}

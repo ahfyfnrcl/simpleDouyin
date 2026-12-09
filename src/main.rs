@@ -14,6 +14,7 @@ mod playback_idle;
 mod sign;
 mod settings_store;
 mod ui_icons;
+mod watch_history;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -51,6 +52,8 @@ enum FetchReq {
     Logout,
     LikedPosts { sec_uid: String, max_cursor: i64 },
     CollectedPosts { cursor: i64 },
+    WatchHistory { max_cursor: i64 },
+    OpenHistoryVideo { seq: u64, aweme_id: String },
     MixPosts {
         mix_id: String,
         cursor: i64,
@@ -144,6 +147,19 @@ enum FetchMsg {
         page: douyin::AuthorPostsPage,
     },
     CollectedPostsErr(String),
+    WatchHistory {
+        page: douyin::AuthorPostsPage,
+    },
+    WatchHistoryErr(String),
+    OpenHistoryVideoOk {
+        seq: u64,
+        item: douyin::FeedItem,
+    },
+    OpenHistoryVideoErr {
+        seq: u64,
+        aweme_id: String,
+        err: String,
+    },
     FollowFeed {
         page: douyin::AuthorPostsPage,
     },
@@ -276,6 +292,10 @@ fn error_msg_for_req(req: FetchReq, err: String) -> FetchMsg {
         }
         FetchReq::LikedPosts { sec_uid, .. } => FetchMsg::LikedPostsErr { sec_uid, err },
         FetchReq::CollectedPosts { .. } => FetchMsg::CollectedPostsErr(err),
+        FetchReq::WatchHistory { .. } => FetchMsg::WatchHistoryErr(err),
+        FetchReq::OpenHistoryVideo { seq, aweme_id } => {
+            FetchMsg::OpenHistoryVideoErr { seq, aweme_id, err }
+        }
         FetchReq::MixPosts {
             mix_id, seq, mode, ..
         } => FetchMsg::MixPostsErr {
@@ -439,6 +459,14 @@ fn spawn_fetcher(ctx: egui::Context) -> (Fetcher, Receiver<FetchResponse>) {
                     Ok(page) => FetchMsg::CollectedPosts { page },
                     Err(err) => FetchMsg::CollectedPostsErr(err),
                 },
+                FetchReq::WatchHistory { max_cursor } => match c.watch_history(max_cursor) {
+                    Ok(page) => FetchMsg::WatchHistory { page },
+                    Err(err) => FetchMsg::WatchHistoryErr(err),
+                },
+                FetchReq::OpenHistoryVideo { seq, aweme_id } => match c.video_detail(&aweme_id) {
+                    Ok(item) => FetchMsg::OpenHistoryVideoOk { seq, item },
+                    Err(err) => FetchMsg::OpenHistoryVideoErr { seq, aweme_id, err },
+                },
                 FetchReq::MixPosts {
                     mix_id,
                     cursor,
@@ -518,6 +546,12 @@ impl CollectionKind {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum HistoryTab {
+    Local,
+    Cloud,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
     Feed,
     Following,
@@ -525,6 +559,8 @@ enum ViewMode {
     AuthorPlayer,
     CollectionGrid(CollectionKind),
     CollectionPlayer(CollectionKind),
+    HistoryGrid,
+    HistoryPlayer,
     MixPlayer,
     DirectPlayer,
 }
@@ -683,7 +719,10 @@ impl MixState {
 
 impl ViewMode {
     fn is_grid(self) -> bool {
-        matches!(self, Self::AuthorGrid | Self::CollectionGrid(_))
+        matches!(
+            self,
+            Self::AuthorGrid | Self::CollectionGrid(_) | Self::HistoryGrid
+        )
     }
 }
 
@@ -727,6 +766,7 @@ enum LoginTab {
 enum PendingLoginAction {
     Collection(CollectionKind),
     Following,
+    CloudHistory,
 }
 
 const ALBUM_SLIDE_INTERVAL: Duration = Duration::from_millis(3500);
@@ -964,6 +1004,13 @@ impl StreamRecoveryState {
     }
 }
 
+#[derive(Default)]
+struct WatchHistoryTracker {
+    aweme_id: String,
+    started_at: Option<Instant>,
+    recorded: bool,
+}
+
 struct PlayerApp {
     egui_ctx: egui::Context,
     player: mpv_player::Player,
@@ -981,6 +1028,14 @@ struct PlayerApp {
     liked_list: VideoListState,
     collected_list: VideoListState,
     following_list: VideoListState,
+    history_tab: HistoryTab,
+    cloud_history_list: VideoListState,
+    watch_history: watch_history::WatchHistory,
+    watch_history_writer: watch_history::WatchHistoryWriter,
+    watch_tracker: WatchHistoryTracker,
+    history_open_seq: u64,
+    history_opening_id: Option<String>,
+    history_confirm_clear: bool,
     album_play: AlbumPlayState,
     feed_paused_by_subview: bool,
     prewarm_policy: playback_idle::PrewarmPolicy,
@@ -1064,6 +1119,7 @@ impl PlayerApp {
         let _ = fetcher.send(FetchReq::Emojis);
 
         let settings = settings_store::load_settings();
+        let watch_history = watch_history::load_history();
         let player = mpv_player::Player::spawn(cc.egui_ctx.clone(), cc.gl.clone());
         player.set_loop(!settings.auto_next);
         player.set_volume(settings.volume);
@@ -1089,6 +1145,14 @@ impl PlayerApp {
             liked_list: VideoListState::default(),
             collected_list: VideoListState::default(),
             following_list: VideoListState::default(),
+            history_tab: HistoryTab::Local,
+            cloud_history_list: VideoListState::default(),
+            watch_history,
+            watch_history_writer: watch_history::WatchHistoryWriter::spawn(),
+            watch_tracker: WatchHistoryTracker::default(),
+            history_open_seq: 0,
+            history_opening_id: None,
+            history_confirm_clear: false,
             album_play: AlbumPlayState::default(),
             feed_paused_by_subview: false,
             prewarm_policy: playback_idle::PrewarmPolicy::default(),
@@ -1178,13 +1242,17 @@ impl PlayerApp {
                 let list = self.collection(kind);
                 list.items.get(list.index)
             }
+            ViewMode::HistoryPlayer => self
+                .cloud_history_list
+                .items
+                .get(self.cloud_history_list.index),
             ViewMode::MixPlayer => self
                 .mix_state
                 .playing_item
                 .as_ref()
                 .or_else(|| self.mix_state.items.get(self.mix_state.index)),
             ViewMode::DirectPlayer => self.direct_video.as_ref(),
-            ViewMode::AuthorGrid | ViewMode::CollectionGrid(_) => None,
+            ViewMode::AuthorGrid | ViewMode::CollectionGrid(_) | ViewMode::HistoryGrid => None,
         }
     }
 
@@ -1374,6 +1442,11 @@ impl PlayerApp {
 
     fn load_video_item(&mut self, item: &douyin::FeedItem, slide_dir: f32) {
         self.eof_handled_seq = 0;
+        self.watch_tracker = WatchHistoryTracker {
+            aweme_id: item.id.clone(),
+            started_at: Some(Instant::now()),
+            recorded: false,
+        };
         let prev_music_url = std::mem::take(&mut self.album_play.music_url);
         self.album_play = AlbumPlayState {
             aweme_id: item.id.clone(),
@@ -1576,6 +1649,9 @@ impl PlayerApp {
             patch(it);
         }
         for it in &mut self.collected_list.items {
+            patch(it);
+        }
+        for it in &mut self.cloud_history_list.items {
             patch(it);
         }
         for it in &mut self.mix_state.items {
@@ -1936,8 +2012,13 @@ impl PlayerApp {
                 let idx = self.collection(kind).index;
                 self.play_collection_index(kind, idx, 0.0);
             }
+            ViewMode::HistoryPlayer => {
+                let idx = self.cloud_history_list.index;
+                self.play_cloud_history_index(idx, 0.0);
+            }
             ViewMode::AuthorGrid => self.return_to_author_grid(),
             ViewMode::CollectionGrid(kind) => self.return_to_collection_grid(kind),
+            ViewMode::HistoryGrid => self.return_to_history_grid(),
             ViewMode::DirectPlayer => {
                 if let Some(item) = self.direct_video.clone() {
                     self.mode = ViewMode::DirectPlayer;
@@ -1988,6 +2069,10 @@ impl PlayerApp {
                 let idx = self.collection(kind).index;
                 self.play_collection_index(kind, idx, 0.0);
             }
+            ViewMode::HistoryPlayer => {
+                let idx = self.cloud_history_list.index;
+                self.play_cloud_history_index(idx, 0.0);
+            }
             ViewMode::MixPlayer => {
                 if let Some(playing) = self.mix_state.playing_item.clone() {
                     if let Some(pos) = self.mix_state.position_of_id(&playing.id) {
@@ -2005,6 +2090,7 @@ impl PlayerApp {
             }
             ViewMode::AuthorGrid => self.return_to_author_grid(),
             ViewMode::CollectionGrid(kind) => self.return_to_collection_grid(kind),
+            ViewMode::HistoryGrid => self.return_to_history_grid(),
             _ => self.return_to_feed(),
         }
     }
@@ -2110,6 +2196,11 @@ impl PlayerApp {
                 let list = self.collection(kind);
                 list.items.get(list.index + 1).cloned()
             }
+            ViewMode::HistoryPlayer => self
+                .cloud_history_list
+                .items
+                .get(self.cloud_history_list.index + 1)
+                .cloned(),
             ViewMode::MixPlayer => {
                 let cur_in_list = self.mix_state.playing_item.as_ref().is_none_or(|p| {
                     self.mix_state
@@ -2123,7 +2214,10 @@ impl PlayerApp {
                     None
                 }
             }
-            ViewMode::DirectPlayer | ViewMode::AuthorGrid | ViewMode::CollectionGrid(_) => None,
+            ViewMode::DirectPlayer
+            | ViewMode::AuthorGrid
+            | ViewMode::CollectionGrid(_)
+            | ViewMode::HistoryGrid => None,
         };
 
         match next_item {
@@ -2513,6 +2607,159 @@ impl PlayerApp {
         self.mode = ViewMode::CollectionGrid(kind);
     }
 
+    fn maybe_record_watch_history(&mut self, status: mpv_player::Status) {
+        if self.mode.is_grid()
+            || self.watch_tracker.recorded
+            || self.watch_tracker.aweme_id.is_empty()
+        {
+            return;
+        }
+        let Some(started_at) = self.watch_tracker.started_at else {
+            return;
+        };
+        let Some(item) = self.current() else {
+            return;
+        };
+        if item.id != self.watch_tracker.aweme_id {
+            return;
+        }
+        let elapsed_ok = started_at.elapsed() >= Duration::from_secs(2);
+        let ready = if item.is_album() {
+            !self.album_play.paused && elapsed_ok
+        } else {
+            status.load_seq == self.current_load_seq
+                && !status.stream_error
+                && (status.pos >= 2.0
+                    || status.eof_reached
+                    || (!status.paused && elapsed_ok))
+        };
+        if !ready {
+            return;
+        }
+        let entry = watch_history::WatchHistoryEntry::from_feed_item(item);
+        self.watch_tracker.recorded = true;
+        if self.watch_history.record(entry) {
+            self.watch_history_writer.schedule(&self.watch_history);
+        }
+    }
+
+    fn open_history(&mut self, tab: Option<HistoryTab>) {
+        self.account_menu_open = false;
+        self.close_control_popovers();
+        self.page_fullscreen = false;
+        self.comments.open = false;
+        self.history_confirm_clear = false;
+
+        if self.mode == ViewMode::Feed {
+            self.feed_paused_by_subview = self.is_active_playback_playing();
+        }
+        self.pause_active_playback();
+        self.standby.stop();
+        self.stop_prewarmed_album_audio();
+
+        if let Some(t) = tab {
+            self.history_tab = t;
+        }
+        self.mode = ViewMode::HistoryGrid;
+
+        if self.history_tab == HistoryTab::Cloud
+            && self.me.is_some()
+            && !self.cloud_history_list.loaded_once
+            && !self.cloud_history_list.loading
+        {
+            self.request_more_cloud_history(true);
+        }
+    }
+
+    fn request_more_cloud_history(&mut self, reset: bool) {
+        if self.me.is_none() {
+            return;
+        }
+        if reset {
+            self.cloud_history_list.clear();
+        }
+        if self.cloud_history_list.loading {
+            return;
+        }
+        let max_cursor = self.cloud_history_list.cursor;
+        self.cloud_history_list.loading = true;
+        self.cloud_history_list.error = None;
+        let _ = self.fetcher.send(FetchReq::WatchHistory { max_cursor });
+    }
+
+    fn return_to_history_grid(&mut self) {
+        self.close_control_popovers();
+        self.page_fullscreen = false;
+        self.comments.open = false;
+        self.history_confirm_clear = false;
+        self.pause_active_playback();
+        self.standby.stop();
+        self.stop_prewarmed_album_audio();
+        self.mode = ViewMode::HistoryGrid;
+    }
+
+    fn play_cloud_history_index(&mut self, index: usize, slide_dir: f32) {
+        let len = self.cloud_history_list.items.len();
+        if len == 0 {
+            return;
+        }
+        let target = index.min(len - 1);
+        let dir = if self.mode == ViewMode::HistoryPlayer && target != self.cloud_history_list.index
+        {
+            slide_dir
+        } else {
+            0.0
+        };
+        self.mode = ViewMode::HistoryPlayer;
+        self.cloud_history_list.index = target;
+        if let Some(item) = self.cloud_history_list.items.get(target).cloned() {
+            self.load_video_item(&item, dir);
+        }
+        if self.cloud_history_list.has_more
+            && !self.cloud_history_list.loading
+            && self.cloud_history_list.items.len() < target + 5
+        {
+            self.request_more_cloud_history(false);
+        }
+    }
+
+    fn open_local_history_entry(&mut self, aweme_id: String) {
+        if aweme_id.is_empty() {
+            return;
+        }
+        self.history_open_seq = self.history_open_seq.wrapping_add(1).max(1);
+        let seq = self.history_open_seq;
+        self.history_opening_id = Some(aweme_id.clone());
+        let _ = self
+            .fetcher
+            .send(FetchReq::OpenHistoryVideo { seq, aweme_id });
+        self.show_toast("正在获取最新播放地址…");
+    }
+
+    fn apply_cloud_history_page(&mut self, page: douyin::AuthorPostsPage) {
+        let old_len = self.cloud_history_list.items.len();
+        self.cloud_history_list.loading = false;
+        self.cloud_history_list.loaded_once = true;
+        self.cloud_history_list.error = None;
+        for item in page.items {
+            if item.id.is_empty() || self.cloud_history_list.seen_ids.insert(item.id.clone()) {
+                self.cloud_history_list.items.push(item);
+            }
+        }
+        self.cloud_history_list.cursor = page.max_cursor;
+        self.cloud_history_list.has_more = page.has_more;
+        let new_len = self.cloud_history_list.items.len();
+        let pending_advance = self.cloud_history_list.pending_advance;
+        if self.mode == ViewMode::HistoryPlayer {
+            if pending_advance && new_len > old_len {
+                self.cloud_history_list.pending_advance = false;
+                self.play_cloud_history_index(old_len, 1.0);
+            } else {
+                self.prewarm_next();
+            }
+        }
+    }
+
     fn open_login_modal(&mut self) {
         self.account_menu_open = false;
         self.close_control_popovers();
@@ -2649,6 +2896,7 @@ impl PlayerApp {
         self.liked_list.clear();
         self.collected_list.clear();
         self.following_list.clear();
+        self.cloud_history_list.clear();
 
         match self.mode {
             ViewMode::CollectionGrid(kind) => {
@@ -2660,6 +2908,17 @@ impl PlayerApp {
                 self.stop_prewarmed_album_audio();
                 self.mode = ViewMode::CollectionGrid(kind);
                 self.request_more_collection(kind, true);
+            }
+            ViewMode::HistoryGrid if self.history_tab == HistoryTab::Cloud => {
+                self.request_more_cloud_history(true);
+            }
+            ViewMode::HistoryPlayer => {
+                self.pause_active_playback();
+                self.standby.stop();
+                self.stop_prewarmed_album_audio();
+                self.history_tab = HistoryTab::Cloud;
+                self.mode = ViewMode::HistoryGrid;
+                self.request_more_cloud_history(true);
             }
             ViewMode::Following => {
                 self.request_more_following(true);
@@ -2684,6 +2943,7 @@ impl PlayerApp {
             match action {
                 PendingLoginAction::Collection(kind) => self.open_collection(kind),
                 PendingLoginAction::Following => self.open_following(),
+                PendingLoginAction::CloudHistory => self.open_history(Some(HistoryTab::Cloud)),
             }
         }
         self.show_toast(toast);
@@ -2695,7 +2955,11 @@ impl PlayerApp {
         self.liked_list.clear();
         self.collected_list.clear();
         self.following_list.clear();
-        if matches!(
+        self.cloud_history_list.clear();
+        if self.mode == ViewMode::HistoryPlayer {
+            self.history_tab = HistoryTab::Local;
+            self.return_to_history_grid();
+        } else if matches!(
             self.mode,
             ViewMode::CollectionGrid(_) | ViewMode::CollectionPlayer(_) | ViewMode::Following
         ) {
@@ -2869,6 +3133,23 @@ impl PlayerApp {
                     self.show_toast("已经是最后一条了");
                 }
             }
+            ViewMode::HistoryPlayer => {
+                let (idx, len, has_more) = (
+                    self.cloud_history_list.index,
+                    self.cloud_history_list.items.len(),
+                    self.cloud_history_list.has_more,
+                );
+                if idx + 1 < len {
+                    self.cloud_history_list.pending_advance = false;
+                    self.play_cloud_history_index(idx + 1, 1.0);
+                } else if has_more {
+                    self.cloud_history_list.pending_advance = true;
+                    self.request_more_cloud_history(false);
+                    self.show_toast("正在加载更多云端历史…");
+                } else {
+                    self.show_toast("已经是最后一条历史记录了");
+                }
+            }
             ViewMode::MixPlayer => {
                 let cur_pos = self
                     .mix_state
@@ -2900,7 +3181,7 @@ impl PlayerApp {
             ViewMode::DirectPlayer => {
                 self.show_toast("当前为链接直达视频 · 点击右侧头像看 TA 的主页，或按 Esc 返回");
             }
-            ViewMode::AuthorGrid | ViewMode::CollectionGrid(_) => {}
+            ViewMode::AuthorGrid | ViewMode::CollectionGrid(_) | ViewMode::HistoryGrid => {}
         }
     }
 
@@ -2937,6 +3218,14 @@ impl PlayerApp {
                 }
                 self.play_collection_index(kind, idx - 1, -1.0);
             }
+            ViewMode::HistoryPlayer => {
+                let idx = self.cloud_history_list.index;
+                if idx == 0 {
+                    self.show_toast("已经是第一条历史记录了");
+                    return;
+                }
+                self.play_cloud_history_index(idx - 1, -1.0);
+            }
             ViewMode::MixPlayer => {
                 let cur_pos = self
                     .mix_state
@@ -2968,7 +3257,7 @@ impl PlayerApp {
             ViewMode::DirectPlayer => {
                 self.show_toast("当前为链接直达视频 · 按 Esc 返回上一页");
             }
-            ViewMode::AuthorGrid | ViewMode::CollectionGrid(_) => {}
+            ViewMode::AuthorGrid | ViewMode::CollectionGrid(_) | ViewMode::HistoryGrid => {}
         }
     }
 
@@ -3278,6 +3567,34 @@ impl PlayerApp {
                     self.collected_list.pending_advance = false;
                     eprintln!("collected posts: {err}");
                     self.collected_list.error = Some(err);
+                }
+                FetchMsg::WatchHistory { page } => {
+                    self.apply_cloud_history_page(page);
+                }
+                FetchMsg::WatchHistoryErr(err) => {
+                    self.cloud_history_list.loading = false;
+                    self.cloud_history_list.pending_advance = false;
+                    eprintln!("watch history: {err}");
+                    self.cloud_history_list.error = Some(err);
+                }
+                FetchMsg::OpenHistoryVideoOk { seq, item } => {
+                    if seq != self.history_open_seq {
+                        continue;
+                    }
+                    self.history_opening_id = None;
+                    let entry = watch_history::WatchHistoryEntry::from_feed_item(&item);
+                    if self.watch_history.record(entry) {
+                        self.watch_history_writer.schedule(&self.watch_history);
+                    }
+                    self.open_direct_video(item);
+                }
+                FetchMsg::OpenHistoryVideoErr { seq, aweme_id, err } => {
+                    if seq != self.history_open_seq {
+                        continue;
+                    }
+                    self.history_opening_id = None;
+                    eprintln!("open history video ({aweme_id}): {err}");
+                    self.show_toast("无法打开该历史视频（可能已被作者删除或设为私密）");
                 }
                 FetchMsg::FollowFeed { page } => {
                     self.apply_following_page(page);
@@ -3851,6 +4168,8 @@ impl PlayerApp {
                 self.return_to_author_grid();
             } else if let ViewMode::CollectionPlayer(kind) = self.mode {
                 self.return_to_collection_grid(kind);
+            } else if self.mode == ViewMode::HistoryPlayer {
+                self.return_to_history_grid();
             } else if self.mode == ViewMode::MixPlayer {
                 self.return_from_mix();
             } else if self.mode == ViewMode::DirectPlayer {
@@ -4002,10 +4321,17 @@ impl PlayerApp {
                 ViewMode::AuthorPlayer => "TA的主页",
                 ViewMode::CollectionPlayer(CollectionKind::Liked) => "我的喜欢",
                 ViewMode::CollectionPlayer(CollectionKind::Collected) => "我的收藏",
+                ViewMode::HistoryPlayer => "观看历史",
+                ViewMode::DirectPlayer
+                    if self.direct_return_mode == Some(ViewMode::HistoryGrid) =>
+                {
+                    "观看历史"
+                }
                 ViewMode::MixPlayer | ViewMode::DirectPlayer => "返回上页",
                 ViewMode::Following
                 | ViewMode::AuthorGrid
                 | ViewMode::CollectionGrid(_)
+                | ViewMode::HistoryGrid
                 | ViewMode::Feed => "返回推荐",
             };
             painter.text(
@@ -4019,6 +4345,7 @@ impl PlayerApp {
                 match self.mode {
                     ViewMode::AuthorPlayer => self.return_to_author_grid(),
                     ViewMode::CollectionPlayer(kind) => self.return_to_collection_grid(kind),
+                    ViewMode::HistoryPlayer => self.return_to_history_grid(),
                     ViewMode::MixPlayer => self.return_from_mix(),
                     ViewMode::DirectPlayer => self.return_from_direct(),
                     _ => self.return_to_feed(),
@@ -4046,6 +4373,10 @@ impl PlayerApp {
                     kind.title(),
                     self.collection(kind).index + 1
                 ),
+                ViewMode::HistoryGrid => "观看历史".to_owned(),
+                ViewMode::HistoryPlayer => {
+                    format!("云端历史 · 第 {} 条", self.cloud_history_list.index + 1)
+                }
                 ViewMode::MixPlayer => {
                     let ep = self
                         .current()
@@ -4461,10 +4792,10 @@ impl PlayerApp {
 
     /// Floating vertical navigation capsule on the left (matching MyDouyin's dock).
     fn draw_dock(&mut self, ui: &mut egui::Ui, area: Rect) -> bool {
-        let item_count = 8;
-        let btn_size = 38.0;
-        let gap = 6.0;
-        let pad_y = 10.0;
+        let item_count = 9;
+        let btn_size = 36.0;
+        let gap = 5.0;
+        let pad_y = 8.0;
         let dock_h = pad_y * 2.0 + (item_count as f32) * btn_size + ((item_count - 1) as f32) * gap;
         let dock_rect = Rect::from_center_size(
             Pos2::new(area.center().x, area.center().y),
@@ -4622,7 +4953,25 @@ impl PlayerApp {
         }
         y += btn_size + gap;
 
-        // 4. Prev video
+        // 4. Watch History (观看历史: 本地 + 云端双 Tab)
+        let in_history = matches!(self.mode, ViewMode::HistoryGrid | ViewMode::HistoryPlayer);
+        let (r, resp) = dock_btn(ui, "dock_history", y, in_history, true, "观看历史");
+        ui_icons::draw_history(
+            ui.painter(),
+            r.center(),
+            18.5,
+            if in_history {
+                ui_icons::ACCENT
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 195)
+            },
+        );
+        if resp.clicked() {
+            self.open_history(None);
+        }
+        y += btn_size + gap;
+
+        // 5. Prev video
         let (r, resp) = dock_btn(ui, "dock_prev", y, false, false, "上一条 (↑ / K / 滚轮)");
         ui_icons::draw_chevron(
             ui.painter(),
@@ -5956,6 +6305,985 @@ impl PlayerApp {
             self.request_more_collection(kind, false);
         } else if want_relogin {
             self.login_modal.pending_after_login = Some(PendingLoginAction::Collection(kind));
+            self.open_login_modal();
+        }
+    }
+
+    /// Dual-tab Watch History grid: Local (persisted in APPDATA) & Cloud (read-only Douyin history).
+    fn draw_history_grid(&mut self, ui: &mut egui::Ui, area: Rect) {
+        let radius = if self.fullscreen {
+            CornerRadius::ZERO
+        } else {
+            CornerRadius::same(12)
+        };
+        let bg_painter = ui.painter().clone();
+        bg_painter.rect_filled(area, radius, Color32::from_rgb(0x0b, 0x0c, 0x10));
+        if !self.fullscreen {
+            bg_painter.rect_stroke(
+                area,
+                radius,
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        let inner_rect = area.shrink2(Vec2::new(8.0, 6.0));
+        let active_tab = self.history_tab;
+        let logged_in = self.me.is_some();
+        let local_count = self.watch_history.entries.len();
+        let cloud_count = self.cloud_history_list.items.len();
+
+        let mut switch_tab: Option<HistoryTab> = None;
+        let mut clicked_local_id: Option<String> = None;
+        let mut remove_local_id: Option<String> = None;
+        let mut clicked_cloud_idx: Option<usize> = None;
+        let mut want_clear_local = false;
+        let mut toggle_confirm_clear = false;
+        let mut want_cloud_refresh = false;
+        let mut want_cloud_more = false;
+        let mut want_login = false;
+
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner_rect));
+        egui::ScrollArea::vertical()
+            .id_salt(match active_tab {
+                HistoryTab::Local => "history_local_scroll",
+                HistoryTab::Cloud => "history_cloud_scroll",
+            })
+            .auto_shrink([false, false])
+            .show(&mut child, |ui| {
+                ui.add_space(16.0);
+
+                // --- Compact Header ---
+                ui.horizontal(|ui| {
+                    ui.add_space(20.0);
+                    let (ic_rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+                    ui.painter().circle_filled(
+                        ic_rect.center(),
+                        22.0,
+                        Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 36),
+                    );
+                    ui.painter().circle_stroke(
+                        ic_rect.center(),
+                        22.0,
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 90)),
+                    );
+                    ui_icons::draw_history(ui.painter(), ic_rect.center(), 22.0, ui_icons::ACCENT);
+
+                    ui.add_space(10.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.label(
+                            egui::RichText::new("观看历史")
+                                .font(FontId::proportional(17.0))
+                                .strong()
+                                .color(Color32::WHITE),
+                        );
+                        let sub = match active_tab {
+                            HistoryTab::Local => format!(
+                                "本地已记录 {local_count} 条 · 播放满 2 秒自动记入（上限 {} 条）",
+                                watch_history::MAX_WATCH_HISTORY
+                            ),
+                            HistoryTab::Cloud => {
+                                if logged_in {
+                                    format!(
+                                        "已加载 {cloud_count} 条 · 抖音云端只读同步（手机 / 网页端观看记录）"
+                                    )
+                                } else {
+                                    "登录账号后可只读查看抖音云端观看历史".to_owned()
+                                }
+                            }
+                        };
+                        ui.label(
+                            egui::RichText::new(sub)
+                                .font(FontId::proportional(12.0))
+                                .color(Color32::from_rgba_unmultiplied(255, 255, 255, 130)),
+                        );
+                    });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(20.0);
+                        match active_tab {
+                            HistoryTab::Local => {
+                                if local_count > 0 {
+                                    if self.history_confirm_clear {
+                                        if pill_button(ui, "取消") {
+                                            toggle_confirm_clear = true;
+                                        }
+                                        ui.add_space(6.0);
+                                        if pill_button(ui, "确认清空") {
+                                            want_clear_local = true;
+                                        }
+                                    } else if pill_button(ui, "清空记录") {
+                                        toggle_confirm_clear = true;
+                                    }
+                                }
+                            }
+                            HistoryTab::Cloud => {
+                                if logged_in && pill_button(ui, "刷新") {
+                                    want_cloud_refresh = true;
+                                }
+                            }
+                        }
+                    });
+                });
+
+                ui.add_space(14.0);
+
+                // --- Tab Bar: 本地记录 | 抖音云端 ---
+                let (tab_bar_rect, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), 36.0),
+                    Sense::hover(),
+                );
+                let mut tx = tab_bar_rect.left() + 22.0;
+                for (tab, label) in [
+                    (
+                        HistoryTab::Local,
+                        if local_count > 0 {
+                            format!("本地记录 {local_count}")
+                        } else {
+                            "本地记录".to_owned()
+                        },
+                    ),
+                    (
+                        HistoryTab::Cloud,
+                        if logged_in && cloud_count > 0 {
+                            format!("抖音云端 {cloud_count}")
+                        } else {
+                            "抖音云端".to_owned()
+                        },
+                    ),
+                ] {
+                    let active = tab == active_tab;
+                    let col = if active {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 135)
+                    };
+                    let g = ui
+                        .painter()
+                        .layout_no_wrap(label, FontId::proportional(14.5), col);
+                    let tab_rect = Rect::from_min_size(
+                        Pos2::new(tx - 6.0, tab_bar_rect.top()),
+                        Vec2::new(g.size().x + 12.0, 32.0),
+                    );
+                    let resp = ui.interact(
+                        tab_rect,
+                        ui.make_persistent_id(match tab {
+                            HistoryTab::Local => "history_tab_local",
+                            HistoryTab::Cloud => "history_tab_cloud",
+                        }),
+                        Sense::click(),
+                    );
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    ui.painter()
+                        .galley(Pos2::new(tx, tab_bar_rect.top() + 5.0), g, col);
+                    if active {
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(
+                                Pos2::new(
+                                    tab_rect.center().x - 12.0,
+                                    tab_bar_rect.bottom() - 4.0,
+                                ),
+                                Vec2::new(24.0, 2.5),
+                            ),
+                            CornerRadius::same(2),
+                            ui_icons::ACCENT,
+                        );
+                    }
+                    if resp.clicked() && !active {
+                        switch_tab = Some(tab);
+                    }
+                    tx = tab_rect.right() + 18.0;
+                }
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(tab_bar_rect.left() + 18.0, tab_bar_rect.bottom()),
+                        Pos2::new(tab_bar_rect.right() - 18.0, tab_bar_rect.bottom()),
+                    ],
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
+                );
+
+                ui.add_space(14.0);
+
+                match active_tab {
+                    HistoryTab::Local => {
+                        if local_count == 0 {
+                            ui.add_space(56.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    egui::RichText::new("暂无本地观看记录")
+                                        .font(FontId::proportional(14.5))
+                                        .color(Color32::from_rgba_unmultiplied(255, 255, 255, 165)),
+                                );
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new("播放视频或图集满 2 秒后会自动保存在本地")
+                                        .font(FontId::proportional(12.5))
+                                        .color(Color32::from_rgba_unmultiplied(255, 255, 255, 110)),
+                                );
+                            });
+                            return;
+                        }
+
+                        let avail_w = (ui.available_width() - 40.0).max(240.0);
+                        let gap = 14.0;
+                        let cols = ((avail_w + gap) / 230.0).floor().clamp(2.0, 5.0) as usize;
+                        let card_w = (avail_w - gap * (cols as f32 - 1.0)) / cols as f32;
+                        let thumb_h = (card_w * 0.72).clamp(130.0, 190.0);
+                        let card_h = thumb_h + 76.0;
+                        let prefetch_clip = ui.clip_rect().expand(card_h + 80.0);
+                        let opening_id = self.history_opening_id.clone();
+
+                        for row_start in (0..local_count).step_by(cols) {
+                            let row_top = ui.cursor().top();
+                            if row_top + card_h < prefetch_clip.top()
+                                || row_top > prefetch_clip.bottom()
+                            {
+                                ui.allocate_space(Vec2::new(avail_w + 20.0, card_h));
+                                ui.add_space(gap);
+                                continue;
+                            }
+                            ui.horizontal(|ui| {
+                                ui.add_space(20.0);
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for col in 0..cols {
+                                    let idx = row_start + col;
+                                    if idx >= local_count {
+                                        break;
+                                    }
+                                    let entry = &self.watch_history.entries[idx];
+                                    let entry_id = entry.aweme_id.clone();
+                                    let cover_url = entry.cover.clone();
+                                    let desc = entry.desc.clone();
+                                    let author = entry.author.clone();
+                                    let watched_at = entry.watched_at;
+                                    let duration_ms = entry.duration_ms;
+                                    let likes = entry.likes;
+                                    let comments = entry.comments;
+                                    let album_count = entry.album_count;
+                                    let album_live = entry.album_live;
+                                    let is_opening = opening_id.as_deref() == Some(entry_id.as_str());
+
+                                    let (card_rect, resp) = ui.allocate_exact_size(
+                                        Vec2::new(card_w, card_h),
+                                        Sense::click(),
+                                    );
+                                    let del_rect = Rect::from_min_size(
+                                        Pos2::new(card_rect.left() + 7.0, card_rect.top() + 7.0),
+                                        Vec2::splat(22.0),
+                                    );
+                                    let del_resp = ui
+                                        .interact(
+                                            del_rect,
+                                            ui.make_persistent_id(("hist_del", &entry_id)),
+                                            Sense::click(),
+                                        )
+                                        .on_hover_text("删除此条记录");
+                                    let hovered = resp.hovered() || del_resp.hovered();
+                                    if hovered {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+
+                                    let p = ui.painter();
+                                    p.rect_filled(
+                                        card_rect,
+                                        CornerRadius::same(10),
+                                        Color32::from_rgb(0x15, 0x16, 0x1c),
+                                    );
+
+                                    let thumb_rect = Rect::from_min_max(
+                                        card_rect.min,
+                                        Pos2::new(card_rect.right(), card_rect.top() + thumb_h),
+                                    );
+                                    let thumb_rad = CornerRadius {
+                                        nw: 10,
+                                        ne: 10,
+                                        sw: 0,
+                                        se: 0,
+                                    };
+                                    let has_cover = if let Some(tex) = self.images.get(&cover_url, 360)
+                                    {
+                                        image_cache::paint_cover_image(
+                                            p,
+                                            thumb_rect,
+                                            thumb_rad,
+                                            tex,
+                                            Color32::WHITE,
+                                        );
+                                        true
+                                    } else {
+                                        let accent_tint =
+                                            author_color(&entry_id).linear_multiply(0.28);
+                                        ui_icons::vertical_gradient(
+                                            p,
+                                            thumb_rect,
+                                            accent_tint,
+                                            Color32::from_rgb(0x12, 0x13, 0x19),
+                                        );
+                                        false
+                                    };
+
+                                    ui_icons::vertical_gradient(
+                                        p,
+                                        Rect::from_min_max(
+                                            thumb_rect.min,
+                                            Pos2::new(thumb_rect.right(), thumb_rect.top() + 36.0),
+                                        ),
+                                        Color32::from_black_alpha(120),
+                                        Color32::TRANSPARENT,
+                                    );
+                                    ui_icons::vertical_gradient(
+                                        p,
+                                        Rect::from_min_max(
+                                            Pos2::new(thumb_rect.left(), thumb_rect.bottom() - 42.0),
+                                            thumb_rect.max,
+                                        ),
+                                        Color32::TRANSPARENT,
+                                        Color32::from_black_alpha(165),
+                                    );
+
+                                    if is_opening {
+                                        p.rect_filled(
+                                            thumb_rect,
+                                            thumb_rad,
+                                            Color32::from_black_alpha(135),
+                                        );
+                                        p.text(
+                                            thumb_rect.center(),
+                                            Align2::CENTER_CENTER,
+                                            "载入中…",
+                                            FontId::proportional(13.0),
+                                            Color32::WHITE,
+                                        );
+                                    } else if hovered || !has_cover {
+                                        let play_c = thumb_rect.center();
+                                        p.circle_filled(
+                                            play_c,
+                                            if hovered { 21.0 } else { 17.0 },
+                                            Color32::from_black_alpha(if hovered { 155 } else { 95 }),
+                                        );
+                                        p.circle_stroke(
+                                            play_c,
+                                            if hovered { 21.0 } else { 17.0 },
+                                            Stroke::new(
+                                                1.2,
+                                                Color32::from_rgba_unmultiplied(
+                                                    255,
+                                                    255,
+                                                    255,
+                                                    if hovered { 175 } else { 55 },
+                                                ),
+                                            ),
+                                        );
+                                        ui_icons::draw_play(
+                                            p,
+                                            play_c + Vec2::new(1.5, 0.0),
+                                            if hovered { 16.0 } else { 13.0 },
+                                            Color32::WHITE,
+                                        );
+                                    }
+
+                                    if hovered {
+                                        p.circle_filled(
+                                            del_rect.center(),
+                                            11.0,
+                                            if del_resp.hovered() {
+                                                ui_icons::ACCENT
+                                            } else {
+                                                Color32::from_black_alpha(165)
+                                            },
+                                        );
+                                        ui_icons::draw_close(
+                                            p,
+                                            del_rect.center(),
+                                            10.0,
+                                            Color32::WHITE,
+                                        );
+                                    } else {
+                                        shadow_text(
+                                            p,
+                                            Pos2::new(thumb_rect.left() + 9.0, thumb_rect.top() + 8.0),
+                                            &format!("#{}", idx + 1),
+                                            FontId::proportional(11.0),
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 220),
+                                        );
+                                    }
+
+                                    if let Some(d) = format_date(watched_at) {
+                                        p.text(
+                                            Pos2::new(thumb_rect.right() - 9.0, thumb_rect.top() + 9.0),
+                                            Align2::RIGHT_TOP,
+                                            &d,
+                                            FontId::proportional(11.0),
+                                            Color32::from_black_alpha(150),
+                                        );
+                                        p.text(
+                                            Pos2::new(thumb_rect.right() - 9.0, thumb_rect.top() + 8.0),
+                                            Align2::RIGHT_TOP,
+                                            d,
+                                            FontId::proportional(11.0),
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 225),
+                                        );
+                                    }
+
+                                    if album_count > 0 {
+                                        let badge_r = Rect::from_min_size(
+                                            Pos2::new(thumb_rect.right() - 54.0, thumb_rect.bottom() - 24.0),
+                                            Vec2::new(46.0, 17.0),
+                                        );
+                                        p.rect_filled(
+                                            badge_r,
+                                            CornerRadius::same(5),
+                                            Color32::from_black_alpha(165),
+                                        );
+                                        p.text(
+                                            badge_r.center(),
+                                            Align2::CENTER_CENTER,
+                                            format!(
+                                                "{} {album_count}",
+                                                if album_live { "实况" } else { "图集" }
+                                            ),
+                                            FontId::proportional(10.0),
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 235),
+                                        );
+                                    } else if duration_ms > 0 {
+                                        let dur_txt = format_clock(duration_ms as f64 / 1000.0);
+                                        p.text(
+                                            Pos2::new(thumb_rect.right() - 9.0, thumb_rect.bottom() - 7.0),
+                                            Align2::RIGHT_BOTTOM,
+                                            &dur_txt,
+                                            FontId::proportional(11.0),
+                                            Color32::from_black_alpha(160),
+                                        );
+                                        p.text(
+                                            Pos2::new(thumb_rect.right() - 9.0, thumb_rect.bottom() - 8.0),
+                                            Align2::RIGHT_BOTTOM,
+                                            dur_txt,
+                                            FontId::proportional(11.0),
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 230),
+                                        );
+                                    }
+
+                                    let stats_txt = format!(
+                                        "赞 {}  ·  评 {}",
+                                        short_count(likes),
+                                        short_count(comments)
+                                    );
+                                    p.text(
+                                        Pos2::new(thumb_rect.left() + 9.0, thumb_rect.bottom() - 7.0),
+                                        Align2::LEFT_BOTTOM,
+                                        &stats_txt,
+                                        FontId::proportional(11.5),
+                                        Color32::from_black_alpha(160),
+                                    );
+                                    p.text(
+                                        Pos2::new(thumb_rect.left() + 9.0, thumb_rect.bottom() - 8.0),
+                                        Align2::LEFT_BOTTOM,
+                                        stats_txt,
+                                        FontId::proportional(11.5),
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 235),
+                                    );
+
+                                    let title_text = if desc.trim().is_empty() {
+                                        "（无标题视频）".to_owned()
+                                    } else {
+                                        desc.replace(['\r', '\n'], " ")
+                                    };
+                                    let mut job = egui::text::LayoutJob::single_section(
+                                        title_text,
+                                        egui::TextFormat::simple(
+                                            FontId::proportional(12.5),
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 232),
+                                        ),
+                                    );
+                                    job.wrap = egui::text::TextWrapping {
+                                        max_width: (card_w - 20.0).max(60.0),
+                                        max_rows: 2,
+                                        break_anywhere: true,
+                                        overflow_character: Some('…'),
+                                    };
+                                    let galley = p.layout_job(job);
+                                    p.galley(
+                                        Pos2::new(card_rect.left() + 10.0, thumb_rect.bottom() + 8.0),
+                                        galley,
+                                        Color32::WHITE,
+                                    );
+
+                                    let author_label = if author.is_empty() {
+                                        "@抖音作者".to_owned()
+                                    } else {
+                                        format!("@{author}")
+                                    };
+                                    let mut ajob = egui::text::LayoutJob::single_section(
+                                        author_label,
+                                        egui::TextFormat::simple(
+                                            FontId::proportional(11.0),
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 125),
+                                        ),
+                                    );
+                                    ajob.wrap = egui::text::TextWrapping {
+                                        max_width: (card_w - 20.0).max(60.0),
+                                        max_rows: 1,
+                                        break_anywhere: true,
+                                        overflow_character: Some('…'),
+                                    };
+                                    let ag = p.layout_job(ajob);
+                                    p.galley(
+                                        Pos2::new(card_rect.left() + 10.0, card_rect.bottom() - 20.0),
+                                        ag,
+                                        Color32::WHITE,
+                                    );
+
+                                    p.rect_stroke(
+                                        card_rect,
+                                        CornerRadius::same(10),
+                                        Stroke::new(
+                                            1.0,
+                                            if hovered {
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 110)
+                                            } else {
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 20)
+                                            },
+                                        ),
+                                        egui::StrokeKind::Inside,
+                                    );
+
+                                    if del_resp.clicked() {
+                                        remove_local_id = Some(entry_id);
+                                    } else if resp.clicked() {
+                                        clicked_local_id = Some(entry_id);
+                                    }
+                                }
+                            });
+                            ui.add_space(gap);
+                        }
+
+                        ui.add_space(6.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("— 共 {local_count} 条本地观看记录 —"))
+                                    .font(FontId::proportional(12.0))
+                                    .color(Color32::from_rgba_unmultiplied(255, 255, 255, 100)),
+                            );
+                        });
+                        ui.add_space(24.0);
+                    }
+                    HistoryTab::Cloud => {
+                        if !logged_in {
+                            ui.add_space(56.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    egui::RichText::new("登录后可只读查看抖音云端观看历史")
+                                        .font(FontId::proportional(14.5))
+                                        .color(Color32::from_rgba_unmultiplied(255, 255, 255, 175)),
+                                );
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "仅读取手机 / 网页端已同步的观看历史，不会发送任何写请求",
+                                    )
+                                    .font(FontId::proportional(12.0))
+                                    .color(Color32::from_rgba_unmultiplied(255, 255, 255, 110)),
+                                );
+                                ui.add_space(14.0);
+                                if pill_button(ui, "登录账号") {
+                                    want_login = true;
+                                }
+                            });
+                            return;
+                        }
+
+                        let loading = self.cloud_history_list.loading;
+                        let err_opt = self.cloud_history_list.error.clone();
+                        let has_more = self.cloud_history_list.has_more;
+
+                        if cloud_count == 0 {
+                            ui.add_space(56.0);
+                            ui.vertical_centered(|ui| {
+                                if loading {
+                                    ui.label(
+                                        egui::RichText::new("正在加载抖音云端观看历史…")
+                                            .font(FontId::proportional(13.5))
+                                            .color(Color32::from_rgba_unmultiplied(
+                                                255, 255, 255, 135,
+                                            )),
+                                    );
+                                } else if let Some(err) = err_opt {
+                                    ui.label(
+                                        egui::RichText::new(err)
+                                            .font(FontId::proportional(13.0))
+                                            .color(Color32::from_rgba_unmultiplied(
+                                                255, 150, 155, 225,
+                                            )),
+                                    );
+                                    ui.add_space(10.0);
+                                    ui.horizontal(|ui| {
+                                        ui.add_space((ui.available_width() - 220.0).max(0.0) * 0.5);
+                                        if pill_button(ui, "重试") {
+                                            want_cloud_refresh = true;
+                                        }
+                                        ui.add_space(8.0);
+                                        if pill_button(ui, "更新 Cookie") {
+                                            want_login = true;
+                                        }
+                                    });
+                                } else {
+                                    ui.label(
+                                        egui::RichText::new("抖音云端观看历史为空")
+                                            .font(FontId::proportional(13.5))
+                                            .color(Color32::from_rgba_unmultiplied(
+                                                255, 255, 255, 120,
+                                            )),
+                                    );
+                                }
+                            });
+                            return;
+                        }
+
+                        let avail_w = (ui.available_width() - 40.0).max(240.0);
+                        let gap = 14.0;
+                        let cols = ((avail_w + gap) / 230.0).floor().clamp(2.0, 5.0) as usize;
+                        let card_w = (avail_w - gap * (cols as f32 - 1.0)) / cols as f32;
+                        let thumb_h = (card_w * 0.72).clamp(130.0, 190.0);
+                        let card_h = thumb_h + 76.0;
+                        let prefetch_clip = ui.clip_rect().expand(card_h + 80.0);
+
+                        for row_start in (0..cloud_count).step_by(cols) {
+                            let row_top = ui.cursor().top();
+                            if row_top + card_h < prefetch_clip.top()
+                                || row_top > prefetch_clip.bottom()
+                            {
+                                ui.allocate_space(Vec2::new(avail_w + 20.0, card_h));
+                                ui.add_space(gap);
+                                continue;
+                            }
+                            ui.horizontal(|ui| {
+                                ui.add_space(20.0);
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for col in 0..cols {
+                                    let idx = row_start + col;
+                                    if idx >= cloud_count {
+                                        break;
+                                    }
+                                    let post = &self.cloud_history_list.items[idx];
+                                    let cover_url = post.cover.clone();
+                                    let post_id = post.id.clone();
+                                    let post_desc = post.desc.clone();
+                                    let post_author = post.author.clone();
+                                    let post_created = post.created;
+                                    let post_likes = post.likes;
+                                    let post_comments = post.comments;
+                                    let post_album_len =
+                                        post.album.as_ref().map(|a| a.photos.len()).unwrap_or(0);
+                                    let post_album_live = post
+                                        .album
+                                        .as_ref()
+                                        .is_some_and(douyin::PhotoAlbum::has_live_photo);
+
+                                    let (card_rect, resp) = ui.allocate_exact_size(
+                                        Vec2::new(card_w, card_h),
+                                        Sense::click(),
+                                    );
+                                    let hovered = resp.hovered();
+                                    if hovered {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+
+                                    let p = ui.painter();
+                                    p.rect_filled(
+                                        card_rect,
+                                        CornerRadius::same(10),
+                                        Color32::from_rgb(0x15, 0x16, 0x1c),
+                                    );
+
+                                    let thumb_rect = Rect::from_min_max(
+                                        card_rect.min,
+                                        Pos2::new(card_rect.right(), card_rect.top() + thumb_h),
+                                    );
+                                    let thumb_rad = CornerRadius {
+                                        nw: 10,
+                                        ne: 10,
+                                        sw: 0,
+                                        se: 0,
+                                    };
+                                    let has_cover = if let Some(tex) = self.images.get(&cover_url, 360)
+                                    {
+                                        image_cache::paint_cover_image(
+                                            p,
+                                            thumb_rect,
+                                            thumb_rad,
+                                            tex,
+                                            Color32::WHITE,
+                                        );
+                                        true
+                                    } else {
+                                        let accent_tint =
+                                            author_color(&post_id).linear_multiply(0.28);
+                                        ui_icons::vertical_gradient(
+                                            p,
+                                            thumb_rect,
+                                            accent_tint,
+                                            Color32::from_rgb(0x12, 0x13, 0x19),
+                                        );
+                                        false
+                                    };
+
+                                    ui_icons::vertical_gradient(
+                                        p,
+                                        Rect::from_min_max(
+                                            thumb_rect.min,
+                                            Pos2::new(thumb_rect.right(), thumb_rect.top() + 36.0),
+                                        ),
+                                        Color32::from_black_alpha(120),
+                                        Color32::TRANSPARENT,
+                                    );
+                                    ui_icons::vertical_gradient(
+                                        p,
+                                        Rect::from_min_max(
+                                            Pos2::new(thumb_rect.left(), thumb_rect.bottom() - 42.0),
+                                            thumb_rect.max,
+                                        ),
+                                        Color32::TRANSPARENT,
+                                        Color32::from_black_alpha(165),
+                                    );
+
+                                    if hovered || !has_cover {
+                                        let play_c = thumb_rect.center();
+                                        p.circle_filled(
+                                            play_c,
+                                            if hovered { 21.0 } else { 17.0 },
+                                            Color32::from_black_alpha(if hovered { 155 } else { 95 }),
+                                        );
+                                        p.circle_stroke(
+                                            play_c,
+                                            if hovered { 21.0 } else { 17.0 },
+                                            Stroke::new(
+                                                1.2,
+                                                Color32::from_rgba_unmultiplied(
+                                                    255,
+                                                    255,
+                                                    255,
+                                                    if hovered { 175 } else { 55 },
+                                                ),
+                                            ),
+                                        );
+                                        ui_icons::draw_play(
+                                            p,
+                                            play_c + Vec2::new(1.5, 0.0),
+                                            if hovered { 16.0 } else { 13.0 },
+                                            Color32::WHITE,
+                                        );
+                                    }
+
+                                    shadow_text(
+                                        p,
+                                        Pos2::new(thumb_rect.left() + 9.0, thumb_rect.top() + 8.0),
+                                        &format!("#{}", idx + 1),
+                                        FontId::proportional(11.0),
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 220),
+                                    );
+                                    if post_album_len > 0 {
+                                        let badge_r = Rect::from_min_size(
+                                            Pos2::new(thumb_rect.right() - 54.0, thumb_rect.bottom() - 24.0),
+                                            Vec2::new(46.0, 17.0),
+                                        );
+                                        p.rect_filled(
+                                            badge_r,
+                                            CornerRadius::same(5),
+                                            Color32::from_black_alpha(165),
+                                        );
+                                        p.text(
+                                            badge_r.center(),
+                                            Align2::CENTER_CENTER,
+                                            format!(
+                                                "{} {post_album_len}",
+                                                if post_album_live { "实况" } else { "图集" }
+                                            ),
+                                            FontId::proportional(10.0),
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 235),
+                                        );
+                                    }
+                                    if let Some(d) = format_date(post_created) {
+                                        p.text(
+                                            Pos2::new(thumb_rect.right() - 9.0, thumb_rect.top() + 9.0),
+                                            Align2::RIGHT_TOP,
+                                            &d,
+                                            FontId::proportional(11.0),
+                                            Color32::from_black_alpha(150),
+                                        );
+                                        p.text(
+                                            Pos2::new(thumb_rect.right() - 9.0, thumb_rect.top() + 8.0),
+                                            Align2::RIGHT_TOP,
+                                            d,
+                                            FontId::proportional(11.0),
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 225),
+                                        );
+                                    }
+
+                                    let stats_txt = format!(
+                                        "赞 {}  ·  评 {}",
+                                        short_count(post_likes),
+                                        short_count(post_comments)
+                                    );
+                                    p.text(
+                                        Pos2::new(thumb_rect.left() + 9.0, thumb_rect.bottom() - 7.0),
+                                        Align2::LEFT_BOTTOM,
+                                        &stats_txt,
+                                        FontId::proportional(11.5),
+                                        Color32::from_black_alpha(160),
+                                    );
+                                    p.text(
+                                        Pos2::new(thumb_rect.left() + 9.0, thumb_rect.bottom() - 8.0),
+                                        Align2::LEFT_BOTTOM,
+                                        stats_txt,
+                                        FontId::proportional(11.5),
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 235),
+                                    );
+
+                                    let title_text = if post_desc.trim().is_empty() {
+                                        "（无标题视频）".to_owned()
+                                    } else {
+                                        post_desc.replace(['\r', '\n'], " ")
+                                    };
+                                    let mut job = egui::text::LayoutJob::single_section(
+                                        title_text,
+                                        egui::TextFormat::simple(
+                                            FontId::proportional(12.5),
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 232),
+                                        ),
+                                    );
+                                    job.wrap = egui::text::TextWrapping {
+                                        max_width: (card_w - 20.0).max(60.0),
+                                        max_rows: 2,
+                                        break_anywhere: true,
+                                        overflow_character: Some('…'),
+                                    };
+                                    let galley = p.layout_job(job);
+                                    p.galley(
+                                        Pos2::new(card_rect.left() + 10.0, thumb_rect.bottom() + 8.0),
+                                        galley,
+                                        Color32::WHITE,
+                                    );
+
+                                    let author_label = if post_author.is_empty() {
+                                        "@抖音作者".to_owned()
+                                    } else {
+                                        format!("@{post_author}")
+                                    };
+                                    let mut ajob = egui::text::LayoutJob::single_section(
+                                        author_label,
+                                        egui::TextFormat::simple(
+                                            FontId::proportional(11.0),
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 125),
+                                        ),
+                                    );
+                                    ajob.wrap = egui::text::TextWrapping {
+                                        max_width: (card_w - 20.0).max(60.0),
+                                        max_rows: 1,
+                                        break_anywhere: true,
+                                        overflow_character: Some('…'),
+                                    };
+                                    let ag = p.layout_job(ajob);
+                                    p.galley(
+                                        Pos2::new(card_rect.left() + 10.0, card_rect.bottom() - 20.0),
+                                        ag,
+                                        Color32::WHITE,
+                                    );
+
+                                    p.rect_stroke(
+                                        card_rect,
+                                        CornerRadius::same(10),
+                                        Stroke::new(
+                                            1.0,
+                                            if hovered {
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 110)
+                                            } else {
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 20)
+                                            },
+                                        ),
+                                        egui::StrokeKind::Inside,
+                                    );
+
+                                    if resp.clicked() {
+                                        clicked_cloud_idx = Some(idx);
+                                    }
+                                }
+                            });
+                            ui.add_space(gap);
+                        }
+
+                        ui.add_space(6.0);
+                        ui.vertical_centered(|ui| {
+                            if loading {
+                                ui.label(
+                                    egui::RichText::new("正在加载更多…")
+                                        .font(FontId::proportional(12.5))
+                                        .color(Color32::from_rgba_unmultiplied(255, 255, 255, 130)),
+                                );
+                            } else if let Some(err) = err_opt {
+                                ui.label(
+                                    egui::RichText::new(err)
+                                        .font(FontId::proportional(12.0))
+                                        .color(Color32::from_rgba_unmultiplied(255, 150, 155, 210)),
+                                );
+                                ui.add_space(6.0);
+                                if pill_button(ui, "重试") {
+                                    want_cloud_more = true;
+                                }
+                            } else if has_more {
+                                if pill_button(ui, "加载更多") {
+                                    want_cloud_more = true;
+                                }
+                            } else {
+                                ui.label(
+                                    egui::RichText::new("— 已显示全部云端观看历史 —")
+                                        .font(FontId::proportional(12.0))
+                                        .color(Color32::from_rgba_unmultiplied(255, 255, 255, 100)),
+                                );
+                            }
+                        });
+                        ui.add_space(24.0);
+                    }
+                }
+            });
+
+        if let Some(tab) = switch_tab {
+            self.history_confirm_clear = false;
+            self.history_tab = tab;
+            if tab == HistoryTab::Cloud
+                && self.me.is_some()
+                && !self.cloud_history_list.loaded_once
+                && !self.cloud_history_list.loading
+            {
+                self.request_more_cloud_history(true);
+            }
+        } else if let Some(id) = remove_local_id {
+            self.history_confirm_clear = false;
+            if self.watch_history.remove(&id) {
+                self.watch_history_writer.schedule(&self.watch_history);
+                self.show_toast("已删除该条观看记录");
+            }
+        } else if let Some(id) = clicked_local_id {
+            self.history_confirm_clear = false;
+            self.open_local_history_entry(id);
+        } else if let Some(idx) = clicked_cloud_idx {
+            self.play_cloud_history_index(idx, 0.0);
+        } else if want_clear_local {
+            self.history_confirm_clear = false;
+            if self.watch_history.clear() {
+                self.watch_history_writer.schedule(&self.watch_history);
+                self.show_toast("已清空本地观看记录");
+            }
+        } else if toggle_confirm_clear {
+            self.history_confirm_clear = !self.history_confirm_clear;
+        } else if want_cloud_refresh {
+            self.request_more_cloud_history(true);
+        } else if want_cloud_more {
+            self.request_more_cloud_history(false);
+        } else if want_login {
+            self.login_modal.pending_after_login = Some(PendingLoginAction::CloudHistory);
             self.open_login_modal();
         }
     }
@@ -11558,6 +12886,7 @@ impl eframe::App for PlayerApp {
 
         let status = self.player.status();
         self.sync_prewarm_policy(&ctx, status);
+        self.maybe_record_watch_history(status);
 
         if !self.mode.is_grid()
             && !self.current().is_some_and(douyin::FeedItem::is_album)
@@ -11706,10 +13035,24 @@ impl eframe::App for PlayerApp {
                 }
                 self.draw_collection_grid(ui, stage_rect, kind);
             }
+            ViewMode::HistoryGrid => {
+                if self.player.needs_gl_maintenance() {
+                    if let Some(cb) = self.player.paint_callback(stage_rect) {
+                        ui.painter().add(cb);
+                    }
+                }
+                if self.slide.is_none() && self.standby.needs_gl_maintenance() {
+                    if let Some(cb) = self.standby.paint_callback(stage_rect) {
+                        ui.painter().add(cb);
+                    }
+                }
+                self.draw_history_grid(ui, stage_rect);
+            }
             ViewMode::Feed
             | ViewMode::Following
             | ViewMode::AuthorPlayer
             | ViewMode::CollectionPlayer(_)
+            | ViewMode::HistoryPlayer
             | ViewMode::MixPlayer
             | ViewMode::DirectPlayer => {
                 let ppp = ctx.pixels_per_point();
@@ -11774,6 +13117,7 @@ impl eframe::App for PlayerApp {
             session.cancel_and_join();
         }
         self.settings_writer.flush();
+        self.watch_history_writer.flush();
         self.player.destroy_gl(gl);
         self.standby.destroy_gl(gl);
         if let Some(audio) = &self.album_audio {

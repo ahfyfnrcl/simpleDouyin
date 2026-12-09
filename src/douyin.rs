@@ -860,6 +860,7 @@ impl Client {
             "/aweme/v1/web/aweme/post/"
                 | "/aweme/v1/web/aweme/favorite/"
                 | "/aweme/v1/web/aweme/listcollection/"
+                | "/aweme/v1/web/history/read/"
         ) {
             req = req.header("uifid", "1").header("x-tt-argus", "1");
         }
@@ -1074,6 +1075,16 @@ impl Client {
             max_cursor: parsed.max_cursor,
             has_more,
         })
+    }
+
+    /// Logged-in user's read-only cloud watch history (`GET /aweme/v1/web/history/read/`).
+    pub fn watch_history(&self, max_cursor: i64) -> Result<AuthorPostsPage, String> {
+        if !self.is_logged_in() {
+            return Err("查看「抖音云端历史」需要先登录账号".into());
+        }
+        let extra = format!("max_cursor={max_cursor}&count=20");
+        let text = self.get_signed("/aweme/v1/web/history/read/", &extra, "watch_history")?;
+        parse_watch_history_json(&text, max_cursor)
     }
 
     /// Videos in a Douyin Mix / 合集 (`/aweme/v1/web/mix/aweme/`).
@@ -2438,6 +2449,29 @@ fn urlencode_component(s: &str) -> String {
     out
 }
 
+fn parse_watch_history_json(text: &str, max_cursor: i64) -> Result<AuthorPostsPage, String> {
+    let parsed: AuthorPostsResponse = serde_json::from_str(text)
+        .map_err(|e| format!("watch_history json: {e}: {}", truncate(text, 200)))?;
+    if parsed.status_code != 0 {
+        return Err(format!(
+            "云端观看历史加载失败（status_code={}）",
+            parsed.status_code
+        ));
+    }
+    let items = parsed
+        .aweme_list
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|a| a.into_item())
+        .collect();
+    let has_more = parsed.has_more != 0 && parsed.max_cursor != max_cursor;
+    Ok(AuthorPostsPage {
+        items,
+        max_cursor: parsed.max_cursor,
+        has_more,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2841,5 +2875,41 @@ mod tests {
     fn client_new_defers_guest_ttwid_registration() {
         let client = Client::new().expect("offline client construction");
         assert!(client.guest_cookie.get().is_none());
+    }
+
+    #[test]
+    fn parse_watch_history_page() {
+        let raw = r#"{
+            "status_code": 0,
+            "has_more": 1,
+            "max_cursor": 1733700000,
+            "aweme_list": [
+                {
+                    "aweme_id": "71001",
+                    "aweme_type": 0,
+                    "desc": "云端历史视频",
+                    "create_time": 1733600000,
+                    "author": {"nickname": "作者A", "sec_uid": "MS4wLjAB_A"},
+                    "video": {
+                        "duration": 15000,
+                        "play_addr": {"url_list": ["https://www.douyin.com/aweme/v1/play/?video_id=71001"]}
+                    }
+                },
+                {
+                    "aweme_id": "71002",
+                    "aweme_type": 101,
+                    "desc": "直播占位应过滤"
+                }
+            ]
+        }"#;
+        let page = parse_watch_history_json(raw, 0).expect("parse history");
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].id, "71001");
+        assert_eq!(page.max_cursor, 1733700000);
+        assert!(page.has_more);
+
+        // Unchanged cursor stops pagination.
+        let same_cursor = parse_watch_history_json(raw, 1733700000).expect("parse history");
+        assert!(!same_cursor.has_more);
     }
 }

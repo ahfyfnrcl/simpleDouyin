@@ -22,7 +22,7 @@
   - 官方行内小表情表 `/aweme/v1/web/emoji/list`
   - 弹幕窗口 `/aweme/v1/web/danmaku/get_v2/`（32 秒分段）
   - UP 主资料与作品 `/aweme/v1/web/user/profile/other/`、`/aweme/v1/web/aweme/post/`
-  - 个人资料、我的喜欢、我的收藏（Cookie 登录态）：`profile/self/`、`aweme/favorite/`、`POST aweme/listcollection/`
+  - 个人资料、我的喜欢、我的收藏、云端观看历史（Cookie 登录态只读）：`profile/self/`、`aweme/favorite/`、`POST aweme/listcollection/`、`GET /aweme/v1/web/history/read/`
   - 链接直达与用户查找：`v.douyin.com` 短链无页面重定向解析、单条视频详情 `/aweme/v1/web/aweme/detail/`、用户搜索 `/aweme/v1/web/discover/search/`（`search_channel=aweme_user_web`）
   - 合集 `/aweme/v1/web/mix/aweme/`
   - 清晰度提取（`4K / 2K / 1080P / 720P / 540P / 智能`，跳过无音频的 `dash` 与 `adapt*`）与 `video.meta` EBU R128 响度元数据（LUFS / Peak）解析
@@ -34,6 +34,7 @@
 - `src/playback_diagnostics.rs`：F8 / 右键清晰度打开实时播放诊断（主/预热播放器、实际硬解/copy-back、编码、分辨率、帧率、丢帧、OpenGL 渲染器）；mpv 属性播放时每 500ms、暂停/预热时每 2s 采样；约 5s/30s 丢帧增量在加载/跳转/暂停等操作或计数回退时重新采样，近期警告/错误只驻留内存并过滤地址/凭据；load_seq 隔离旧状态。不要将 OpenGL 渲染等同于硬解，也不要将非 `*-copy` 后端视为已验证全链路零拷贝。
 - `src/playback_idle.rs`：最小化/网格立即、暂停超过 60s 后停止下一条预热，恢复自动重建；切屏动画使用旧播放器纹理时延后 stop。最小化不自动暂停当前音频，失焦不作为停预热依据。mpv 工作线程用命令通道 recv_timeout 替代 sleep（播放约16ms，暂停/预热100ms，空闲250ms），命令即时唤醒，不要绕过帧屏障。
 - `src/settings_store.rs`：设置加载与后台保存（400ms 防抖、同目录临时文件原子替换、失败保留快照重试、退出 flush）。设置变更统一走 `SettingsWriter::schedule`，不要在 UI 线程直接写盘。
+- `src/watch_history.rs`：本地观看历史模型与后台防抖原子持久化（`%APPDATA%\simpleDouyin\watch_history.json`，上限 300 条，去重置顶，播放满 2 秒自动记入，点击时通过 `video_detail` 拉取最新流地址，退出 flush）。
 - `src/feed_history.rs`：推荐流上限 300 条，超限时保留当前条及最多 100 条前序历史，同步修正索引和去重集合；`feed_offset` 保持显示条数连续。
 - `src/download.rs`：固定 2 个工作线程、32 项等待队列的后台流式无水印视频下载器（通过 Win32 `SHGetKnownFolderPath(FOLDERID_Downloads)` 定位系统「下载」文件夹、`.mp4.part` 原子落盘、自动清洗文件名与防重名、右键资源管理器定位文件）。
 - `src/image_cache.rs`：2 线程异步图片下载与解码缓存（容量上限 192 条 / 56MB，提供 `paint_cover_image` 裁剪填充与 `paint_contain_image` 等比完整展示；解码线程具备 `catch_unwind` 隔离，失败项 30s 后允许重试，待下载队列 LIFO 并在满 64 项时淘汰最旧项，LRU 查找 O(1)，淘汰全表扫描 192 项）。
@@ -78,6 +79,7 @@ cargo build -j 2
 运行时数据统一保存在 `%APPDATA%\simpleDouyin\`（首次启动时若不存在则自动兼容迁移旧 `%APPDATA%\douyin-egui\` 中的 `session.json` 与 `settings.json`）：
 - `session.json`：已导入的登录 Cookie（启动自动恢复登录态）
 - `settings.json`：音量均衡开关、清晰度偏好 `quality_pref`（重启恢复，视频缺少该档位时仅临时回退，不覆盖偏好）与弹幕设置（开关、合并刷屏、区域占比、不透明度、字号、速度、帧率）
+- `watch_history.json`：本地观看历史（最多 300 条作品元数据与观看时间）
 - `crash.log`：panic 崩溃堆栈日志（由 `src/main.rs` 的 `install_crash_logger` 自动追加写入）
 
 ## 6. 开发约定与常见坑点
