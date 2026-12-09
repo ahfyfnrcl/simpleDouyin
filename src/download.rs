@@ -76,6 +76,7 @@ impl Default for DownloadManager {
                 // One reusable client per worker. Build it off the UI thread.
                 let client = reqwest::blocking::Client::builder()
                     .user_agent(UA)
+                    .no_gzip()
                     .connect_timeout(Duration::from_secs(12))
                     .timeout(Duration::from_secs(600))
                     .build()

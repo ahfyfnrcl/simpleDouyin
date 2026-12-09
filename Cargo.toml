@@ -1,6 +1,12 @@
 [profile.dev]
-# Keep UI layout, image decoding, and playback coordination responsive in dev builds.
+# Keep UI layout, image decoding, and playback coordination responsive in dev builds,
+# and strip debug info so dev linking stays fast and small on Windows GNU.
 opt-level = 2
+debug = 0
+
+[profile.release]
+# Keep symbols for crash.log backtraces while letting thin LTO shrink and optimize code.
+lto = "thin"
 
 [package]
 name = "simple-douyin"
@@ -29,7 +35,7 @@ egui = "0.38"
 fastrand = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "charset", "http2"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "charset", "http2", "gzip"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]

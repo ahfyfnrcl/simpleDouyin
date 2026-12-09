@@ -569,15 +569,37 @@ fn parse_cookie_input(raw: &str) -> Result<LoginCookies, String> {
 pub struct Client {
     http: reqwest::blocking::Client,
     no_redirect: OnceLock<reqwest::blocking::Client>,
-    guest_cookie: String,
+    guest_cookie: OnceLock<String>,
     login: Option<LoginCookies>,
     store: StoredSessionStore,
     signer: Signer,
     refresh_index: u32,
 }
 
+fn register_guest_ttwid(http: &reqwest::blocking::Client) -> Result<String, String> {
+    let body = r#"{"region":"cn","aid":1768,"needFid":false,"service":"www.ixigua.com","migrate_info":{"ticket":"","source":"node"},"cbUrlProtocol":"https","union":true}"#;
+    let resp = http
+        .post("https://ttwid.bytedance.com/ttwid/union/register/")
+        .header("Content-Type", "application/json")
+        .body(body)
+        .send()
+        .map_err(|e| format!("ttwid request: {e}"))?;
+
+    for value in resp.headers().get_all("set-cookie").iter() {
+        let s = value.to_str().unwrap_or_default();
+        if let Some(rest) = s.strip_prefix("ttwid=") {
+            let v = rest.split(';').next().unwrap_or_default();
+            if !v.is_empty() {
+                return Ok(format!("ttwid={v}"));
+            }
+        }
+    }
+    Err("no ttwid in response".into())
+}
+
 impl Client {
-    /// Registers a device cookie (ttwid), which is all a logged-out feed needs.
+    /// Creates an HTTP client; guest `ttwid` is registered lazily on the first
+    /// unauthenticated request so logged-in startups skip the extra round-trip.
     pub fn new() -> Result<Self, String> {
         let http = reqwest::blocking::Client::builder()
             .user_agent(UA)
@@ -586,38 +608,24 @@ impl Client {
             .build()
             .map_err(|e| format!("http client: {e}"))?;
 
-        let body = r#"{"region":"cn","aid":1768,"needFid":false,"service":"www.ixigua.com","migrate_info":{"ticket":"","source":"node"},"cbUrlProtocol":"https","union":true}"#;
-        let resp = http
-            .post("https://ttwid.bytedance.com/ttwid/union/register/")
-            .header("Content-Type", "application/json")
-            .body(body)
-            .send()
-            .map_err(|e| format!("ttwid request: {e}"))?;
-
-        let mut guest_cookie = String::new();
-        for value in resp.headers().get_all("set-cookie").iter() {
-            let s = value.to_str().unwrap_or_default();
-            if let Some(rest) = s.strip_prefix("ttwid=") {
-                let v = rest.split(';').next().unwrap_or_default();
-                if !v.is_empty() {
-                    guest_cookie = format!("ttwid={v}");
-                    break;
-                }
-            }
-        }
-        if guest_cookie.is_empty() {
-            return Err("no ttwid in response".into());
-        }
-
         Ok(Self {
             http,
             no_redirect: OnceLock::new(),
-            guest_cookie,
+            guest_cookie: OnceLock::new(),
             login: None,
             store: StoredSessionStore::default(),
             signer: Signer::new(UA),
             refresh_index: 0,
         })
+    }
+
+    fn ensure_guest_cookie(&self) -> Result<&str, String> {
+        if let Some(cookie) = self.guest_cookie.get() {
+            return Ok(cookie.as_str());
+        }
+        let cookie = register_guest_ttwid(&self.http)?;
+        let _ = self.guest_cookie.set(cookie);
+        Ok(self.guest_cookie.get().map(String::as_str).unwrap_or_default())
     }
 
     pub fn is_logged_in(&self) -> bool {
@@ -784,6 +792,11 @@ impl Client {
         body: &str,
         label: &str,
     ) -> Result<String, String> {
+        let cookie_header = match login {
+            Some(l) => l.cookie.as_str(),
+            None => self.ensure_guest_cookie()?,
+        };
+
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -836,9 +849,6 @@ impl Client {
             self.http.get(url)
         };
 
-        let cookie_header = login
-            .map(|l| l.cookie.as_str())
-            .unwrap_or(self.guest_cookie.as_str());
         req = req
             .header("Referer", "https://www.douyin.com/")
             .header("Cookie", cookie_header);
@@ -2825,5 +2835,11 @@ mod tests {
                 "https://v11-weba.douyinvod.com/1080_b.mp4",
             ]
         );
+    }
+
+    #[test]
+    fn client_new_defers_guest_ttwid_registration() {
+        let client = Client::new().expect("offline client construction");
+        assert!(client.guest_cookie.get().is_none());
     }
 }

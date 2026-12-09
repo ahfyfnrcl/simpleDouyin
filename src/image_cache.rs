@@ -19,6 +19,7 @@ use crate::douyin::UA;
 const WORKER_COUNT: usize = 2;
 const MAX_TEXTURES: usize = 192;
 const MAX_PENDING: usize = 64;
+const FAILED_RETRY_TTL: Duration = Duration::from_secs(30);
 const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DECODE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TEXTURE_BYTES: usize = 56 * 1024 * 1024;
@@ -145,7 +146,7 @@ struct AnimatedEntry {
 }
 
 enum CacheEntry {
-    Failed,
+    Failed(Instant),
     Static {
         texture: egui::TextureHandle,
         bytes: usize,
@@ -156,7 +157,7 @@ enum CacheEntry {
 impl CacheEntry {
     fn bytes(&self) -> usize {
         match self {
-            Self::Failed => 0,
+            Self::Failed(_) => 0,
             Self::Static { bytes, .. } => *bytes,
             Self::Animated(anim) => anim.bytes,
         }
@@ -164,7 +165,7 @@ impl CacheEntry {
 
     fn resolution_vec2(&self) -> Option<Vec2> {
         match self {
-            Self::Failed => None,
+            Self::Failed(_) => None,
             Self::Static { texture, .. } => Some(texture.resolution_vec2()),
             Self::Animated(anim) => Some(anim.texture.resolution_vec2()),
         }
@@ -235,7 +236,7 @@ impl ImageCache {
             };
             self.in_flight.remove(&done.key);
             let entry = match done.image {
-                None => CacheEntry::Failed,
+                None => CacheEntry::Failed(Instant::now()),
                 Some(DecodedImage::Static(img)) => {
                     let bytes = color_image_bytes(&img);
                     let texture = ctx.load_texture(
@@ -339,7 +340,19 @@ impl ImageCache {
             blurred,
         };
         let lookup_ref: &dyn ImageKeyRef = &lookup;
-        if let Some(slot) = self.textures.get_mut(lookup_ref) {
+        let expired_failed = matches!(
+            self.textures.get(lookup_ref),
+            Some(TimedEntry {
+                entry: CacheEntry::Failed(failed_at),
+                ..
+            }) if failed_at.elapsed() >= FAILED_RETRY_TTL
+        );
+        if expired_failed {
+            self.textures.remove(lookup_ref);
+        } else if let Some(slot) = self.textures.get_mut(lookup_ref) {
+            if matches!(slot.entry, CacheEntry::Failed(_)) {
+                return None;
+            }
             self.lru_clock += 1;
             slot.last_used = self.lru_clock;
             let ctx = &self.ctx;
@@ -363,17 +376,17 @@ impl ImageCache {
                     }
                     Some(&anim.texture)
                 }
-                CacheEntry::Failed => None,
+                CacheEntry::Failed(_) => None,
             };
         }
-        if !self.in_flight.contains(lookup_ref) && self.in_flight.len() < MAX_PENDING {
+        if !self.in_flight.contains(lookup_ref) {
             let (lock, cv) = &*self.queue;
             if let Ok(mut q) = lock.lock() {
                 if !q.shutdown {
                     let key = ImageKey::new(url, max_dim, blurred);
-                    q.pending.push_back(key.clone());
-                    self.in_flight.insert(key);
-                    cv.notify_one();
+                    if enqueue_pending(&mut q.pending, &mut self.in_flight, key, MAX_PENDING) {
+                        cv.notify_one();
+                    }
                 }
             }
         }
@@ -409,9 +422,9 @@ impl ImageCache {
         matches!(
             self.textures.get(&lookup as &dyn ImageKeyRef),
             Some(TimedEntry {
-                entry: CacheEntry::Failed,
+                entry: CacheEntry::Failed(failed_at),
                 ..
-            })
+            }) if failed_at.elapsed() < FAILED_RETRY_TTL
         )
     }
 }
@@ -469,6 +482,29 @@ fn normalize_frame_delay_ms(delay: image::Delay) -> u64 {
     }
 }
 
+fn enqueue_pending(
+    pending: &mut VecDeque<ImageKey>,
+    in_flight: &mut HashSet<ImageKey>,
+    key: ImageKey,
+    max_pending: usize,
+) -> bool {
+    if in_flight.contains(&key) {
+        return false;
+    }
+    while in_flight.len() >= max_pending {
+        let Some(evicted) = pending.pop_front() else {
+            break;
+        };
+        in_flight.remove(&evicted);
+    }
+    if in_flight.len() >= max_pending {
+        return false;
+    }
+    pending.push_back(key.clone());
+    in_flight.insert(key);
+    true
+}
+
 fn least_recently_used_key(textures: &HashMap<ImageKey, TimedEntry>) -> Option<ImageKey> {
     textures
         .iter()
@@ -510,7 +546,7 @@ fn worker_loop(
             if q.shutdown {
                 return;
             }
-            let Some(job) = q.pending.pop_front() else {
+            let Some(job) = q.pending.pop_back() else {
                 continue;
             };
             job
@@ -913,14 +949,14 @@ mod tests {
         textures.insert(
             small.clone(),
             TimedEntry {
-                entry: CacheEntry::Failed,
+                entry: CacheEntry::Failed(Instant::now()),
                 last_used: 1,
             },
         );
         textures.insert(
             large.clone(),
             TimedEntry {
-                entry: CacheEntry::Failed,
+                entry: CacheEntry::Failed(Instant::now()),
                 last_used: 2,
             },
         );
@@ -1098,5 +1134,28 @@ mod tests {
         let right_mid = split[(4 * 16 + 8) * 4];
         assert!(left_mid > 60 && left_mid < 160, "left_mid={left_mid}");
         assert!(right_mid > 95 && right_mid < 195, "right_mid={right_mid}");
+    }
+
+    #[test]
+    fn enqueue_pending_evicts_oldest_and_serves_newest_lifo() {
+        let mut pending = VecDeque::new();
+        let mut in_flight = HashSet::new();
+        let k1 = ImageKey::new("https://example.com/1.jpg", 360, false);
+        let k2 = ImageKey::new("https://example.com/2.jpg", 360, false);
+        let k3 = ImageKey::new("https://example.com/3.jpg", 360, false);
+
+        assert!(enqueue_pending(&mut pending, &mut in_flight, k1.clone(), 2));
+        assert!(enqueue_pending(&mut pending, &mut in_flight, k2.clone(), 2));
+        // Duplicate is ignored without evicting.
+        assert!(!enqueue_pending(&mut pending, &mut in_flight, k2.clone(), 2));
+        // Full queue drops oldest (k1) from both pending and in_flight.
+        assert!(enqueue_pending(&mut pending, &mut in_flight, k3.clone(), 2));
+        assert!(!in_flight.contains(&k1));
+        assert!(in_flight.contains(&k2));
+        assert!(in_flight.contains(&k3));
+        // LIFO worker pops newest first.
+        assert_eq!(pending.pop_back().as_ref(), Some(&k3));
+        assert_eq!(pending.pop_back().as_ref(), Some(&k2));
+        assert!(pending.pop_back().is_none());
     }
 }
