@@ -100,6 +100,7 @@ pub struct FeedItem {
     pub shares: u64,
     pub liked: bool,
     pub saved: bool,
+    pub is_top: bool,
     pub mix: Option<MixInfo>,
     pub album: Option<PhotoAlbum>,
 }
@@ -1877,6 +1878,8 @@ struct Aweme {
     user_digged: i32,
     #[serde(default)]
     collect_stat: i32,
+    #[serde(default)]
+    is_top: i32,
     mix_info: Option<RawMixInfo>,
     author: Option<Author>,
     video: Option<Video>,
@@ -2233,6 +2236,7 @@ impl Aweme {
                     shares: stats.share_count,
                     liked: self.user_digged == 1,
                     saved: self.collect_stat == 1,
+                    is_top: self.is_top != 0,
                     mix,
                     album: Some(PhotoAlbum {
                         photos,
@@ -2374,6 +2378,7 @@ impl Aweme {
             shares: stats.share_count,
             liked: self.user_digged == 1,
             saved: self.collect_stat == 1,
+            is_top: self.is_top != 0,
             mix,
             album: None,
         })
@@ -2911,5 +2916,25 @@ mod tests {
         // Unchanged cursor stops pagination.
         let same_cursor = parse_watch_history_json(raw, 1733700000).expect("parse history");
         assert!(!same_cursor.has_more);
+    }
+
+    #[test]
+    fn parse_author_post_is_top_flag() {
+        let raw = r#"{
+            "aweme_id": "72001",
+            "aweme_type": 0,
+            "is_top": 1,
+            "desc": "置顶作品",
+            "author": {"nickname": "作者B", "sec_uid": "MS4wLjAB_B"},
+            "video": {
+                "duration": 10000,
+                "play_addr": {"url_list": ["https://www.douyin.com/aweme/v1/play/?video_id=72001"]}
+            }
+        }"#;
+        let item = serde_json::from_str::<Aweme>(raw)
+            .expect("parse aweme")
+            .into_item()
+            .expect("convert item");
+        assert!(item.is_top);
     }
 }

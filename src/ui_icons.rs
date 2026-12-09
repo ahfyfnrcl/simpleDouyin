@@ -505,19 +505,6 @@ pub fn draw_starburst(painter: &egui::Painter, center: Pos2, size: f32, color: C
     }
 }
 
-/// Up / Down chevron arrows for prev / next video.
-pub fn draw_chevron(painter: &egui::Painter, center: Pos2, size: f32, up: bool, color: Color32) {
-    let dx = size * 0.32;
-    let dy = size * 0.18 * if up { -1.0 } else { 1.0 };
-    let st = Stroke::new((size * 0.10).max(1.7), color);
-    let pts = vec![
-        Pos2::new(center.x - dx, center.y - dy),
-        Pos2::new(center.x, center.y + dy),
-        Pos2::new(center.x + dx, center.y - dy),
-    ];
-    painter.add(Shape::line(pts, st));
-}
-
 /// Circular refresh icon.
 #[allow(dead_code)]
 pub fn draw_refresh(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
@@ -565,24 +552,6 @@ pub fn draw_star(painter: &egui::Painter, center: Pos2, size: f32, color: Color3
         ));
     }
     fill_fan(painter, center, &pts, color);
-}
-
-/// Clean screen / eye-frame icon.
-pub fn draw_clean_icon(painter: &egui::Painter, center: Pos2, size: f32, active: bool, color: Color32) {
-    let r = Rect::from_center_size(center, Vec2::new(size * 0.78, size * 0.58));
-    let st = Stroke::new((size * 0.095).max(1.6), color);
-    painter.rect_stroke(r, CornerRadius::same(4), st, egui::StrokeKind::Middle);
-    if !active {
-        painter.circle_filled(center, size * 0.11, color);
-    } else {
-        painter.line_segment(
-            [
-                Pos2::new(r.left() + 3.0, r.bottom() - 3.0),
-                Pos2::new(r.right() - 3.0, r.top() + 3.0),
-            ],
-            st,
-        );
-    }
 }
 
 /// MyDouyin-style compact pill toggle switch ("连播", "清屏").

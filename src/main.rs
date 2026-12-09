@@ -557,6 +557,7 @@ enum ViewMode {
     Following,
     AuthorGrid,
     AuthorPlayer,
+    AuthorDrawerPlayer,
     CollectionGrid(CollectionKind),
     CollectionPlayer(CollectionKind),
     HistoryGrid,
@@ -567,9 +568,113 @@ enum ViewMode {
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum DrawerTab {
+    AuthorWorks,
     #[default]
     Comments,
     Mix,
+}
+
+const AUTHOR_LOCATE_MAX_PAGES: u8 = 12;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuthorLocateStep {
+    Idle,
+    Found,
+    FetchNext,
+    NotFoundGuest,
+    NotFoundCapped,
+    NotFoundEnd,
+}
+
+#[derive(Default)]
+struct AuthorDrawerState {
+    sec_uid: String,
+    fallback_name: String,
+    fallback_avatar: String,
+    profile: Option<douyin::AuthorProfile>,
+    profile_loading: bool,
+    profile_error: Option<String>,
+    posts: Vec<douyin::FeedItem>,
+    seen_post_ids: HashSet<String>,
+    max_cursor: i64,
+    has_more: bool,
+    posts_loading: bool,
+    posts_error: Option<String>,
+    index: usize,
+    pending_advance: bool,
+    return_mode: Option<ViewMode>,
+    scroll_to_current: bool,
+    locate_target_id: Option<String>,
+    locate_pages_left: u8,
+}
+
+impl AuthorDrawerState {
+    fn display_name(&self) -> &str {
+        self.profile
+            .as_ref()
+            .map(|p| p.nickname.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.fallback_name.as_str())
+    }
+
+    fn display_avatar(&self) -> &str {
+        self.profile
+            .as_ref()
+            .map(|p| p.avatar.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.fallback_avatar.as_str())
+    }
+
+    fn position_of_id(&self, aweme_id: &str) -> Option<usize> {
+        if aweme_id.is_empty() {
+            return None;
+        }
+        self.posts.iter().position(|it| it.id == aweme_id)
+    }
+
+    fn clear_locate(&mut self) {
+        self.locate_target_id = None;
+        self.locate_pages_left = 0;
+    }
+
+    fn advance_locate(&mut self, added: usize, logged_in: bool) -> AuthorLocateStep {
+        let Some(target) = self.locate_target_id.clone() else {
+            return AuthorLocateStep::Idle;
+        };
+        if self.position_of_id(&target).is_some() {
+            self.clear_locate();
+            self.scroll_to_current = true;
+            return AuthorLocateStep::Found;
+        }
+        if self.has_more && self.locate_pages_left > 0 && added > 0 {
+            self.locate_pages_left -= 1;
+            return AuthorLocateStep::FetchNext;
+        }
+        self.clear_locate();
+        self.scroll_to_current = false;
+        if !logged_in && !self.has_more {
+            AuthorLocateStep::NotFoundGuest
+        } else if self.has_more {
+            AuthorLocateStep::NotFoundCapped
+        } else {
+            AuthorLocateStep::NotFoundEnd
+        }
+    }
+
+    fn apply_page(&mut self, page: douyin::AuthorPostsPage) -> usize {
+        self.posts_loading = false;
+        self.posts_error = None;
+        let mut added = 0usize;
+        for item in page.items {
+            if item.id.is_empty() || self.seen_post_ids.insert(item.id.clone()) {
+                self.posts.push(item);
+                added += 1;
+            }
+        }
+        self.max_cursor = page.max_cursor;
+        self.has_more = page.has_more;
+        added
+    }
 }
 
 #[derive(Default)]
@@ -1086,9 +1191,10 @@ struct PlayerApp {
     last_wheel_switch: Option<Instant>,
     last_frame: Instant,
 
-    // Comments & Mix side drawer
+    // Comments, AuthorWorks & Mix side drawer
     drawer_tab: DrawerTab,
     comments: CommentsState,
+    author_drawer: AuthorDrawerState,
     mix_state: MixState,
     emojis: HashMap<String, String>,
     lightbox_url: Option<String>,
@@ -1196,6 +1302,7 @@ impl PlayerApp {
             last_frame: Instant::now(),
             drawer_tab: DrawerTab::Comments,
             comments: CommentsState::default(),
+            author_drawer: AuthorDrawerState::default(),
             mix_state: MixState::default(),
             emojis: HashMap::new(),
             lightbox_url: None,
@@ -1238,6 +1345,7 @@ impl PlayerApp {
                 .author_page
                 .active_items()
                 .get(self.author_page.active_index()),
+            ViewMode::AuthorDrawerPlayer => self.author_drawer.posts.get(self.author_drawer.index),
             ViewMode::CollectionPlayer(kind) => {
                 let list = self.collection(kind);
                 list.items.get(list.index)
@@ -1513,18 +1621,7 @@ impl PlayerApp {
                 self.current_load_seq = 0;
             }
             self.danmaku_overlay.reset_for_video(&item.id, 0);
-            if self.comments.open && self.drawer_tab == DrawerTab::Comments {
-                self.load_comments_for(item, true);
-            } else if self.comments.open && self.drawer_tab == DrawerTab::Mix {
-                if self.mode != ViewMode::MixPlayer {
-                    if let Some(m) = &item.mix {
-                        self.sync_mix_drawer_to_item(&item.id, m.clone());
-                    } else {
-                        self.drawer_tab = DrawerTab::Comments;
-                        self.load_comments_for(item, true);
-                    }
-                }
-            }
+            self.sync_drawer_on_item_change(item);
             self.prewarm_next();
             self.dragging_progress = false;
             self.scroll = 0.0;
@@ -1597,20 +1694,7 @@ impl PlayerApp {
             );
         }
         self.danmaku_overlay.reset_for_video(&item.id, item.duration_ms);
-
-        if self.comments.open && self.drawer_tab == DrawerTab::Comments {
-            self.load_comments_for(item, true);
-        } else if self.comments.open && self.drawer_tab == DrawerTab::Mix {
-            // If user scrolled to a video that has a different (or no) mix, keep drawer coherent.
-            if self.mode != ViewMode::MixPlayer {
-                if let Some(m) = &item.mix {
-                    self.sync_mix_drawer_to_item(&item.id, m.clone());
-                } else {
-                    self.drawer_tab = DrawerTab::Comments;
-                    self.load_comments_for(item, true);
-                }
-            }
-        }
+        self.sync_drawer_on_item_change(item);
         self.prewarm_policy.on_playback_started(self.mode.is_grid());
         self.prewarm_next();
         self.dragging_progress = false;
@@ -1643,6 +1727,9 @@ impl PlayerApp {
             patch(it);
         }
         for it in &mut self.author_page.collects.items {
+            patch(it);
+        }
+        for it in &mut self.author_drawer.posts {
             patch(it);
         }
         for it in &mut self.liked_list.items {
@@ -1789,12 +1876,390 @@ impl PlayerApp {
         if let Some(item) = self.author_page.active_items().get(target).cloned() {
             self.load_video_item(&item, dir);
         }
+        if slide_dir.abs() > 0.01
+            && self.comments.open
+            && self.drawer_tab == DrawerTab::AuthorWorks
+            && self.author_page.active_tab == AuthorTab::Posts
+            && self.author_drawer.sec_uid == self.author_page.sec_uid
+        {
+            self.author_drawer.scroll_to_current = true;
+        }
         // Keep the active author tab's next page prefetched when nearing the end.
         if self.author_page.active_has_more()
             && !self.author_page.active_loading()
             && self.author_page.active_items().len() < self.author_page.active_index() + 4
         {
             self.request_more_author_active_tab();
+        }
+    }
+
+    fn sync_drawer_on_item_change(&mut self, item: &douyin::FeedItem) {
+        if self.author_drawer.locate_target_id.as_deref() != Some(item.id.as_str()) {
+            self.author_drawer.clear_locate();
+        }
+        if !self.comments.open {
+            return;
+        }
+        match self.drawer_tab {
+            DrawerTab::Comments => {
+                self.load_comments_for(item, true);
+            }
+            DrawerTab::Mix => {
+                if self.mode != ViewMode::MixPlayer {
+                    if let Some(m) = &item.mix {
+                        self.sync_mix_drawer_to_item(&item.id, m.clone());
+                    } else {
+                        self.drawer_tab = DrawerTab::Comments;
+                        self.load_comments_for(item, true);
+                    }
+                }
+            }
+            DrawerTab::AuthorWorks => {
+                if self.mode != ViewMode::AuthorDrawerPlayer {
+                    if !item.author_sec_uid.is_empty() {
+                        let same_author = self.author_drawer.sec_uid == item.author_sec_uid;
+                        self.load_author_drawer(
+                            item.author_sec_uid.clone(),
+                            item.author.clone(),
+                            item.avatar.clone(),
+                            !same_author,
+                        );
+                    } else {
+                        self.drawer_tab = DrawerTab::Comments;
+                        self.load_comments_for(item, true);
+                    }
+                }
+            }
+        }
+    }
+
+    fn toggle_author_drawer(
+        &mut self,
+        sec_uid: String,
+        name: String,
+        avatar: String,
+        allow_drawer: bool,
+    ) {
+        if sec_uid.is_empty() {
+            self.show_toast("该视频未提供 UP 主主页信息");
+            return;
+        }
+        if !allow_drawer {
+            self.open_author_page(sec_uid, name, avatar);
+            return;
+        }
+        if self.comments.open
+            && self.drawer_tab == DrawerTab::AuthorWorks
+            && self.author_drawer.sec_uid == sec_uid
+        {
+            self.comments.open = false;
+            return;
+        }
+        self.drawer_tab = DrawerTab::AuthorWorks;
+        self.comments.open = true;
+        self.load_author_drawer(sec_uid, name, avatar, true);
+    }
+
+    fn load_author_drawer(
+        &mut self,
+        sec_uid: String,
+        name: String,
+        avatar: String,
+        scroll_to_current: bool,
+    ) {
+        if sec_uid.is_empty() {
+            return;
+        }
+        if self.author_drawer.sec_uid == sec_uid {
+            if !name.is_empty() {
+                self.author_drawer.fallback_name = name;
+            }
+            if !avatar.is_empty() {
+                self.author_drawer.fallback_avatar = avatar;
+            }
+            if scroll_to_current {
+                self.author_drawer.scroll_to_current = true;
+            }
+            if self.author_drawer.profile.is_none() && !self.author_drawer.profile_loading {
+                self.author_drawer.profile_loading = true;
+                self.author_drawer.profile_error = None;
+                let _ = self.fetcher.send(FetchReq::AuthorProfile {
+                    sec_uid: sec_uid.clone(),
+                });
+            }
+            if self.author_drawer.posts.is_empty() && !self.author_drawer.posts_loading {
+                self.author_drawer.posts_loading = true;
+                self.author_drawer.posts_error = None;
+                let _ = self.fetcher.send(FetchReq::AuthorPosts {
+                    sec_uid,
+                    max_cursor: self.author_drawer.max_cursor,
+                });
+            }
+            return;
+        }
+
+        let keep_return = if self.mode == ViewMode::AuthorDrawerPlayer {
+            self.author_drawer.return_mode
+        } else {
+            None
+        };
+
+        if self.author_page.sec_uid == sec_uid {
+            let need_profile = self.author_page.profile.is_none();
+            let need_posts = self.author_page.posts.is_empty();
+            self.author_drawer = AuthorDrawerState {
+                sec_uid: sec_uid.clone(),
+                fallback_name: if !name.is_empty() {
+                    name
+                } else {
+                    self.author_page.fallback_name.clone()
+                },
+                fallback_avatar: if !avatar.is_empty() {
+                    avatar
+                } else {
+                    self.author_page.fallback_avatar.clone()
+                },
+                profile: self.author_page.profile.clone(),
+                profile_loading: need_profile,
+                profile_error: None,
+                posts: self.author_page.posts.clone(),
+                seen_post_ids: self.author_page.seen_post_ids.clone(),
+                max_cursor: self.author_page.max_cursor,
+                has_more: self.author_page.has_more,
+                posts_loading: need_posts,
+                posts_error: None,
+                index: 0,
+                pending_advance: false,
+                return_mode: keep_return,
+                scroll_to_current,
+                locate_target_id: None,
+                locate_pages_left: 0,
+            };
+            if need_profile {
+                let _ = self.fetcher.send(FetchReq::AuthorProfile {
+                    sec_uid: sec_uid.clone(),
+                });
+            }
+            if need_posts {
+                let _ = self.fetcher.send(FetchReq::AuthorPosts {
+                    sec_uid,
+                    max_cursor: 0,
+                });
+            }
+            return;
+        }
+
+        self.author_drawer = AuthorDrawerState {
+            sec_uid: sec_uid.clone(),
+            fallback_name: name,
+            fallback_avatar: avatar,
+            profile: None,
+            profile_loading: true,
+            profile_error: None,
+            posts: Vec::new(),
+            seen_post_ids: HashSet::new(),
+            max_cursor: 0,
+            has_more: false,
+            posts_loading: true,
+            posts_error: None,
+            index: 0,
+            pending_advance: false,
+            return_mode: keep_return,
+            scroll_to_current,
+            locate_target_id: None,
+            locate_pages_left: 0,
+        };
+        let _ = self.fetcher.send(FetchReq::AuthorProfile {
+            sec_uid: sec_uid.clone(),
+        });
+        let _ = self.fetcher.send(FetchReq::AuthorPosts {
+            sec_uid,
+            max_cursor: 0,
+        });
+    }
+
+    fn request_more_author_drawer_posts(&mut self) {
+        if self.author_drawer.posts_loading || self.author_drawer.sec_uid.is_empty() {
+            return;
+        }
+        self.author_drawer.posts_loading = true;
+        self.author_drawer.posts_error = None;
+        let _ = self.fetcher.send(FetchReq::AuthorPosts {
+            sec_uid: self.author_drawer.sec_uid.clone(),
+            max_cursor: self.author_drawer.max_cursor,
+        });
+    }
+
+    fn locate_current_author_work(&mut self) {
+        if self.author_drawer.locate_target_id.is_some() {
+            self.author_drawer.clear_locate();
+            self.author_drawer.scroll_to_current = false;
+            self.show_toast("已取消定位");
+            return;
+        }
+        let Some(cur) = self.current().cloned() else {
+            return;
+        };
+        if cur.id.is_empty() {
+            return;
+        }
+        if self.author_drawer.position_of_id(&cur.id).is_some() {
+            self.author_drawer.scroll_to_current = true;
+            return;
+        }
+        if self.author_drawer.has_more
+            || (self.author_drawer.posts.is_empty() && self.author_drawer.posts_loading)
+        {
+            self.author_drawer.locate_target_id = Some(cur.id);
+            self.author_drawer.locate_pages_left = AUTHOR_LOCATE_MAX_PAGES;
+            self.author_drawer.scroll_to_current = true;
+            if !self.author_drawer.posts_loading {
+                self.request_more_author_drawer_posts();
+            }
+            self.show_toast("正在翻页定位当前视频…");
+        } else {
+            let works_total = self
+                .author_drawer
+                .profile
+                .as_ref()
+                .map(|p| p.works)
+                .unwrap_or(0);
+            if self.me.is_none() && works_total > self.author_drawer.posts.len() as u64 {
+                self.show_toast("当前视频较早，游客仅加载近期作品，登录后可继续翻页定位");
+            } else {
+                self.show_toast("未在 TA 的公开作品中找到当前视频");
+            }
+        }
+    }
+
+    fn handle_author_drawer_locate_after_page(&mut self, added: usize) {
+        match self.author_drawer.advance_locate(added, self.me.is_some()) {
+            AuthorLocateStep::Idle => {}
+            AuthorLocateStep::Found => {
+                self.show_toast("已定位到当前视频");
+            }
+            AuthorLocateStep::FetchNext => {
+                self.request_more_author_drawer_posts();
+            }
+            AuthorLocateStep::NotFoundGuest => {
+                self.show_toast("游客仅展示近期作品，登录后可继续翻页定位");
+            }
+            AuthorLocateStep::NotFoundCapped => {
+                self.show_toast("已自动翻找多页仍未找到，可继续下拉加载后再点定位");
+            }
+            AuthorLocateStep::NotFoundEnd => {
+                self.show_toast("未在 TA 的公开作品中找到当前视频");
+            }
+        }
+    }
+
+    fn play_author_drawer_index(&mut self, index: usize, slide_dir: f32) {
+        self.author_drawer.clear_locate();
+        if self.author_drawer.posts.is_empty() {
+            return;
+        }
+        let target = index.min(self.author_drawer.posts.len() - 1);
+
+        // If already playing this author's Posts from the full AuthorGrid, keep that queue in sync.
+        if self.mode == ViewMode::AuthorPlayer
+            && self.author_page.active_tab == AuthorTab::Posts
+            && self.author_page.sec_uid == self.author_drawer.sec_uid
+        {
+            let target_id = self.author_drawer.posts[target].id.clone();
+            if let Some(pos) = self.author_page.posts.iter().position(|it| it.id == target_id) {
+                if pos == self.author_page.index && slide_dir.abs() <= 0.01 {
+                    return;
+                }
+                self.play_author_index(pos, slide_dir);
+                return;
+            }
+        }
+
+        let current_id = self.current().map(|it| it.id.clone()).unwrap_or_default();
+        let target_item = self.author_drawer.posts[target].clone();
+        let same_item = !current_id.is_empty() && current_id == target_item.id;
+        let dir = if self.mode == ViewMode::AuthorDrawerPlayer && target != self.author_drawer.index
+        {
+            slide_dir
+        } else {
+            0.0
+        };
+        if self.mode != ViewMode::AuthorDrawerPlayer {
+            self.author_drawer.return_mode = Some(self.mode);
+        }
+        self.mode = ViewMode::AuthorDrawerPlayer;
+        self.author_drawer.index = target;
+        if !(same_item && slide_dir.abs() <= 0.01) {
+            self.load_video_item(&target_item, dir);
+        } else {
+            self.prewarm_next();
+        }
+        if slide_dir.abs() > 0.01
+            && self.comments.open
+            && self.drawer_tab == DrawerTab::AuthorWorks
+        {
+            self.author_drawer.scroll_to_current = true;
+        }
+        if self.author_drawer.has_more
+            && !self.author_drawer.posts_loading
+            && self.author_drawer.posts.len() < self.author_drawer.index + 4
+        {
+            self.request_more_author_drawer_posts();
+        }
+    }
+
+    fn return_from_author_drawer(&mut self) {
+        let prev = self.author_drawer.return_mode.take().unwrap_or(ViewMode::Feed);
+        match prev {
+            ViewMode::Following => {
+                if !self.following_list.items.is_empty() {
+                    let idx = self.following_list.index;
+                    self.play_following_index(idx, 0.0);
+                } else {
+                    self.return_to_feed();
+                }
+            }
+            ViewMode::AuthorPlayer => {
+                let idx = self.author_page.active_index();
+                self.play_author_index(idx, 0.0);
+            }
+            ViewMode::CollectionPlayer(kind) => {
+                let idx = self.collection(kind).index;
+                self.play_collection_index(kind, idx, 0.0);
+            }
+            ViewMode::HistoryPlayer => {
+                let idx = self.cloud_history_list.index;
+                self.play_cloud_history_index(idx, 0.0);
+            }
+            ViewMode::MixPlayer => {
+                if let Some(playing) = self.mix_state.playing_item.clone() {
+                    if let Some(pos) = self.mix_state.position_of_id(&playing.id) {
+                        self.play_mix_index(pos, 0.0);
+                    } else {
+                        self.mode = ViewMode::MixPlayer;
+                        self.load_video_item(&playing, 0.0);
+                    }
+                } else if !self.mix_state.items.is_empty() {
+                    let idx = self.mix_state.index;
+                    self.play_mix_index(idx, 0.0);
+                } else {
+                    self.return_to_feed();
+                }
+            }
+            ViewMode::DirectPlayer => {
+                if let Some(item) = self.direct_video.clone() {
+                    self.mode = ViewMode::DirectPlayer;
+                    self.load_video_item(&item, 0.0);
+                    self.standby.stop();
+                    self.stop_prewarmed_album_audio();
+                } else {
+                    self.return_to_feed();
+                }
+            }
+            ViewMode::AuthorGrid => self.return_to_author_grid(),
+            ViewMode::CollectionGrid(kind) => self.return_to_collection_grid(kind),
+            ViewMode::HistoryGrid => self.return_to_history_grid(),
+            _ => self.return_to_feed(),
         }
     }
 
@@ -2008,6 +2473,14 @@ impl PlayerApp {
                 let idx = self.author_page.active_index();
                 self.play_author_index(idx, 0.0);
             }
+            ViewMode::AuthorDrawerPlayer => {
+                if !self.author_drawer.posts.is_empty() {
+                    let idx = self.author_drawer.index;
+                    self.play_author_drawer_index(idx, 0.0);
+                } else {
+                    self.return_to_feed();
+                }
+            }
             ViewMode::CollectionPlayer(kind) => {
                 let idx = self.collection(kind).index;
                 self.play_collection_index(kind, idx, 0.0);
@@ -2064,6 +2537,14 @@ impl PlayerApp {
             ViewMode::AuthorPlayer => {
                 let idx = self.author_page.active_index();
                 self.play_author_index(idx, 0.0);
+            }
+            ViewMode::AuthorDrawerPlayer => {
+                if !self.author_drawer.posts.is_empty() {
+                    let idx = self.author_drawer.index;
+                    self.play_author_drawer_index(idx, 0.0);
+                } else {
+                    self.return_to_feed();
+                }
             }
             ViewMode::CollectionPlayer(kind) => {
                 let idx = self.collection(kind).index;
@@ -2192,6 +2673,11 @@ impl PlayerApp {
                 .active_items()
                 .get(self.author_page.active_index() + 1)
                 .cloned(),
+            ViewMode::AuthorDrawerPlayer => self
+                .author_drawer
+                .posts
+                .get(self.author_drawer.index + 1)
+                .cloned(),
             ViewMode::CollectionPlayer(kind) => {
                 let list = self.collection(kind);
                 list.items.get(list.index + 1).cloned()
@@ -2316,6 +2802,50 @@ impl PlayerApp {
         self.mode = ViewMode::AuthorGrid;
 
         if self.author_page.sec_uid == sec_uid {
+            return;
+        }
+
+        if self.author_drawer.sec_uid == sec_uid {
+            let need_profile = self.author_drawer.profile.is_none();
+            let need_posts = self.author_drawer.posts.is_empty();
+            self.author_page = AuthorPageState {
+                sec_uid: sec_uid.clone(),
+                fallback_name: if !name.is_empty() {
+                    name
+                } else {
+                    self.author_drawer.fallback_name.clone()
+                },
+                fallback_avatar: if !avatar.is_empty() {
+                    avatar
+                } else {
+                    self.author_drawer.fallback_avatar.clone()
+                },
+                profile: self.author_drawer.profile.clone(),
+                profile_loading: need_profile,
+                profile_error: None,
+                active_tab: AuthorTab::Posts,
+                posts: self.author_drawer.posts.clone(),
+                seen_post_ids: self.author_drawer.seen_post_ids.clone(),
+                max_cursor: self.author_drawer.max_cursor,
+                has_more: self.author_drawer.has_more,
+                posts_loading: need_posts,
+                posts_error: None,
+                index: 0,
+                pending_advance: false,
+                likes: VideoListState::default(),
+                collects: VideoListState::default(),
+            };
+            if need_profile {
+                let _ = self.fetcher.send(FetchReq::AuthorProfile {
+                    sec_uid: sec_uid.clone(),
+                });
+            }
+            if need_posts {
+                let _ = self.fetcher.send(FetchReq::AuthorPosts {
+                    sec_uid,
+                    max_cursor: 0,
+                });
+            }
             return;
         }
 
@@ -2936,7 +3466,24 @@ impl PlayerApp {
                     max_cursor: 0,
                 });
             }
-            _ => {}
+            _ => {
+                if (self.mode == ViewMode::AuthorDrawerPlayer
+                    || (self.comments.open && self.drawer_tab == DrawerTab::AuthorWorks))
+                    && !self.author_drawer.sec_uid.is_empty()
+                {
+                    let sec_uid = self.author_drawer.sec_uid.clone();
+                    self.author_drawer.posts.clear();
+                    self.author_drawer.seen_post_ids.clear();
+                    self.author_drawer.max_cursor = 0;
+                    self.author_drawer.has_more = false;
+                    self.author_drawer.posts_loading = true;
+                    self.author_drawer.posts_error = None;
+                    let _ = self.fetcher.send(FetchReq::AuthorPosts {
+                        sec_uid,
+                        max_cursor: 0,
+                    });
+                }
+            }
         }
 
         if let Some(action) = self.login_modal.pending_after_login.take() {
@@ -3117,6 +3664,20 @@ impl PlayerApp {
                     self.show_toast(format!("已经是最后一条{tab_lbl}了"));
                 }
             }
+            ViewMode::AuthorDrawerPlayer => {
+                let idx = self.author_drawer.index;
+                let len = self.author_drawer.posts.len();
+                if idx + 1 < len {
+                    self.author_drawer.pending_advance = false;
+                    self.play_author_drawer_index(idx + 1, 1.0);
+                } else if self.author_drawer.has_more {
+                    self.author_drawer.pending_advance = true;
+                    self.request_more_author_drawer_posts();
+                    self.show_toast("正在加载更多 TA 的作品…");
+                } else {
+                    self.show_toast("已经是 TA 的最后一条作品了");
+                }
+            }
             ViewMode::CollectionPlayer(kind) => {
                 let (idx, len, has_more) = {
                     let list = self.collection(kind);
@@ -3209,6 +3770,14 @@ impl PlayerApp {
                     return;
                 }
                 self.play_author_index(idx - 1, -1.0);
+            }
+            ViewMode::AuthorDrawerPlayer => {
+                let idx = self.author_drawer.index;
+                if idx == 0 {
+                    self.show_toast("已经是 TA 的第一条作品了");
+                    return;
+                }
+                self.play_author_drawer_index(idx - 1, -1.0);
             }
             ViewMode::CollectionPlayer(kind) => {
                 let idx = self.collection(kind).index;
@@ -3416,6 +3985,11 @@ impl PlayerApp {
                     }
                 }
                 FetchMsg::AuthorProfile { sec_uid, profile } => {
+                    if sec_uid == self.author_drawer.sec_uid {
+                        self.author_drawer.profile_loading = false;
+                        self.author_drawer.profile_error = None;
+                        self.author_drawer.profile = Some(profile.clone());
+                    }
                     if sec_uid == self.author_page.sec_uid {
                         self.author_page.profile_loading = false;
                         self.author_page.profile_error = None;
@@ -3430,6 +4004,10 @@ impl PlayerApp {
                     }
                 }
                 FetchMsg::AuthorProfileErr { sec_uid, err } => {
+                    if sec_uid == self.author_drawer.sec_uid {
+                        self.author_drawer.profile_loading = false;
+                        self.author_drawer.profile_error = Some(err.clone());
+                    }
                     if sec_uid == self.author_page.sec_uid {
                         self.author_page.profile_loading = false;
                         eprintln!("author profile: {err}");
@@ -3437,7 +4015,40 @@ impl PlayerApp {
                     }
                 }
                 FetchMsg::AuthorPosts { sec_uid, page } => {
-                    if sec_uid == self.author_page.sec_uid {
+                    let matches_page = sec_uid == self.author_page.sec_uid;
+                    let matches_drawer = sec_uid == self.author_drawer.sec_uid;
+                    if matches_drawer && matches_page {
+                        let old_drawer_len = self.author_drawer.posts.len();
+                        let drawer_page = douyin::AuthorPostsPage {
+                            items: page.items.clone(),
+                            max_cursor: page.max_cursor,
+                            has_more: page.has_more,
+                        };
+                        let applied = self.author_drawer.apply_page(drawer_page);
+                        self.handle_author_drawer_locate_after_page(applied);
+                        if self.mode == ViewMode::AuthorDrawerPlayer {
+                            if self.author_drawer.pending_advance && applied > 0 {
+                                self.author_drawer.pending_advance = false;
+                                self.play_author_drawer_index(old_drawer_len, 1.0);
+                            } else {
+                                self.prewarm_next();
+                            }
+                        }
+                    } else if matches_drawer {
+                        let old_drawer_len = self.author_drawer.posts.len();
+                        let applied = self.author_drawer.apply_page(page);
+                        self.handle_author_drawer_locate_after_page(applied);
+                        if self.mode == ViewMode::AuthorDrawerPlayer {
+                            if self.author_drawer.pending_advance && applied > 0 {
+                                self.author_drawer.pending_advance = false;
+                                self.play_author_drawer_index(old_drawer_len, 1.0);
+                            } else {
+                                self.prewarm_next();
+                            }
+                        }
+                        continue;
+                    }
+                    if matches_page {
                         self.author_page.posts_loading = false;
                         self.author_page.posts_error = None;
                         let old_len = self.author_page.posts.len();
@@ -3465,6 +4076,12 @@ impl PlayerApp {
                     }
                 }
                 FetchMsg::AuthorPostsErr { sec_uid, err } => {
+                    if sec_uid == self.author_drawer.sec_uid {
+                        self.author_drawer.posts_loading = false;
+                        self.author_drawer.pending_advance = false;
+                        self.author_drawer.clear_locate();
+                        self.author_drawer.posts_error = Some(err.clone());
+                    }
                     if sec_uid == self.author_page.sec_uid {
                         self.author_page.posts_loading = false;
                         self.author_page.pending_advance = false;
@@ -4166,6 +4783,8 @@ impl PlayerApp {
                 self.return_to_feed();
             } else if self.mode == ViewMode::AuthorPlayer {
                 self.return_to_author_grid();
+            } else if self.mode == ViewMode::AuthorDrawerPlayer {
+                self.return_from_author_drawer();
             } else if let ViewMode::CollectionPlayer(kind) = self.mode {
                 self.return_to_collection_grid(kind);
             } else if self.mode == ViewMode::HistoryPlayer {
@@ -4319,6 +4938,15 @@ impl PlayerApp {
             );
             let back_label = match self.mode {
                 ViewMode::AuthorPlayer => "TA的主页",
+                ViewMode::AuthorDrawerPlayer => {
+                    if self.author_drawer.return_mode == Some(ViewMode::Feed)
+                        || self.author_drawer.return_mode.is_none()
+                    {
+                        "返回推荐"
+                    } else {
+                        "返回上页"
+                    }
+                }
                 ViewMode::CollectionPlayer(CollectionKind::Liked) => "我的喜欢",
                 ViewMode::CollectionPlayer(CollectionKind::Collected) => "我的收藏",
                 ViewMode::HistoryPlayer => "观看历史",
@@ -4344,6 +4972,7 @@ impl PlayerApp {
             if back_resp.clicked() {
                 match self.mode {
                     ViewMode::AuthorPlayer => self.return_to_author_grid(),
+                    ViewMode::AuthorDrawerPlayer => self.return_from_author_drawer(),
                     ViewMode::CollectionPlayer(kind) => self.return_to_collection_grid(kind),
                     ViewMode::HistoryPlayer => self.return_to_history_grid(),
                     ViewMode::MixPlayer => self.return_from_mix(),
@@ -4366,6 +4995,11 @@ impl PlayerApp {
                     self.author_page.display_name(),
                     self.author_page.active_tab.label(),
                     self.author_page.active_index() + 1
+                ),
+                ViewMode::AuthorDrawerPlayer => format!(
+                    "@{} · TA的作品 · 第 {} 条",
+                    self.author_drawer.display_name(),
+                    self.author_drawer.index + 1
                 ),
                 ViewMode::CollectionGrid(kind) => kind.title().to_owned(),
                 ViewMode::CollectionPlayer(kind) => format!(
@@ -4792,7 +5426,7 @@ impl PlayerApp {
 
     /// Floating vertical navigation capsule on the left (matching MyDouyin's dock).
     fn draw_dock(&mut self, ui: &mut egui::Ui, area: Rect) -> bool {
-        let item_count = 9;
+        let item_count = 6;
         let btn_size = 36.0;
         let gap = 5.0;
         let pad_y = 8.0;
@@ -4905,7 +5539,7 @@ impl PlayerApp {
         }
         y += btn_size + gap;
 
-        // 2. My Likes (我的喜欢)
+        // 3. My Likes (我的喜欢)
         let in_liked = matches!(
             self.mode,
             ViewMode::CollectionGrid(CollectionKind::Liked)
@@ -4929,7 +5563,7 @@ impl PlayerApp {
         }
         y += btn_size + gap;
 
-        // 3. My Collects (我的收藏)
+        // 4. My Collects (我的收藏)
         let in_collected = matches!(
             self.mode,
             ViewMode::CollectionGrid(CollectionKind::Collected)
@@ -4953,7 +5587,7 @@ impl PlayerApp {
         }
         y += btn_size + gap;
 
-        // 4. Watch History (观看历史: 本地 + 云端双 Tab)
+        // 5. Watch History (观看历史: 本地 + 云端双 Tab)
         let in_history = matches!(self.mode, ViewMode::HistoryGrid | ViewMode::HistoryPlayer);
         let (r, resp) = dock_btn(ui, "dock_history", y, in_history, true, "观看历史");
         ui_icons::draw_history(
@@ -4971,54 +5605,7 @@ impl PlayerApp {
         }
         y += btn_size + gap;
 
-        // 5. Prev video
-        let (r, resp) = dock_btn(ui, "dock_prev", y, false, false, "上一条 (↑ / K / 滚轮)");
-        ui_icons::draw_chevron(
-            ui.painter(),
-            r.center(),
-            18.0,
-            true,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 195),
-        );
-        if resp.clicked() {
-            self.prev();
-        }
-        y += btn_size + gap;
-
-        // 3. Next video
-        let (r, resp) = dock_btn(ui, "dock_next", y, false, false, "下一条 (↓ / J / 滚轮)");
-        ui_icons::draw_chevron(
-            ui.painter(),
-            r.center(),
-            18.0,
-            false,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 195),
-        );
-        if resp.clicked() {
-            self.next();
-        }
-        y += btn_size + gap;
-
-        // 4. Clean screen mode
-        let (r, resp) = dock_btn(ui, "dock_clean", y, self.clear_mode, true, "清屏模式 (C)");
-        ui_icons::draw_clean_icon(
-            ui.painter(),
-            r.center(),
-            18.0,
-            self.clear_mode,
-            if self.clear_mode {
-                ui_icons::ACCENT
-            } else {
-                Color32::from_rgba_unmultiplied(255, 255, 255, 195)
-            },
-        );
-        if resp.clicked() {
-            self.clear_mode = !self.clear_mode;
-            self.show_toast(if self.clear_mode { "已开启清屏" } else { "已退出清屏" });
-        }
-        y += btn_size + gap;
-
-        // 7. Listen mode (听抖音)
+        // 6. Listen mode (听抖音)
         let (r, resp) = dock_btn(ui, "dock_listen", y, self.listen_mode, true, "听抖音（仅音频）");
         ui_icons::paint_icon(
             ui.painter(),
@@ -9008,7 +9595,13 @@ impl PlayerApp {
         }
     }
 
-    fn draw_stage(&mut self, ui: &mut egui::Ui, stage: Rect, status: mpv_player::Status) {
+    fn draw_stage(
+        &mut self,
+        ui: &mut egui::Ui,
+        stage: Rect,
+        status: mpv_player::Status,
+        dock_already_drawn: bool,
+    ) {
         let edge_to_edge = self.fullscreen || self.page_fullscreen;
         let radius = if edge_to_edge {
             CornerRadius::ZERO
@@ -9461,6 +10054,7 @@ impl PlayerApp {
         // Caption & Right Rail (hidden in clean mode & page_fullscreen)
         let mut overlay_clicked = false;
         let mut open_author_req: Option<(String, String, String)> = None;
+        let mut open_author_drawer_req: Option<(String, String, String)> = None;
         let mut open_mix_req: Option<douyin::MixInfo> = None;
 
         // Album photo left/right navigation arrows & top-right counter pill
@@ -9632,7 +10226,7 @@ impl PlayerApp {
                     overlay_clicked = true;
                 }
                 if rail_author {
-                    open_author_req = Some((
+                    open_author_drawer_req = Some((
                         item.author_sec_uid.clone(),
                         item.author.clone(),
                         item.avatar.clone(),
@@ -9648,7 +10242,7 @@ impl PlayerApp {
             (None, None, None, None)
         };
 
-        if !edge_to_edge && ui.max_rect().width() >= 580.0 {
+        if !dock_already_drawn && !edge_to_edge && ui.max_rect().width() >= 580.0 {
             let dock_area = floating_dock_area(stage);
             if self.draw_dock(ui, dock_area) {
                 overlay_clicked = true;
@@ -9657,6 +10251,9 @@ impl PlayerApp {
 
         if album_auto_next {
             self.next();
+        } else if let Some((sec_uid, name, avatar)) = open_author_drawer_req {
+            let allow_drawer = !self.page_fullscreen && ui.max_rect().width() >= 680.0;
+            self.toggle_author_drawer(sec_uid, name, avatar, allow_drawer);
         } else if let Some((sec_uid, name, avatar)) = open_author_req {
             self.open_author_page(sec_uid, name, avatar);
         } else if let Some(mix) = open_mix_req {
@@ -10202,14 +10799,23 @@ impl PlayerApp {
             4.0
         };
 
-        // Top: Clickable author circular avatar -> opens UP 主主页
+        // Top: Clickable author circular avatar -> toggles TA的作品 side drawer
         let avatar_cy = bottom_center_y - avatar_slot * step_y - 4.0;
         let avatar_c = Pos2::new(cx, avatar_cy);
         let avatar_r = avatar_sz * 0.5;
         let avatar_hit = Rect::from_center_size(avatar_c, Vec2::splat(avatar_sz + 8.0));
+        let author_drawer_active = self.comments.open
+            && self.drawer_tab == DrawerTab::AuthorWorks
+            && !item.author_sec_uid.is_empty()
+            && self.author_drawer.sec_uid == item.author_sec_uid;
+        let avatar_tip = if author_drawer_active {
+            "收起 TA 的作品侧栏".to_owned()
+        } else {
+            format!("侧边查看 @{} 的作品", item.author)
+        };
         let avatar_resp = ui
             .interact(avatar_hit, ui.make_persistent_id("rail_avatar"), Sense::click())
-            .on_hover_text(format!("进入 @{} 的主页", item.author));
+            .on_hover_text(avatar_tip);
         if avatar_resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -10254,7 +10860,7 @@ impl PlayerApp {
             draw_r,
             Stroke::new(
                 2.0,
-                if avatar_resp.hovered() {
+                if avatar_resp.hovered() || author_drawer_active {
                     ui_icons::ACCENT
                 } else {
                     Color32::WHITE
@@ -10288,16 +10894,74 @@ impl PlayerApp {
             Pos2::new(panel_rect.right(), panel_rect.top() + header_h),
         );
 
-        let cur_mix = self.current().and_then(|it| it.mix.clone());
+        let cur_item = self.current().cloned();
+        let cur_id = cur_item.as_ref().map(|it| it.id.clone()).unwrap_or_default();
+        let cur_comments = cur_item.as_ref().map_or(0, |it| it.comments);
+        let cur_author = cur_item
+            .as_ref()
+            .filter(|it| !it.author_sec_uid.is_empty())
+            .map(|it| (it.author_sec_uid.clone(), it.author.clone(), it.avatar.clone()));
+        let has_author_tab = cur_author.is_some()
+            || (self.mode == ViewMode::AuthorDrawerPlayer && !self.author_drawer.sec_uid.is_empty());
+        let cur_mix = cur_item.as_ref().and_then(|it| it.mix.clone());
         let has_mix_tab = cur_mix.is_some()
             || (self.mode == ViewMode::MixPlayer && !self.mix_state.mix_id.is_empty());
+        let has_multi_tabs = has_author_tab || has_mix_tab;
+        let effective_tab = match self.drawer_tab {
+            DrawerTab::AuthorWorks if has_author_tab => DrawerTab::AuthorWorks,
+            DrawerTab::Mix if has_mix_tab => DrawerTab::Mix,
+            _ => DrawerTab::Comments,
+        };
 
         let mut tx = header_rect.left() + 16.0;
         let mut switch_tab: Option<DrawerTab> = None;
 
+        // Tab 0: TA的作品 (shown when current video has an author)
+        if has_author_tab {
+            let active = effective_tab == DrawerTab::AuthorWorks;
+            let col = if active {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 242)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 130)
+            };
+            let font = if active {
+                bold_font(15.0)
+            } else {
+                FontId::proportional(14.5)
+            };
+            let g = clipped.layout_no_wrap("TA的作品".to_owned(), font, col);
+            let gw = g.size().x;
+            let gh = g.size().y;
+            let tab_rect = Rect::from_min_size(
+                Pos2::new(tx - 4.0, header_rect.top() + 4.0),
+                Vec2::new(gw + 8.0, header_h - 8.0),
+            );
+            let resp =
+                ui.interact(tab_rect, ui.make_persistent_id("drawer_tab_author"), Sense::click());
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            clipped.galley(Pos2::new(tx, header_rect.center().y - gh * 0.5), g, col);
+            if active {
+                let bar_w = 24.0;
+                clipped.rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(tx + (gw - bar_w) * 0.5, header_rect.bottom() - 2.5),
+                        Vec2::new(bar_w, 2.5),
+                    ),
+                    CornerRadius::same(2),
+                    ui_icons::ACCENT,
+                );
+            }
+            if resp.clicked() && !active {
+                switch_tab = Some(DrawerTab::AuthorWorks);
+            }
+            tx += gw + 18.0;
+        }
+
         // Tab 1: 评论
         {
-            let active = self.drawer_tab == DrawerTab::Comments || !has_mix_tab;
+            let active = effective_tab == DrawerTab::Comments;
             let title_col = if active {
                 Color32::from_rgba_unmultiplied(255, 255, 255, 242)
             } else {
@@ -10317,14 +10981,19 @@ impl PlayerApp {
             let title_w = title_g.size().x;
             let title_h = title_g.size().y;
 
-            let count_g = (self.comments.total > 0).then(|| {
+            let display_comments = if !cur_id.is_empty() && self.comments.aweme_id == cur_id {
+                self.comments.total.max(cur_comments)
+            } else {
+                cur_comments
+            };
+            let count_g = (display_comments > 0).then(|| {
                 clipped.layout_no_wrap(
-                    short_count(self.comments.total),
+                    short_count(display_comments),
                     FontId::proportional(12.5),
                     count_col,
                 )
             });
-            let count_gap = if count_g.is_some() { 6.0 } else { 0.0 };
+            let count_gap = if count_g.is_some() { 5.0 } else { 0.0 };
             let count_w = count_g.as_ref().map_or(0.0, |g| g.size().x);
             let total_w = title_w + count_gap + count_w;
 
@@ -10335,9 +11004,9 @@ impl PlayerApp {
             let resp = ui.interact(
                 tab_rect,
                 ui.make_persistent_id("drawer_tab_comments"),
-                if has_mix_tab { Sense::click() } else { Sense::hover() },
+                if has_multi_tabs { Sense::click() } else { Sense::hover() },
             );
-            if has_mix_tab && resp.hovered() {
+            if has_multi_tabs && resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             clipped.galley(
@@ -10353,7 +11022,7 @@ impl PlayerApp {
                     count_col,
                 );
             }
-            if active && has_mix_tab {
+            if active && has_multi_tabs {
                 let bar_w = 20.0;
                 clipped.rect_filled(
                     Rect::from_min_size(
@@ -10367,12 +11036,12 @@ impl PlayerApp {
             if resp.clicked() && !active {
                 switch_tab = Some(DrawerTab::Comments);
             }
-            tx += total_w + 22.0;
+            tx += total_w + 18.0;
         }
 
         // Tab 2: 合集 (shown when the video belongs to a mix)
         if has_mix_tab {
-            let active = self.drawer_tab == DrawerTab::Mix;
+            let active = effective_tab == DrawerTab::Mix;
             let col = if active {
                 Color32::from_rgba_unmultiplied(255, 255, 255, 242)
             } else {
@@ -10414,10 +11083,19 @@ impl PlayerApp {
         if let Some(tab) = switch_tab {
             self.drawer_tab = tab;
             match tab {
+                DrawerTab::AuthorWorks => {
+                    if let Some((sec_uid, name, avatar)) = cur_author.clone() {
+                        self.load_author_drawer(sec_uid, name, avatar, true);
+                    } else if self.mode == ViewMode::AuthorDrawerPlayer
+                        && !self.author_drawer.posts.is_empty()
+                    {
+                        self.author_drawer.scroll_to_current = true;
+                    }
+                }
                 DrawerTab::Comments => {
-                    if let Some(item) = self.current().cloned() {
+                    if let Some(item) = cur_item.as_ref() {
                         if self.comments.aweme_id != item.id {
-                            self.load_comments_for(&item, true);
+                            self.load_comments_for(item, true);
                         }
                     }
                 }
@@ -10472,6 +11150,10 @@ impl PlayerApp {
             return;
         }
 
+        if self.drawer_tab == DrawerTab::AuthorWorks && has_author_tab {
+            self.draw_author_drawer_body(ui, body_rect);
+            return;
+        }
         if self.drawer_tab == DrawerTab::Mix && has_mix_tab {
             self.draw_mix_drawer_body(ui, body_rect);
             return;
@@ -10958,6 +11640,754 @@ impl PlayerApp {
                 let reset = self.comments.items.is_empty();
                 self.load_comments_for(&item, reset);
             }
+        }
+    }
+
+    fn draw_author_drawer_body(&mut self, ui: &mut egui::Ui, body_rect: Rect) {
+        let cur_item = self.current().cloned();
+        let current_id = cur_item.as_ref().map(|it| it.id.clone()).unwrap_or_default();
+
+        let sec_uid = self.author_drawer.sec_uid.clone();
+        let name = self.author_drawer.display_name().to_owned();
+        let avatar_url = self.author_drawer.display_avatar().to_owned();
+        let profile = self.author_drawer.profile.clone();
+        let profile_loading = self.author_drawer.profile_loading;
+        let profile_error = self.author_drawer.profile_error.clone();
+        let total = self.author_drawer.posts.len();
+        let loading = self.author_drawer.posts_loading;
+        let has_more = self.author_drawer.has_more;
+        let err_opt = self.author_drawer.posts_error.clone();
+        let logged_in = self.me.is_some();
+        let ic_heart = self.icons.heart.clone();
+
+        let current_in_list = self.author_drawer.position_of_id(&current_id).is_some();
+        let current_belongs_to_author = !current_id.is_empty()
+            && (current_in_list
+                || cur_item
+                    .as_ref()
+                    .is_some_and(|it| !sec_uid.is_empty() && it.author_sec_uid == sec_uid));
+        let locating = self.author_drawer.locate_target_id.is_some();
+
+        let mut clicked_post: Option<usize> = None;
+        let mut want_more = false;
+        let mut want_retry_profile = false;
+        let mut want_open_full_page = false;
+        let mut want_locate_fetch = false;
+        let mut want_login = false;
+        let mut want_scroll_to_current = self.author_drawer.scroll_to_current;
+        let mut scrolled_to_current = false;
+
+        // Pinned author summary bar (avatar, @nickname, followers · likes, open full profile)
+        let sub_header_h = 62.0;
+        let sub_header_rect = Rect::from_min_max(
+            body_rect.min,
+            Pos2::new(
+                body_rect.right(),
+                (body_rect.top() + sub_header_h).min(body_rect.bottom()),
+            ),
+        );
+        let scroll_rect = Rect::from_min_max(
+            Pos2::new(body_rect.left(), sub_header_rect.bottom() + 1.0),
+            body_rect.max,
+        );
+
+        {
+            let clipped = ui.painter().with_clip_rect(sub_header_rect);
+            let av_size = 40.0;
+            let av_rad = av_size * 0.5;
+            let av_rect = Rect::from_min_size(
+                Pos2::new(
+                    sub_header_rect.left() + 10.0,
+                    sub_header_rect.center().y - av_rad,
+                ),
+                Vec2::splat(av_size),
+            );
+            let av_resp = ui
+                .interact(
+                    av_rect,
+                    ui.make_persistent_id("author_drawer_avatar"),
+                    Sense::click(),
+                )
+                .on_hover_text("打开 UP 主完整主页");
+            if av_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if av_resp.clicked() {
+                want_open_full_page = true;
+            }
+            if let Some(tex) = self.images.get(&avatar_url, 128) {
+                image_cache::paint_cover_image(
+                    &clipped,
+                    av_rect,
+                    CornerRadius::same(av_rad as u8),
+                    tex,
+                    Color32::WHITE,
+                );
+            } else {
+                clipped.circle_filled(av_rect.center(), av_rad, author_color(&name));
+                let ch = name
+                    .chars()
+                    .next()
+                    .map(|c| c.to_uppercase().to_string())
+                    .unwrap_or_else(|| "抖".into());
+                clipped.text(
+                    av_rect.center(),
+                    Align2::CENTER_CENTER,
+                    ch,
+                    FontId::proportional(16.0),
+                    Color32::WHITE,
+                );
+            }
+            clipped.circle_stroke(
+                av_rect.center(),
+                av_rad,
+                Stroke::new(
+                    1.5,
+                    if av_resp.hovered() {
+                        ui_icons::ACCENT
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 95)
+                    },
+                ),
+            );
+
+            let show_profile_btn = sub_header_rect.width() >= 210.0;
+            let show_locate_btn = current_belongs_to_author && sub_header_rect.width() >= 230.0;
+            let locate_wide = sub_header_rect.width() >= 324.0;
+            let btn_h = 26.0;
+            let profile_btn_w = 54.0;
+            let locate_btn_w = if locate_wide { 58.0 } else { 28.0 };
+            let btn_gap = 6.0;
+            let mut right_reserve = 10.0;
+            if show_profile_btn {
+                right_reserve += profile_btn_w + 8.0;
+            }
+            if show_locate_btn {
+                right_reserve += locate_btn_w + if show_profile_btn { btn_gap } else { 8.0 };
+            }
+            let text_left = av_rect.right() + 10.0;
+            let text_w = (sub_header_rect.right() - right_reserve - text_left).max(40.0);
+
+            let display_at = if name.trim().is_empty() {
+                "@抖音用户".to_owned()
+            } else {
+                format!("@{name}")
+            };
+            let mut name_job = egui::text::LayoutJob::single_section(
+                display_at.clone(),
+                egui::TextFormat::simple(bold_font(13.5), Color32::WHITE),
+            );
+            name_job.wrap = egui::text::TextWrapping {
+                max_width: text_w,
+                max_rows: 1,
+                break_anywhere: true,
+                overflow_character: Some('…'),
+            };
+            let name_galley = clipped.layout_job(name_job);
+            let name_pos = Pos2::new(text_left, sub_header_rect.top() + 12.0);
+            let name_hit = Rect::from_min_size(
+                name_pos,
+                Vec2::new(name_galley.size().x.min(text_w), name_galley.size().y.max(18.0)),
+            );
+            let name_resp = ui
+                .interact(
+                    name_hit,
+                    ui.make_persistent_id("author_drawer_name"),
+                    Sense::click(),
+                )
+                .on_hover_text(format!("{display_at}（点击打开完整主页）"));
+            if name_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if name_resp.clicked() {
+                want_open_full_page = true;
+            }
+            clipped.galley(name_pos, name_galley, Color32::WHITE);
+            if name_resp.hovered() {
+                clipped.line_segment(
+                    [
+                        Pos2::new(name_hit.left(), name_hit.bottom() - 1.0),
+                        Pos2::new(name_hit.right(), name_hit.bottom() - 1.0),
+                    ],
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 190)),
+                );
+            }
+
+            let stats_pos = Pos2::new(text_left, sub_header_rect.top() + 33.0);
+            let (stats_txt, stats_col, retryable) = if let Some(ref p) = profile {
+                (
+                    format!(
+                        "{} 粉丝 · {} 获赞",
+                        short_count(p.followers),
+                        short_count(p.liked)
+                    ),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 138),
+                    false,
+                )
+            } else if profile_loading {
+                (
+                    "正在加载作者资料…".to_owned(),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 110),
+                    false,
+                )
+            } else if profile_error.is_some() {
+                (
+                    "资料加载失败 · 点击重试".to_owned(),
+                    Color32::from_rgba_unmultiplied(255, 155, 160, 215),
+                    true,
+                )
+            } else if total > 0 {
+                (
+                    format!("已加载 {total} 个作品"),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 125),
+                    false,
+                )
+            } else {
+                (
+                    "点击作品快速切换播放".to_owned(),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 115),
+                    false,
+                )
+            };
+            let mut s_job = egui::text::LayoutJob::single_section(
+                stats_txt,
+                egui::TextFormat::simple(FontId::proportional(11.5), stats_col),
+            );
+            s_job.wrap = egui::text::TextWrapping {
+                max_width: text_w,
+                max_rows: 1,
+                break_anywhere: true,
+                overflow_character: Some('…'),
+            };
+            let s_galley = clipped.layout_job(s_job);
+            if retryable {
+                let r_hit = Rect::from_min_size(
+                    stats_pos,
+                    Vec2::new(s_galley.size().x.min(text_w), s_galley.size().y.max(16.0)),
+                );
+                let r_resp = ui.interact(
+                    r_hit,
+                    ui.make_persistent_id("author_drawer_retry_profile"),
+                    Sense::click(),
+                );
+                if r_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if r_resp.clicked() {
+                    want_retry_profile = true;
+                }
+            }
+            clipped.galley(stats_pos, s_galley, stats_col);
+
+            let mut right_cursor = sub_header_rect.right() - 10.0;
+            if show_profile_btn {
+                let btn_rect = Rect::from_min_size(
+                    Pos2::new(
+                        right_cursor - profile_btn_w,
+                        sub_header_rect.center().y - btn_h * 0.5,
+                    ),
+                    Vec2::new(profile_btn_w, btn_h),
+                );
+                let btn_resp = ui
+                    .interact(
+                        btn_rect,
+                        ui.make_persistent_id("author_drawer_open_full"),
+                        Sense::click(),
+                    )
+                    .on_hover_text("打开完整主页（含简介、喜欢列表与大图网格）");
+                if btn_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                let bg = if btn_resp.hovered() {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 34)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 16)
+                };
+                let border = if btn_resp.hovered() {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 90)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 36)
+                };
+                clipped.rect_filled(btn_rect, CornerRadius::same(13), bg);
+                clipped.rect_stroke(
+                    btn_rect,
+                    CornerRadius::same(13),
+                    Stroke::new(1.0, border),
+                    egui::StrokeKind::Inside,
+                );
+                clipped.text(
+                    btn_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "主页 ›",
+                    FontId::proportional(11.5),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 236),
+                );
+                if btn_resp.clicked() {
+                    want_open_full_page = true;
+                }
+                right_cursor = btn_rect.left() - btn_gap;
+            }
+
+            if show_locate_btn {
+                let locate_rect = Rect::from_min_size(
+                    Pos2::new(
+                        right_cursor - locate_btn_w,
+                        sub_header_rect.center().y - btn_h * 0.5,
+                    ),
+                    Vec2::new(locate_btn_w, btn_h),
+                );
+                let tip = if locating {
+                    "正在翻页查找当前视频（点击取消）"
+                } else if current_in_list {
+                    "定位到当前播放视频"
+                } else {
+                    "翻页定位当前播放视频"
+                };
+                let loc_resp = ui
+                    .interact(
+                        locate_rect,
+                        ui.make_persistent_id("author_drawer_locate_current"),
+                        Sense::click(),
+                    )
+                    .on_hover_text(tip);
+                if loc_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                let bg = if locating {
+                    Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 76)
+                } else if loc_resp.hovered() {
+                    Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 56)
+                } else {
+                    Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 28)
+                };
+                let border = if locating || loc_resp.hovered() {
+                    Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 195)
+                } else {
+                    Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 110)
+                };
+                clipped.rect_filled(locate_rect, CornerRadius::same(13), bg);
+                clipped.rect_stroke(
+                    locate_rect,
+                    CornerRadius::same(13),
+                    Stroke::new(1.0, border),
+                    egui::StrokeKind::Inside,
+                );
+                if locate_wide {
+                    let icon_center =
+                        Pos2::new(locate_rect.left() + 14.0, locate_rect.center().y);
+                    ui_icons::draw_locate(&clipped, icon_center, 11.5, ui_icons::ACCENT);
+                    clipped.text(
+                        Pos2::new(locate_rect.left() + 24.0, locate_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        if locating { "查找" } else { "定位" },
+                        FontId::proportional(11.5),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 238),
+                    );
+                } else {
+                    ui_icons::draw_locate(&clipped, locate_rect.center(), 12.0, ui_icons::ACCENT);
+                }
+                if loc_resp.clicked() {
+                    if !locating && current_in_list {
+                        want_scroll_to_current = true;
+                        self.author_drawer.scroll_to_current = true;
+                    } else {
+                        want_locate_fetch = true;
+                    }
+                }
+            }
+
+            clipped.line_segment(
+                [
+                    Pos2::new(sub_header_rect.left() + 8.0, sub_header_rect.bottom() - 0.5),
+                    Pos2::new(sub_header_rect.right() - 8.0, sub_header_rect.bottom() - 0.5),
+                ],
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 14)),
+            );
+        }
+
+        if scroll_rect.height() < 24.0 {
+            if want_open_full_page {
+                self.open_author_page(sec_uid, name, avatar_url);
+            } else if want_locate_fetch {
+                self.locate_current_author_work();
+            }
+            return;
+        }
+
+        let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(scroll_rect));
+        egui::ScrollArea::vertical()
+            .id_salt(("author_drawer_scroll", sec_uid.as_str()))
+            .auto_shrink([false, false])
+            .show(&mut body_ui, |ui| {
+                ui.add_space(8.0);
+
+                if total == 0 {
+                    ui.add_space(42.0);
+                    ui.vertical_centered(|ui| {
+                        if loading {
+                            ui.label(
+                                egui::RichText::new("正在加载 TA 的作品…")
+                                    .font(FontId::proportional(13.0))
+                                    .color(Color32::from_rgba_unmultiplied(255, 255, 255, 130)),
+                            );
+                        } else if let Some(err) = err_opt {
+                            ui.label(
+                                egui::RichText::new(err)
+                                    .font(FontId::proportional(12.5))
+                                    .color(Color32::from_rgba_unmultiplied(255, 150, 155, 220)),
+                            );
+                            ui.add_space(10.0);
+                            if pill_button(ui, "重试") {
+                                want_more = true;
+                            }
+                        } else {
+                            ui.label(
+                                egui::RichText::new("暂无可播放的公开作品")
+                                    .font(FontId::proportional(13.0))
+                                    .color(Color32::from_rgba_unmultiplied(255, 255, 255, 120)),
+                            );
+                        }
+                    });
+                    return;
+                }
+
+                const COLS: usize = 3;
+                let left_pad = 8.0;
+                let right_pad = 10.0;
+                let gap = 6.0;
+                let avail_w = (ui.available_width() - left_pad - right_pad).max(160.0);
+                let card_w = ((avail_w - gap * (COLS as f32 - 1.0)) / COLS as f32)
+                    .floor()
+                    .max(48.0);
+                let card_h = (card_w * 1.34).round();
+                let cull_clip = ui.clip_rect().expand(card_h + 140.0);
+
+                for row_start in (0..total).step_by(COLS) {
+                    let row_end = (row_start + COLS).min(total);
+                    let row_top = ui.cursor().top();
+                    if row_top + card_h < cull_clip.top() || row_top > cull_clip.bottom() {
+                        let (_, rect) = ui.allocate_space(Vec2::new(avail_w + left_pad, card_h));
+                        if want_scroll_to_current
+                            && !current_id.is_empty()
+                            && self.author_drawer.posts[row_start..row_end]
+                                .iter()
+                                .any(|p| p.id == current_id)
+                        {
+                            ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                            scrolled_to_current = true;
+                        }
+                        ui.add_space(gap);
+                        continue;
+                    }
+
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.add_space(left_pad);
+
+                        for col in 0..COLS {
+                            let idx = row_start + col;
+                            if idx >= total {
+                                break;
+                            }
+                            if col > 0 {
+                                ui.add_space(gap);
+                            }
+
+                            let post = &self.author_drawer.posts[idx];
+                            let is_playing = !current_id.is_empty() && post.id == current_id;
+                            let post_cover = post.cover.clone();
+                            let post_id = post.id.clone();
+                            let post_is_top = post.is_top;
+                            let post_likes = post.likes;
+                            let post_album_badge = post.album.as_ref().map(|alb| {
+                                let count = alb.photos.len();
+                                if alb.has_live_photo() {
+                                    if count > 1 {
+                                        format!("实况·{count}")
+                                    } else {
+                                        "实况".to_owned()
+                                    }
+                                } else if count > 1 {
+                                    format!("图文·{count}")
+                                } else {
+                                    "图文".to_owned()
+                                }
+                            });
+                            let post_tip = {
+                                let clean = post.desc.replace(['\r', '\n'], " ");
+                                let trimmed = clean.trim();
+                                if trimmed.is_empty() {
+                                    if is_playing {
+                                        "正在播放".to_owned()
+                                    } else {
+                                        "点击播放".to_owned()
+                                    }
+                                } else {
+                                    let short: String = trimmed.chars().take(72).collect();
+                                    if trimmed.chars().count() > 72 {
+                                        format!("{short}…")
+                                    } else {
+                                        short
+                                    }
+                                }
+                            };
+
+                            let (card_rect, resp) = ui.allocate_exact_size(
+                                Vec2::new(card_w, card_h),
+                                Sense::click(),
+                            );
+                            let hovered = resp.hovered();
+                            if hovered {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if is_playing && want_scroll_to_current {
+                                ui.scroll_to_rect(card_rect, Some(egui::Align::Center));
+                                scrolled_to_current = true;
+                            }
+
+                            let card_rad = CornerRadius::same(7);
+                            let p = ui.painter();
+                            if let Some(tex) = self.images.get(&post_cover, 360) {
+                                image_cache::paint_cover_image(
+                                    p,
+                                    card_rect,
+                                    card_rad,
+                                    tex,
+                                    Color32::WHITE,
+                                );
+                            } else {
+                                let accent_tint = author_color(&post_id).linear_multiply(0.32);
+                                p.rect_filled(card_rect, card_rad, Color32::from_rgb(0x1c, 0x1d, 0x25));
+                                ui_icons::vertical_gradient(
+                                    p,
+                                    card_rect,
+                                    accent_tint,
+                                    Color32::from_rgb(0x12, 0x13, 0x19),
+                                );
+                            }
+
+                            // Bottom dark scrim for like count and album badge
+                            ui_icons::vertical_gradient(
+                                p,
+                                Rect::from_min_max(
+                                    Pos2::new(card_rect.left(), card_rect.bottom() - 36.0),
+                                    card_rect.max,
+                                ),
+                                Color32::TRANSPARENT,
+                                Color32::from_black_alpha(185),
+                            );
+
+                            // Playing state scrim + centered "播放中" indicator
+                            if is_playing {
+                                p.rect_filled(card_rect, card_rad, Color32::from_black_alpha(128));
+                                let center = card_rect.center();
+                                // Subtle 3-bar accent equalizer above text
+                                let eq_base_y = center.y - 8.0;
+                                for (dx, h) in [(-6.0, 6.0), (0.0, 11.0), (6.0, 8.0)] {
+                                    p.rect_filled(
+                                        Rect::from_min_max(
+                                            Pos2::new(center.x + dx - 1.3, eq_base_y - h),
+                                            Pos2::new(center.x + dx + 1.3, eq_base_y),
+                                        ),
+                                        CornerRadius::same(1),
+                                        ui_icons::ACCENT,
+                                    );
+                                }
+                                shadow_text_centered(
+                                    p,
+                                    Pos2::new(center.x, center.y + 4.0),
+                                    "播放中",
+                                    bold_font(12.0),
+                                    Color32::WHITE,
+                                );
+                            } else if hovered {
+                                p.rect_filled(
+                                    card_rect,
+                                    card_rad,
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+                                );
+                            }
+
+                            // Top-left "置顶" pill badge
+                            if post_is_top {
+                                let pin_rect = Rect::from_min_size(
+                                    Pos2::new(card_rect.left() + 5.0, card_rect.top() + 5.0),
+                                    Vec2::new(29.0, 16.0),
+                                );
+                                p.rect_filled(
+                                    pin_rect,
+                                    CornerRadius::same(4),
+                                    Color32::from_rgb(0xfa, 0xce, 0x15),
+                                );
+                                p.text(
+                                    pin_rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    "置顶",
+                                    bold_font(10.0),
+                                    Color32::from_rgb(0x16, 0x16, 0x16),
+                                );
+                            }
+
+                            // Bottom-left heart + like count
+                            let bottom_y = card_rect.bottom() - 10.5;
+                            ui_icons::paint_icon(
+                                p,
+                                &ic_heart,
+                                Pos2::new(card_rect.left() + 10.0, bottom_y),
+                                10.5,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 232),
+                                true,
+                            );
+                            let like_txt = short_count(post_likes);
+                            p.text(
+                                Pos2::new(card_rect.left() + 17.5, bottom_y + 1.0),
+                                Align2::LEFT_CENTER,
+                                &like_txt,
+                                FontId::proportional(10.8),
+                                Color32::from_black_alpha(150),
+                            );
+                            p.text(
+                                Pos2::new(card_rect.left() + 17.5, bottom_y),
+                                Align2::LEFT_CENTER,
+                                like_txt,
+                                FontId::proportional(10.8),
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 240),
+                            );
+
+                            // Bottom-right "图文" / "实况" badge
+                            if let Some(badge) = post_album_badge {
+                                if card_w >= 76.0 {
+                                    let bg_g = p.layout_no_wrap(
+                                        badge,
+                                        FontId::proportional(9.5),
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 235),
+                                    );
+                                    let bw = bg_g.size().x + 8.0;
+                                    let bh = 15.0;
+                                    let badge_rect = Rect::from_min_size(
+                                        Pos2::new(
+                                            card_rect.right() - bw - 4.0,
+                                            card_rect.bottom() - bh - 3.5,
+                                        ),
+                                        Vec2::new(bw, bh),
+                                    );
+                                    p.rect_filled(
+                                        badge_rect,
+                                        CornerRadius::same(4),
+                                        Color32::from_black_alpha(155),
+                                    );
+                                    p.galley(
+                                        Pos2::new(
+                                            badge_rect.left() + 4.0,
+                                            badge_rect.center().y - bg_g.size().y * 0.5,
+                                        ),
+                                        bg_g,
+                                        Color32::WHITE,
+                                    );
+                                }
+                            }
+
+                            // Card outline
+                            let border = if is_playing {
+                                Stroke::new(1.8, ui_icons::ACCENT)
+                            } else if hovered {
+                                Stroke::new(1.2, Color32::from_rgba_unmultiplied(255, 255, 255, 130))
+                            } else {
+                                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 16))
+                            };
+                            p.rect_stroke(card_rect, card_rad, border, egui::StrokeKind::Inside);
+
+                            if resp.on_hover_text(post_tip).clicked() {
+                                clicked_post = Some(idx);
+                            }
+                        }
+                    });
+                    ui.add_space(gap);
+                }
+
+                // Auto-fetch next page smoothly when scrolled near the bottom
+                if has_more
+                    && !loading
+                    && err_opt.is_none()
+                    && ui.cursor().top() <= ui.clip_rect().bottom() + 260.0
+                {
+                    want_more = true;
+                }
+
+                ui.add_space(6.0);
+                ui.vertical_centered(|ui| {
+                    if loading {
+                        ui.label(
+                            egui::RichText::new("正在加载更多作品…")
+                                .font(FontId::proportional(12.0))
+                                .color(Color32::from_rgba_unmultiplied(255, 255, 255, 120)),
+                        );
+                    } else if let Some(err) = err_opt {
+                        ui.label(
+                            egui::RichText::new(err)
+                                .font(FontId::proportional(12.0))
+                                .color(Color32::from_rgba_unmultiplied(255, 150, 155, 215)),
+                        );
+                        ui.add_space(6.0);
+                        if pill_button(ui, "重试") {
+                            want_more = true;
+                        }
+                    } else if has_more {
+                        if pill_button(ui, "加载更多作品") {
+                            want_more = true;
+                        }
+                    } else {
+                        let works_total = profile.as_ref().map(|p| p.works).unwrap_or(0);
+                        if !logged_in && works_total > total as u64 {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "游客仅展示近期 {total} 个作品（共 {} 个）",
+                                    short_count(works_total)
+                                ))
+                                .font(FontId::proportional(11.5))
+                                .color(Color32::from_rgba_unmultiplied(255, 255, 255, 110)),
+                            );
+                            ui.add_space(6.0);
+                            if pill_button(ui, "登录后看全部") {
+                                want_login = true;
+                            }
+                        } else {
+                            ui.label(
+                                egui::RichText::new("— 已显示全部作品 —")
+                                    .font(FontId::proportional(11.5))
+                                    .color(Color32::from_rgba_unmultiplied(255, 255, 255, 85)),
+                            );
+                        }
+                    }
+                    ui.add_space(14.0);
+                });
+            });
+
+        if scrolled_to_current
+            || (want_scroll_to_current
+                && !loading
+                && self.author_drawer.locate_target_id.is_none()
+                && (current_id.is_empty()
+                    || self.author_drawer.position_of_id(&current_id).is_none()))
+        {
+            self.author_drawer.scroll_to_current = false;
+        }
+
+        if let Some(idx) = clicked_post {
+            self.play_author_drawer_index(idx, 0.0);
+        } else if want_open_full_page {
+            self.open_author_page(sec_uid, name, avatar_url);
+        } else if want_locate_fetch {
+            self.locate_current_author_work();
+        } else if want_login {
+            self.login_modal.pending_after_login = None;
+            self.open_login_modal();
+        } else if want_retry_profile && !sec_uid.is_empty() {
+            self.author_drawer.profile_loading = true;
+            self.author_drawer.profile_error = None;
+            let _ = self.fetcher.send(FetchReq::AuthorProfile { sec_uid });
+        } else if want_more {
+            self.request_more_author_drawer_posts();
         }
     }
 
@@ -12920,7 +14350,7 @@ impl eframe::App for PlayerApp {
         let edge_to_edge = self.fullscreen || self.page_fullscreen;
 
         let eased_drawer = 1.0 - (1.0 - self.comments.open_anim).powi(3);
-        let full_panel_w = (full_rect.width() * 0.28).clamp(290.0, 360.0);
+        let full_panel_w = (full_rect.width() * 0.29).clamp(300.0, 384.0);
         let drawer_w = if !self.mode.is_grid()
             && !self.page_fullscreen
             && eased_drawer > 0.005
@@ -12982,7 +14412,12 @@ impl eframe::App for PlayerApp {
 
         // Grid views keep their outside navigation. In playback the dock is
         // painted over the video, without reserving a separate black column.
-        let show_dock = !edge_to_edge && full_rect.width() >= 580.0 && self.mode.is_grid();
+        // Snapshot `frame_is_grid` before `draw_dock` runs: clicking 推荐流 / 关注
+        // from a grid switches `self.mode` into playback, and without skipping the
+        // stage dock for this frame `draw_dock` would run a second time on the same
+        // click event and trigger the in-feed "back to #1" / refresh action!
+        let frame_is_grid = self.mode.is_grid();
+        let show_dock = !edge_to_edge && full_rect.width() >= 580.0 && frame_is_grid;
         let stage_left = if show_dock {
             let dock_area = Rect::from_min_max(
                 Pos2::new(full_rect.left() + 14.0, content_top),
@@ -12995,6 +14430,9 @@ impl eframe::App for PlayerApp {
         } else {
             full_rect.left() + 12.0
         };
+        if self.mode.is_grid() != frame_is_grid {
+            ctx.request_repaint();
+        }
 
         let stage_right = full_rect.right() - right_margin - drawer_w - drawer_gap;
         let stage_rect = Rect::from_min_max(
@@ -13051,6 +14489,7 @@ impl eframe::App for PlayerApp {
             ViewMode::Feed
             | ViewMode::Following
             | ViewMode::AuthorPlayer
+            | ViewMode::AuthorDrawerPlayer
             | ViewMode::CollectionPlayer(_)
             | ViewMode::HistoryPlayer
             | ViewMode::MixPlayer
@@ -13060,7 +14499,7 @@ impl eframe::App for PlayerApp {
                 let vh = (stage_rect.height() * ppp).round().max(240.0) as u32;
                 self.player.set_viewport_size(vw, vh);
                 self.standby.set_viewport_size(vw, vh);
-                self.draw_stage(ui, stage_rect, status);
+                self.draw_stage(ui, stage_rect, status, show_dock);
 
                 if let Some(cr) = comments_rect {
                     self.draw_comments_panel(ui, cr);
@@ -13679,6 +15118,7 @@ mod mix_tests {
             shares: 0,
             liked: false,
             saved: false,
+            is_top: false,
             mix: Some(douyin::MixInfo {
                 id: "m1".to_owned(),
                 name: "活着".to_owned(),
@@ -13785,5 +15225,85 @@ mod mix_tests {
             ..Default::default()
         };
         assert_eq!(st.episode_number_at(0), 49);
+    }
+
+    #[test]
+    fn author_drawer_apply_page_deduplicates_and_tracks_cursor() {
+        let mut st = AuthorDrawerState {
+            sec_uid: "sec_1".to_owned(),
+            fallback_name: "作者A".to_owned(),
+            posts_loading: true,
+            ..Default::default()
+        };
+        let added1 = st.apply_page(douyin::AuthorPostsPage {
+            items: vec![
+                fake_mix_item("v1", 1, 3),
+                fake_mix_item("v2", 2, 3),
+            ],
+            max_cursor: 100,
+            has_more: true,
+        });
+        assert_eq!(added1, 2);
+        assert!(!st.posts_loading);
+        assert_eq!(st.max_cursor, 100);
+        assert!(st.has_more);
+        assert_eq!(st.position_of_id("v2"), Some(1));
+        assert_eq!(st.position_of_id("missing"), None);
+
+        let added2 = st.apply_page(douyin::AuthorPostsPage {
+            items: vec![
+                fake_mix_item("v2", 2, 3),
+                fake_mix_item("v3", 3, 3),
+            ],
+            max_cursor: 200,
+            has_more: false,
+        });
+        assert_eq!(added2, 1);
+        assert_eq!(st.posts.len(), 3);
+        assert!(!st.has_more);
+        assert_eq!(st.position_of_id("v3"), Some(2));
+    }
+
+    #[test]
+    fn author_drawer_locate_pages_until_found_or_bounded() {
+        let mut st = AuthorDrawerState {
+            sec_uid: "sec_1".to_owned(),
+            locate_target_id: Some("v5".to_owned()),
+            locate_pages_left: 2,
+            ..Default::default()
+        };
+
+        // Page 1 doesn't contain v5, has_more -> fetch next
+        let added1 = st.apply_page(douyin::AuthorPostsPage {
+            items: vec![fake_mix_item("v1", 1, 5), fake_mix_item("v2", 2, 5)],
+            max_cursor: 10,
+            has_more: true,
+        });
+        assert_eq!(st.advance_locate(added1, true), AuthorLocateStep::FetchNext);
+        assert_eq!(st.locate_pages_left, 1);
+
+        // Page 2 contains v5 -> found and requests scroll
+        let added2 = st.apply_page(douyin::AuthorPostsPage {
+            items: vec![fake_mix_item("v5", 5, 5)],
+            max_cursor: 20,
+            has_more: true,
+        });
+        assert_eq!(st.advance_locate(added2, true), AuthorLocateStep::Found);
+        assert!(st.scroll_to_current);
+        assert!(st.locate_target_id.is_none());
+
+        // Guest reaching end without match reports NotFoundGuest
+        st.locate_target_id = Some("old_video".to_owned());
+        st.locate_pages_left = 3;
+        let added3 = st.apply_page(douyin::AuthorPostsPage {
+            items: vec![fake_mix_item("v6", 6, 6)],
+            max_cursor: 30,
+            has_more: false,
+        });
+        assert_eq!(
+            st.advance_locate(added3, false),
+            AuthorLocateStep::NotFoundGuest
+        );
+        assert!(st.locate_target_id.is_none());
     }
 }
