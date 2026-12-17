@@ -163,10 +163,32 @@ pub struct JumpHistoryEntry {
     pub image_url: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedTab {
+    #[default]
+    Feed,
+    Following,
+    Liked,
+    Collected,
+    History,
+    Local,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalSessionSettings {
+    /// Last opened directory or file path in local playback mode.
+    pub source_path: String,
+    /// Exact file path last playing in local mode (restores selection index on relaunch).
+    pub last_file_path: String,
+    /// Last sort mode: `"name"` | `"modified"` | `"size"`.
+    pub sort_mode: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
-    pub loudness_norm: bool,
     pub danmaku: DanmakuSettings,
     pub quality_pref: String,
     pub volume: f64,
@@ -174,18 +196,23 @@ pub struct AppSettings {
     pub auto_next: bool,
     #[serde(default)]
     pub jump_history: Vec<JumpHistoryEntry>,
+    #[serde(default)]
+    pub last_tab: SavedTab,
+    #[serde(default)]
+    pub local_session: LocalSessionSettings,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            loudness_norm: true,
             danmaku: DanmakuSettings::default(),
             quality_pref: "智能".to_owned(),
             volume: DEFAULT_VOLUME,
             muted: false,
             auto_next: false,
             jump_history: Vec::new(),
+            last_tab: SavedTab::Feed,
+            local_session: LocalSessionSettings::default(),
         }
     }
 }
@@ -203,6 +230,9 @@ impl AppSettings {
         self.jump_history.retain(|e| !e.target_id.trim().is_empty());
         if self.jump_history.len() > MAX_JUMP_HISTORY {
             self.jump_history.truncate(MAX_JUMP_HISTORY);
+        }
+        if !matches!(self.local_session.sort_mode.as_str(), "" | "name" | "modified" | "size") {
+            self.local_session.sort_mode.clear();
         }
     }
 
@@ -801,7 +831,6 @@ mod tests {
         let mut old: AppSettings = serde_json::from_str(r#"{"loudness_norm":false,"danmaku":{"opacity":0.5}}"#).unwrap();
         old.clamp();
         assert_eq!(old.quality_pref, "智能");
-        assert!(!old.loudness_norm);
         assert_eq!(old.danmaku.opacity, 0.5);
         assert_eq!(old.danmaku.fps, DEFAULT_DANMAKU_FPS);
         for pref in ["智能", "4K", "2K", "1080P", "720P", "540P", "invalid", ""] {
@@ -1006,5 +1035,21 @@ mod tests {
         s.volume = f64::NAN;
         s.clamp();
         assert_eq!(s.volume, DEFAULT_VOLUME);
+        assert_eq!(legacy.last_tab, SavedTab::Feed);
+        assert_eq!(legacy.local_session, LocalSessionSettings::default());
+
+        s.last_tab = SavedTab::Local;
+        s.local_session = LocalSessionSettings {
+            source_path: r"C:\Users\lin\Downloads".into(),
+            last_file_path: r"C:\Users\lin\Downloads\a - b.mp4".into(),
+            sort_mode: "bogus".into(),
+        };
+        s.clamp();
+        assert!(s.local_session.sort_mode.is_empty());
+        s.local_session.sort_mode = "modified".into();
+        let json = serde_json::to_string(&s).unwrap();
+        let parsed: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.last_tab, SavedTab::Local);
+        assert_eq!(parsed.local_session, s.local_session);
     }
 }

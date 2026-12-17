@@ -2,7 +2,7 @@
 //! importing browser cookies to unlock full pagination, My Likes, and My Collects.
 
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -54,12 +54,28 @@ pub struct AlbumPhoto {
     pub height: u32,
     /// Optional short clip for a Douyin 实况 (Live Photo) picture.
     pub live_video_url: String,
+    /// Backup CDN mirrors and `/aweme/v1/play` gateway URLs for recovery when
+    /// the primary signed CDN URL expires or drops mid-playback.
+    pub live_backup_urls: Vec<String>,
     pub live_duration_ms: u64,
 }
 
 impl AlbumPhoto {
     pub fn is_live(&self) -> bool {
         !self.live_video_url.is_empty()
+    }
+
+    pub fn live_candidate_urls(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        if !self.live_video_url.is_empty() {
+            out.push(self.live_video_url.as_str());
+        }
+        for u in &self.live_backup_urls {
+            if !u.is_empty() && !out.contains(&u.as_str()) {
+                out.push(u.as_str());
+            }
+        }
+        out
     }
 }
 
@@ -291,6 +307,7 @@ pub struct SavedAccount {
     pub nickname: String,
     pub handle: String,
     pub avatar: String,
+    pub token_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -298,6 +315,7 @@ pub struct SessionRestoreResult {
     pub active: Option<AuthorProfile>,
     pub accounts: Vec<SavedAccount>,
     pub expired_nickname: Option<String>,
+    pub last_remote_token_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -318,6 +336,8 @@ struct StoredAccount {
     #[serde(default)]
     avatar: String,
     cookie: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token_url: Option<String>,
 }
 
 impl StoredAccount {
@@ -327,6 +347,7 @@ impl StoredAccount {
             nickname: self.nickname.clone(),
             handle: self.handle.clone(),
             avatar: self.avatar.clone(),
+            token_url: self.token_url.clone(),
         }
     }
 }
@@ -337,6 +358,8 @@ struct StoredSessionStore {
     active_sec_uid: Option<String>,
     #[serde(default)]
     accounts: Vec<StoredAccount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_remote_token_url: Option<String>,
     /// Legacy single-account field kept for backwards-compatible deserialization.
     #[serde(default, skip_serializing)]
     cookie: String,
@@ -347,7 +370,12 @@ impl StoredSessionStore {
         self.accounts.iter().map(StoredAccount::summary).collect()
     }
 
-    fn upsert_and_activate(&mut self, profile: &AuthorProfile, cookie: &str) {
+    fn upsert_and_activate(
+        &mut self,
+        profile: &AuthorProfile,
+        cookie: &str,
+        token_url: Option<String>,
+    ) {
         let key = if !profile.sec_uid.trim().is_empty() {
             profile.sec_uid.clone()
         } else if !profile.handle.trim().is_empty() {
@@ -361,6 +389,7 @@ impl StoredSessionStore {
             handle: profile.handle.clone(),
             avatar: profile.avatar.clone(),
             cookie: cookie.to_owned(),
+            token_url,
         };
         if let Some(existing) = self.accounts.iter_mut().find(|a| a.sec_uid == key) {
             *existing = entry;
@@ -567,6 +596,141 @@ fn parse_cookie_input(raw: &str) -> Result<LoginCookies, String> {
     Ok(out)
 }
 
+const MAX_REMOTE_TOKEN_BYTES: u64 = 512 * 1024;
+
+fn normalize_remote_token_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请输入网络 Token / Cookie 接口地址".into());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("接口地址包含无效控制字符".into());
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| "接口地址格式无效，请输入完整的 http:// 或 https:// 地址".to_owned())?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        _ => return Err("仅支持 http:// 或 https:// 开头的接口地址".into()),
+    }
+    if parsed.host_str().is_none() {
+        return Err("接口地址缺少有效主机名".into());
+    }
+    Ok(parsed.into())
+}
+
+fn is_known_douyin_cookie_key(key: &str) -> bool {
+    matches!(
+        key,
+        "sessionid"
+            | "sessionid_ss"
+            | "sid_tt"
+            | "sid_guard"
+            | "uid_tt"
+            | "uid_tt_ss"
+            | "ttwid"
+            | "UIFID"
+            | "msToken"
+            | "passport_csrf_token"
+            | "s_v_web_id"
+            | "odin_tt"
+    )
+}
+
+fn extract_cookie_from_json_value(
+    val: &serde_json::Value,
+    depth: u8,
+) -> Option<Result<LoginCookies, String>> {
+    if depth > 4 {
+        return None;
+    }
+    match val {
+        serde_json::Value::String(s) => {
+            let s = s.trim();
+            (!s.is_empty()).then(|| parse_cookie_input(s))
+        }
+        serde_json::Value::Array(_) => Some(parse_cookie_input(&val.to_string())),
+        serde_json::Value::Object(map) => {
+            const WRAPPER_KEYS: &[&str] = &["cookie", "cookies", "token", "data", "result", "value"];
+            for wanted in WRAPPER_KEYS {
+                if let Some((_, child)) = map
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(wanted))
+                {
+                    if let Some(res) = extract_cookie_from_json_value(child, depth + 1) {
+                        return Some(res);
+                    }
+                }
+            }
+
+            // Fallback: flat JSON object mapping cookie names to scalar values,
+            // only accepted when at least one recognized Douyin cookie key is present.
+            if map.keys().any(|k| is_known_douyin_cookie_key(k)) {
+                let mut parts = Vec::new();
+                for (k, v) in map {
+                    let k = k.trim();
+                    if k.is_empty() || k.contains(' ') {
+                        continue;
+                    }
+                    let val_str = match v {
+                        serde_json::Value::String(s) => s.trim().to_owned(),
+                        serde_json::Value::Number(n) => n.to_string(),
+                        serde_json::Value::Bool(b) => b.to_string(),
+                        _ => continue,
+                    };
+                    parts.push(format!("{k}={val_str}"));
+                }
+                if !parts.is_empty() {
+                    return Some(parse_cookie_input(&parts.join("; ")));
+                }
+            }
+
+            // Surface concise server error message if present in an error JSON payload.
+            for err_key in ["error", "message", "msg"] {
+                if let Some((_, serde_json::Value::String(msg))) = map
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(err_key))
+                {
+                    let clean: String = msg
+                        .trim()
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(120)
+                        .collect();
+                    if !clean.is_empty() {
+                        return Some(Err(format!("接口返回错误：{clean}")));
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Parses a remote token/cookie endpoint response body:
+/// - Plain text `Cookie:` / `k=v; k2=v2` string
+/// - JSON string (`"k=v; ..."`)
+/// - Cookie-Editor JSON array (`[{"name":"...","value":"..."}]`)
+/// - JSON object wrapping `cookie` / `cookies` / `token` / `data` / `result` / `value`
+/// - Flat JSON object map containing recognized Douyin cookie keys
+fn parse_remote_token_body(body: &str) -> Result<LoginCookies, String> {
+    let trimmed = body.trim().trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return Err("接口返回内容为空，未获取到 Cookie / Token".into());
+    }
+    if trimmed.starts_with('{') || trimmed.starts_with('"') {
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if let Some(res) = extract_cookie_from_json_value(&json, 0) {
+                return res;
+            }
+            return Err("接口返回的 JSON 中未找到有效的 Cookie / Token 字段".into());
+        }
+    }
+    parse_cookie_input(trimmed).map_err(|_| {
+        "未能从接口返回内容中识别出有效的 Cookie / Token（支持纯文本 Cookie 或 JSON 格式）".into()
+    })
+}
+
 pub struct Client {
     http: reqwest::blocking::Client,
     no_redirect: OnceLock<reqwest::blocking::Client>,
@@ -646,17 +810,22 @@ impl Client {
             let legacy_cookie = self.store.cookie.clone();
             if let Ok(parsed) = parse_cookie_input(&legacy_cookie) {
                 if let Ok(profile) = self.self_profile_with(Some(&parsed)) {
-                    self.store.upsert_and_activate(&profile, &parsed.cookie);
+                    self.store
+                        .upsert_and_activate(&profile, &parsed.cookie, None);
                     save_session_store(&self.store);
                     self.login = Some(parsed);
                     return SessionRestoreResult {
                         active: Some(profile),
                         accounts: self.saved_accounts(),
                         expired_nickname: None,
+                        last_remote_token_url: self.store.last_remote_token_url.clone(),
                     };
                 }
             }
-            return SessionRestoreResult::default();
+            return SessionRestoreResult {
+                last_remote_token_url: self.store.last_remote_token_url.clone(),
+                ..SessionRestoreResult::default()
+            };
         }
 
         let Some(active_uid) = self.store.active_sec_uid.clone() else {
@@ -664,6 +833,7 @@ impl Client {
                 active: None,
                 accounts: self.saved_accounts(),
                 expired_nickname: None,
+                last_remote_token_url: self.store.last_remote_token_url.clone(),
             };
         };
 
@@ -680,22 +850,37 @@ impl Client {
                 active: None,
                 accounts: self.saved_accounts(),
                 expired_nickname: None,
+                last_remote_token_url: self.store.last_remote_token_url.clone(),
             };
         };
 
         let restored = parse_cookie_input(&acc.cookie)
             .ok()
-            .and_then(|parsed| self.self_profile_with(Some(&parsed)).ok().map(|p| (parsed, p)));
+            .and_then(|parsed| {
+                self.self_profile_with(Some(&parsed))
+                    .ok()
+                    .map(|p| (parsed, p, acc.token_url.clone()))
+            })
+            .or_else(|| {
+                // If the saved cookie expired and this account came from a remote token URL,
+                // automatically pull a fresh copy from the original endpoint.
+                let url = acc.token_url.as_deref()?;
+                let (normalized, parsed) = self.fetch_remote_cookie(url).ok()?;
+                let profile = self.self_profile_with(Some(&parsed)).ok()?;
+                Some((parsed, profile, Some(normalized)))
+            });
 
         match restored {
-            Some((parsed, profile)) => {
-                self.store.upsert_and_activate(&profile, &parsed.cookie);
+            Some((parsed, profile, token_url)) => {
+                self.store
+                    .upsert_and_activate(&profile, &parsed.cookie, token_url);
                 save_session_store(&self.store);
                 self.login = Some(parsed);
                 SessionRestoreResult {
                     active: Some(profile),
                     accounts: self.saved_accounts(),
                     expired_nickname: None,
+                    last_remote_token_url: self.store.last_remote_token_url.clone(),
                 }
             }
             None => {
@@ -705,9 +890,35 @@ impl Client {
                     active: None,
                     accounts: self.saved_accounts(),
                     expired_nickname: Some(acc.nickname),
+                    last_remote_token_url: self.store.last_remote_token_url.clone(),
                 }
             }
         }
+    }
+
+    fn fetch_remote_cookie(&self, url: &str) -> Result<(String, LoginCookies), String> {
+        let normalized = normalize_remote_token_url(url)?;
+        let resp = self
+            .http
+            .get(&normalized)
+            .header("Accept", "text/plain, application/json, */*")
+            .send()
+            .map_err(|e| format!("请求网络接口失败：{e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("拉取失败：服务器返回 HTTP {}", status.as_u16()));
+        }
+        let mut buf = Vec::new();
+        resp.take(MAX_REMOTE_TOKEN_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("读取网络接口响应失败：{e}"))?;
+        if buf.len() as u64 > MAX_REMOTE_TOKEN_BYTES {
+            return Err("接口返回内容过大（超过 512 KB），请检查地址是否正确".into());
+        }
+        let body = String::from_utf8(buf)
+            .map_err(|_| "接口返回内容不是有效的 UTF-8 文本".to_owned())?;
+        let parsed = parse_remote_token_body(&body)?;
+        Ok((normalized, parsed))
     }
 
     /// Validates pasted browser cookies against `/aweme/v1/web/user/profile/self/`,
@@ -718,11 +929,50 @@ impl Client {
     ) -> Result<(AuthorProfile, Vec<SavedAccount>), String> {
         let parsed = parse_cookie_input(raw)?;
         let profile = self.self_profile_with(Some(&parsed))?;
-        self.store.upsert_and_activate(&profile, &parsed.cookie);
+        self.store
+            .upsert_and_activate(&profile, &parsed.cookie, None);
         save_session_store(&self.store);
         self.login = Some(parsed);
         self.refresh_index = 0;
         Ok((profile, self.saved_accounts()))
+    }
+
+    /// Fetches a cookie/token from a user-provided HTTP(S) URL, validates it
+    /// against `/aweme/v1/web/user/profile/self/`, saves it locally along with
+    /// the source URL for future refresh, and activates the account.
+    pub fn login_from_remote_url(
+        &mut self,
+        url: &str,
+    ) -> Result<(AuthorProfile, Vec<SavedAccount>, String), String> {
+        let (normalized_url, parsed) = self.fetch_remote_cookie(url)?;
+        let profile = self.self_profile_with(Some(&parsed))?;
+        self.store.last_remote_token_url = Some(normalized_url.clone());
+        self.store.upsert_and_activate(
+            &profile,
+            &parsed.cookie,
+            Some(normalized_url.clone()),
+        );
+        save_session_store(&self.store);
+        self.login = Some(parsed);
+        self.refresh_index = 0;
+        Ok((profile, self.saved_accounts(), normalized_url))
+    }
+
+    /// Re-fetches fresh credentials for a saved account that was logged in via
+    /// a remote token URL.
+    pub fn refresh_remote_account(
+        &mut self,
+        sec_uid: &str,
+    ) -> Result<(AuthorProfile, Vec<SavedAccount>), String> {
+        let url = self
+            .store
+            .accounts
+            .iter()
+            .find(|a| a.sec_uid == sec_uid)
+            .and_then(|a| a.token_url.clone())
+            .ok_or_else(|| "当前账号未绑定网络 Token 地址".to_owned())?;
+        let (profile, accounts, _) = self.login_from_remote_url(&url)?;
+        Ok((profile, accounts))
     }
 
     /// Switches active session to a previously saved account by `sec_uid`.
@@ -737,16 +987,41 @@ impl Client {
             .find(|a| a.sec_uid == sec_uid)
             .cloned()
             .ok_or_else(|| "未找到已保存的账号".to_owned())?;
-        let parsed = parse_cookie_input(&acc.cookie)?;
-        let profile = self.self_profile_with(Some(&parsed)).map_err(|_| {
-            let label = if acc.nickname.is_empty() {
-                "该账号"
-            } else {
-                &acc.nickname
-            };
-            format!("「{label}」的登录状态已过期，请重新登录更新")
-        })?;
-        self.store.upsert_and_activate(&profile, &parsed.cookie);
+        let (parsed, profile, token_url) = match parse_cookie_input(&acc.cookie)
+            .and_then(|parsed| self.self_profile_with(Some(&parsed)).map(|p| (parsed, p)))
+        {
+            Ok((parsed, profile)) => (parsed, profile, acc.token_url.clone()),
+            Err(_) => {
+                if let Some(url) = acc.token_url.as_deref() {
+                    let (normalized, fresh) = self.fetch_remote_cookie(url).map_err(|e| {
+                        let label = if acc.nickname.is_empty() {
+                            "该账号"
+                        } else {
+                            &acc.nickname
+                        };
+                        format!("「{label}」登录已过期，且从网络重新拉取失败：{e}")
+                    })?;
+                    let profile = self.self_profile_with(Some(&fresh)).map_err(|e| {
+                        let label = if acc.nickname.is_empty() {
+                            "该账号"
+                        } else {
+                            &acc.nickname
+                        };
+                        format!("「{label}」重新拉取的凭证无效：{e}")
+                    })?;
+                    (fresh, profile, Some(normalized))
+                } else {
+                    let label = if acc.nickname.is_empty() {
+                        "该账号"
+                    } else {
+                        &acc.nickname
+                    };
+                    return Err(format!("「{label}」的登录状态已过期，请重新登录更新"));
+                }
+            }
+        };
+        self.store
+            .upsert_and_activate(&profile, &parsed.cookie, token_url);
         save_session_store(&self.store);
         self.login = Some(parsed);
         self.refresh_index = 0;
@@ -1971,14 +2246,37 @@ fn collect_play_urls(addr: &Addr) -> Vec<String> {
     play_gateway
 }
 
-/// Prefers a direct CDN URL over `/aweme/v1/play` for short 实况 (Live Photo) clips
-/// (which use `weba.douyinvod.com` directly without a 302 redirect RTT).
-fn pick_direct_play_url(addr: &Addr) -> Option<String> {
-    let urls = addr.url_list.as_ref()?;
-    urls.iter()
-        .find(|u| !u.is_empty() && !u.contains("aweme/v1/play") && !u.contains("-web-prime.douyinvod.com"))
-        .or_else(|| urls.iter().find(|u| !u.is_empty()))
-        .cloned()
+/// Collects deduplicated candidate URLs for short 实况 (Live Photo) clips:
+/// prefers direct non-prime CDN URLs first (avoiding a 302 RTT while fresh),
+/// followed by `/aweme/v1/play` gateway URLs (long-lived fallback that mints a
+/// fresh signed CDN redirect after list URLs expire).
+fn collect_live_play_urls(addr: &Addr) -> Vec<String> {
+    let Some(urls) = addr.url_list.as_ref() else {
+        return Vec::new();
+    };
+    let mut direct = Vec::new();
+    let mut play_gateway = Vec::new();
+    for u in urls {
+        if u.is_empty() {
+            continue;
+        }
+        if u.contains("aweme/v1/play") {
+            if !play_gateway.contains(u) {
+                play_gateway.push(u.clone());
+            }
+        } else if !u.contains("-web-prime.douyinvod.com") && !direct.contains(u) {
+            direct.push(u.clone());
+        }
+    }
+    direct.extend(play_gateway);
+    if direct.is_empty() {
+        for u in urls {
+            if !u.is_empty() && !direct.contains(u) {
+                direct.push(u.clone());
+            }
+        }
+    }
+    direct
 }
 
 fn match_quality_class(w: u32, h: u32) -> Option<&'static str> {
@@ -2121,32 +2419,59 @@ impl Aweme {
                     .and_then(|list| list.iter().find(|u| !u.is_empty()).cloned())
                     .or(jpeg)
                     .unwrap_or_else(|| primary.clone());
-                let (live_video_url, live_duration_ms) = match img.video.as_ref() {
+                let (live_video_url, live_backup_urls, live_duration_ms) = match img.video.as_ref() {
                     Some(v) => {
-                        let mut live_url = v
-                            .play_addr
-                            .as_ref()
-                            .and_then(pick_direct_play_url)
-                            .unwrap_or_default();
-                        if let Some(gears) = v.bit_rate.as_ref() {
-                            if let Some(h264) = gears.iter().find_map(|g| {
-                                (g.is_h265 == 0 && g.is_bytevc1 == 0)
-                                    .then(|| g.play_addr.as_ref().and_then(pick_direct_play_url))
-                                    .flatten()
-                            }) {
-                                live_url = h264;
-                            } else if live_url.is_empty() {
-                                if let Some(any) = gears
-                                    .iter()
-                                    .find_map(|g| g.play_addr.as_ref().and_then(pick_direct_play_url))
-                                {
-                                    live_url = any;
+                        let mut live_urls: Vec<String> = Vec::new();
+                        let mut push_addr = |addr: &Addr| {
+                            for u in collect_live_play_urls(addr) {
+                                if !live_urls.contains(&u) {
+                                    live_urls.push(u);
                                 }
                             }
+                        };
+                        let live_gear_sort_key = |addr: &Addr| {
+                            let too_small =
+                                addr.width > 0 && addr.height > 0 && addr.width.min(addr.height) < 720;
+                            let size = if addr.data_size > 0 {
+                                addr.data_size
+                            } else {
+                                u64::MAX
+                            };
+                            (too_small, size)
+                        };
+                        if let Some(gears) = v.bit_rate.as_ref() {
+                            let mut h264_addrs: Vec<&Addr> = gears
+                                .iter()
+                                .filter(|g| g.is_h265 == 0 && g.is_bytevc1 == 0)
+                                .filter_map(|g| g.play_addr.as_ref())
+                                .collect();
+                            h264_addrs.sort_by_key(|addr| live_gear_sort_key(addr));
+                            for addr in h264_addrs {
+                                push_addr(addr);
+                            }
                         }
-                        (live_url, v.duration)
+                        if let Some(addr) = v.play_addr.as_ref() {
+                            push_addr(addr);
+                        }
+                        if let Some(gears) = v.bit_rate.as_ref() {
+                            let mut hevc_addrs: Vec<&Addr> = gears
+                                .iter()
+                                .filter(|g| g.is_h265 != 0 || g.is_bytevc1 != 0)
+                                .filter_map(|g| g.play_addr.as_ref())
+                                .collect();
+                            hevc_addrs.sort_by_key(|addr| live_gear_sort_key(addr));
+                            for addr in hevc_addrs {
+                                push_addr(addr);
+                            }
+                        }
+                        let primary = if live_urls.is_empty() {
+                            String::new()
+                        } else {
+                            live_urls.remove(0)
+                        };
+                        (primary, live_urls, v.duration)
                     }
-                    None => (String::new(), 0),
+                    None => (String::new(), Vec::new(), 0),
                 };
                 photos.push(AlbumPhoto {
                     url: primary,
@@ -2155,6 +2480,7 @@ impl Aweme {
                     width: img.width,
                     height: img.height,
                     live_video_url,
+                    live_backup_urls,
                     live_duration_ms,
                 });
             }
@@ -2734,17 +3060,31 @@ mod tests {
             nickname: "账号B".into(),
             ..p1.clone()
         };
-        store.upsert_and_activate(&p1, "sessionid=one");
-        store.upsert_and_activate(&p2, "sessionid=two");
+        store.upsert_and_activate(&p1, "sessionid=one", None);
+        store.upsert_and_activate(
+            &p2,
+            "sessionid=two",
+            Some("http://127.0.0.1:8080/cookies/2".into()),
+        );
         // Updating existing account does not duplicate entries.
-        store.upsert_and_activate(&p1, "sessionid=one_new");
+        store.upsert_and_activate(&p1, "sessionid=one_new", None);
+        store.last_remote_token_url = Some("http://127.0.0.1:8080/cookies/2".into());
         write_session_store_to(&primary, &store);
 
         let reloaded = load_or_migrate_session_store_from(&primary, &legacy);
         assert_eq!(reloaded.active_sec_uid.as_deref(), Some("u1"));
         assert_eq!(reloaded.accounts.len(), 2);
         assert_eq!(reloaded.accounts[0].cookie, "sessionid=one_new");
+        assert_eq!(reloaded.accounts[0].token_url, None);
         assert_eq!(reloaded.accounts[1].sec_uid, "u2");
+        assert_eq!(
+            reloaded.accounts[1].token_url.as_deref(),
+            Some("http://127.0.0.1:8080/cookies/2")
+        );
+        assert_eq!(
+            reloaded.last_remote_token_url.as_deref(),
+            Some("http://127.0.0.1:8080/cookies/2")
+        );
 
         // Removing active clears active_sec_uid while keeping the other account.
         let mut updated = reloaded;
@@ -2811,6 +3151,14 @@ mod tests {
         assert_eq!(meta.photos[0].download_url, "https://a/1_clean.jpeg");
         assert!(meta.photos[0].is_live());
         assert_eq!(meta.photos[0].live_video_url, "https://a/live1_h264.mp4");
+        assert_eq!(
+            meta.photos[0].live_candidate_urls(),
+            vec![
+                "https://a/live1_h264.mp4",
+                "https://a/live1_h265.mp4",
+                "https://a/live1_hevc.mp4",
+            ]
+        );
         assert_eq!(meta.photos[0].live_duration_ms, 4200);
         assert!(!meta.photos[1].is_live());
         assert_eq!(meta.music_url, "https://a/bgm.mp3");
@@ -2818,6 +3166,125 @@ mod tests {
 
         assert!(!page.items[1].is_album());
         assert_eq!(page.items[1].id, "vid1");
+    }
+
+    #[test]
+    fn live_photo_keeps_gateway_and_mirror_backups_and_skips_web_prime() {
+        let raw: Aweme = serde_json::from_str(
+            r#"{
+                "aweme_id": "alb_live_backup",
+                "aweme_type": 68,
+                "desc": "实况备用节点测试",
+                "images": [
+                    {
+                        "width": 1080,
+                        "height": 1440,
+                        "url_list": ["https://a/1.jpeg"],
+                        "video": {
+                            "duration": 2600,
+                            "play_addr": {
+                                "url_list": [
+                                    "https://v26-web-prime.douyinvod.com/prime.mp4",
+                                    "https://v11-weba.douyinvod.com/fallback_cdn.mp4",
+                                    "https://www.douyin.com/aweme/v1/play/?video_id=live_top"
+                                ]
+                            },
+                            "bit_rate": [
+                                {
+                                    "is_h265": 0,
+                                    "is_bytevc1": 0,
+                                    "play_addr": {
+                                        "url_list": [
+                                            "https://v26-web-prime.douyinvod.com/h264_prime.mp4",
+                                            "https://v11-weba.douyinvod.com/h264_direct.mp4",
+                                            "https://www.douyin.com/aweme/v1/play/?video_id=live_h264"
+                                        ]
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let item = raw.into_item().unwrap();
+        let ph = &item.album.as_ref().unwrap().photos[0];
+        assert_eq!(ph.live_video_url, "https://v11-weba.douyinvod.com/h264_direct.mp4");
+        assert_eq!(
+            ph.live_candidate_urls(),
+            vec![
+                "https://v11-weba.douyinvod.com/h264_direct.mp4",
+                "https://www.douyin.com/aweme/v1/play/?video_id=live_h264",
+                "https://v11-weba.douyinvod.com/fallback_cdn.mp4",
+                "https://www.douyin.com/aweme/v1/play/?video_id=live_top",
+            ]
+        );
+    }
+
+    #[test]
+    fn live_photo_prefers_compact_hd_h264_gear() {
+        let raw: Aweme = serde_json::from_str(
+            r#"{
+                "aweme_id": "alb_live_compact",
+                "aweme_type": 68,
+                "desc": "实况紧凑档位测试",
+                "images": [
+                    {
+                        "width": 1080,
+                        "height": 1440,
+                        "url_list": ["https://a/1.jpeg"],
+                        "video": {
+                            "duration": 2400,
+                            "bit_rate": [
+                                {
+                                    "is_h265": 0,
+                                    "is_bytevc1": 0,
+                                    "play_addr": {
+                                        "width": 1080,
+                                        "height": 1440,
+                                        "data_size": 3200000,
+                                        "url_list": ["https://a/live_1080_big.mp4"]
+                                    }
+                                },
+                                {
+                                    "is_h265": 0,
+                                    "is_bytevc1": 0,
+                                    "play_addr": {
+                                        "width": 540,
+                                        "height": 720,
+                                        "data_size": 700000,
+                                        "url_list": ["https://a/live_540_small.mp4"]
+                                    }
+                                },
+                                {
+                                    "is_h265": 0,
+                                    "is_bytevc1": 0,
+                                    "play_addr": {
+                                        "width": 720,
+                                        "height": 960,
+                                        "data_size": 1400000,
+                                        "url_list": ["https://a/live_720_compact.mp4"]
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let item = raw.into_item().unwrap();
+        let ph = &item.album.as_ref().unwrap().photos[0];
+        assert_eq!(ph.live_video_url, "https://a/live_720_compact.mp4");
+        assert_eq!(
+            ph.live_candidate_urls(),
+            vec![
+                "https://a/live_720_compact.mp4",
+                "https://a/live_1080_big.mp4",
+                "https://a/live_540_small.mp4",
+            ]
+        );
     }
 
     #[test]
@@ -2936,5 +3403,144 @@ mod tests {
             .into_item()
             .expect("convert item");
         assert!(item.is_top);
+    }
+
+    #[test]
+    fn normalize_remote_token_url_validation() {
+        assert_eq!(
+            normalize_remote_token_url("  http://127.0.0.1:8080/cookies/1 \n").unwrap(),
+            "http://127.0.0.1:8080/cookies/1"
+        );
+        assert_eq!(
+            normalize_remote_token_url("https://example.com/api/token?id=1").unwrap(),
+            "https://example.com/api/token?id=1"
+        );
+        assert!(normalize_remote_token_url("   ").is_err());
+        assert!(normalize_remote_token_url("ftp://example.com/cookies/1").is_err());
+        assert!(normalize_remote_token_url("file:///C:/cookies.txt").is_err());
+        assert!(normalize_remote_token_url("not-a-url").is_err());
+        assert!(normalize_remote_token_url("http://example.com/a\nb").is_err());
+    }
+
+    #[test]
+    fn parse_remote_token_body_formats() {
+        // Plain text Cookie string with UTF-8 BOM
+        let plain = parse_remote_token_body(
+            "\u{feff}enter_pc_once=1; UIFID=u_plain; sessionid=s_plain; msToken=m_plain",
+        )
+        .unwrap();
+        assert_eq!(plain.uifid, "u_plain");
+        assert_eq!(plain.ms_token, "m_plain");
+        assert!(plain.cookie.contains("sessionid=s_plain"));
+
+        // JSON quoted string
+        let quoted =
+            parse_remote_token_body(r#""ttwid=t1; sessionid=s_quoted; UIFID=u_quoted""#).unwrap();
+        assert_eq!(quoted.uifid, "u_quoted");
+        assert!(quoted.cookie.contains("sessionid=s_quoted"));
+
+        // Cookie-Editor JSON array
+        let arr = parse_remote_token_body(
+            r#"[{"name":"sessionid","value":"s_arr"},{"name":"UIFID","value":"u_arr"}]"#,
+        )
+        .unwrap();
+        assert_eq!(arr.uifid, "u_arr");
+        assert_eq!(arr.cookie, "sessionid=s_arr; UIFID=u_arr");
+
+        // Nested JSON wrapper object
+        let nested = parse_remote_token_body(
+            r#"{"code":0,"data":{"cookie":"ttwid=t2; sessionid=s_nested; UIFID=u_nested"}}"#,
+        )
+        .unwrap();
+        assert_eq!(nested.uifid, "u_nested");
+        assert!(nested.cookie.contains("sessionid=s_nested"));
+
+        // JSON object wrapping Cookie-Editor array under `cookies`
+        let wrapped_arr = parse_remote_token_body(
+            r#"{"cookies":[{"name":"sessionid","value":"s_wa"},{"name":"msToken","value":"m_wa"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(wrapped_arr.ms_token, "m_wa");
+        assert!(wrapped_arr.cookie.contains("sessionid=s_wa"));
+
+        // Flat JSON cookie map with known Douyin cookie keys
+        let flat = parse_remote_token_body(
+            r#"{"sessionid":"s_flat","UIFID":"u_flat","ttwid":"t_flat"}"#,
+        )
+        .unwrap();
+        assert_eq!(flat.uifid, "u_flat");
+        assert!(flat.cookie.contains("sessionid=s_flat"));
+
+        // JSON error payload must NOT be misparsed as cookies
+        let err = parse_remote_token_body(r#"{"code":404,"msg":"cookie slot empty"}"#).unwrap_err();
+        assert!(err.contains("cookie slot empty"), "unexpected err: {err}");
+
+        assert!(parse_remote_token_body("   ").is_err());
+    }
+
+    #[test]
+    fn fetch_remote_cookie_over_local_http() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                // Drain headers
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    line.clear();
+                }
+                let (status, ctype, body) = if req_line.contains("/cookies/1 ") {
+                    (
+                        "200 OK",
+                        "text/plain; charset=utf-8",
+                        "enter_pc_once=1; sessionid=s_http1; UIFID=u_http1",
+                    )
+                } else if req_line.contains("/cookies/json ") {
+                    (
+                        "200 OK",
+                        "application/json",
+                        r#"{"data":{"token":"sessionid=s_http2; msToken=m_http2"}}"#,
+                    )
+                } else {
+                    ("404 Not Found", "text/plain", "not found")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let client = Client::new().expect("client");
+        let (url1, c1) = client
+            .fetch_remote_cookie(&format!("http://{addr}/cookies/1"))
+            .expect("plain fetch");
+        assert_eq!(url1, format!("http://{addr}/cookies/1"));
+        assert_eq!(c1.uifid, "u_http1");
+        assert!(c1.cookie.contains("sessionid=s_http1"));
+
+        let (_, c2) = client
+            .fetch_remote_cookie(&format!("http://{addr}/cookies/json"))
+            .expect("json fetch");
+        assert_eq!(c2.ms_token, "m_http2");
+        assert!(c2.cookie.contains("sessionid=s_http2"));
+
+        let err = client
+            .fetch_remote_cookie(&format!("http://{addr}/cookies/missing"))
+            .unwrap_err();
+        assert!(err.contains("404"), "unexpected err: {err}");
+
+        server.join().unwrap();
     }
 }

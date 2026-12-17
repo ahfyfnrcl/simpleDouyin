@@ -30,7 +30,7 @@
 - `src/browser_login.rs`：安全浏览器扫码登录（调用本机 Edge/Chrome `--app` 独立临时 `--user-data-dir` 与本地环回 CDP `Storage.getCookies` 获取完整 `.douyin.com` Cookie，完成后发 `Browser.close` 并清理临时目录，与手动导入 Cookie 共存，登录态仍保持纯只读）。
 - `src/angle_backend.rs`：Windows ANGLE/EGL 引导（优先从 `SIMPLEDOUYIN_ANGLE_DIR` 或 exe 同目录/`angle/` 预加载 `libGLESv2.dll` / `libEGL.dll` 并通过 `vendor/glutin-winit` 启用 EGL-first，失败无感回退 WGL，支持 `SIMPLEDOUYIN_BACKEND=wgl` 关闭）。
 - `src/mpv_player.rs`：双实例 `libmpv` 播放器（`player` + `standby` 纯内存预热 `cache-on-disk=no`、`MPV_RENDER_API_TYPE_OPENGL` FBO 渲染 + GPU `glBlitFramebuffer` 切屏快照、两阶段帧屏障、断点续播 `load_at`、硬件 D3D11 ANGLE 下默认 `d3d11-egl` 零回拷硬解、1:1 单次视频帧重绘调度、实时 `hwdec-current` 状态与基于 `video.meta` LUFS + `alimiter` / `dynaudnorm` 的音量均衡）。
-- `src/danmaku.rs`：弹幕 32 秒窗口预拉调度、平滑插值时钟与独立位置更新限帧（30/48/60/原生）、多轨道防重叠排布、6 秒同文刷屏合并（`×N`）、弹幕样式/音量均衡/清晰度偏好设置数据结构（持久化见 `settings_store.rs`）。轨道布局仅缓存文字和尺寸，不要跨帧保存 Galley/文字 mesh：egui 字体图集重建后旧 UV 会失效，可见文字每次 UI pass 从 egui 排版缓存重新获取。
+- `src/danmaku.rs`：弹幕 32 秒窗口预拉调度、平滑插值时钟与独立位置更新限帧（30/48/60/原生）、多轨道防重叠排布、6 秒同文刷屏合并（`×N`）、弹幕样式/清晰度偏好设置数据结构（持久化见 `settings_store.rs`）。轨道布局仅缓存文字和尺寸，不要跨帧保存 Galley/文字 mesh：egui 字体图集重建后旧 UV 会失效，可见文字每次 UI pass 从 egui 排版缓存重新获取。
 - `src/playback_diagnostics.rs`：F8 / 右键清晰度打开实时播放诊断（主/预热播放器、实际硬解/copy-back、编码、分辨率、帧率、丢帧、OpenGL 渲染器）；mpv 属性播放时每 500ms、暂停/预热时每 2s 采样；约 5s/30s 丢帧增量在加载/跳转/暂停等操作或计数回退时重新采样，近期警告/错误只驻留内存并过滤地址/凭据；load_seq 隔离旧状态。不要将 OpenGL 渲染等同于硬解，也不要将非 `*-copy` 后端视为已验证全链路零拷贝。
 - `src/playback_idle.rs`：最小化/网格立即、暂停超过 60s 后停止下一条预热，恢复自动重建；切屏动画使用旧播放器纹理时延后 stop。最小化不自动暂停当前音频，失焦不作为停预热依据。mpv 工作线程用命令通道 recv_timeout 替代 sleep（播放约16ms，暂停/预热100ms，空闲250ms），命令即时唤醒，不要绕过帧屏障。
 - `src/settings_store.rs`：设置加载与后台保存（400ms 防抖、同目录临时文件原子替换、失败保留快照重试、退出 flush）。设置变更统一走 `SettingsWriter::schedule`，不要在 UI 线程直接写盘。
@@ -78,7 +78,7 @@ cargo build -j 2
 ## 5. 本地数据与排错路径
 运行时数据统一保存在 `%APPDATA%\simpleDouyin\`（首次启动时若不存在则自动兼容迁移旧 `%APPDATA%\douyin-egui\` 中的 `session.json` 与 `settings.json`）：
 - `session.json`：已导入的登录 Cookie（启动自动恢复登录态）
-- `settings.json`：音量均衡开关、清晰度偏好 `quality_pref`（重启恢复，视频缺少该档位时仅临时回退，不覆盖偏好）与弹幕设置（开关、合并刷屏、区域占比、不透明度、字号、速度、帧率）
+- `settings.json`：清晰度偏好 `quality_pref`（重启恢复，视频缺少该档位时仅临时回退，不覆盖偏好）与弹幕设置（开关、合并刷屏、区域占比、不透明度、字号、速度、帧率）
 - `watch_history.json`：本地观看历史（最多 300 条作品元数据与观看时间）
 - `crash.log`：panic 崩溃堆栈日志（由 `src/main.rs` 的 `install_crash_logger` 自动追加写入）
 

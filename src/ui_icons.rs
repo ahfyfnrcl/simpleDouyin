@@ -767,3 +767,98 @@ pub fn draw_history(painter: &egui::Painter, center: Pos2, size: f32, color: Col
         st,
     ));
 }
+
+/// Crisp folder-with-play-badge icon for the dock local-player button and empty state.
+pub fn draw_local_folder(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let s = size * 0.5;
+    let st = Stroke::new((size * 0.095).max(1.4), color);
+    let outline = vec![
+        Pos2::new(center.x - s * 0.86, center.y - s * 0.56),
+        Pos2::new(center.x - s * 0.22, center.y - s * 0.56),
+        Pos2::new(center.x - s * 0.04, center.y - s * 0.34),
+        Pos2::new(center.x + s * 0.86, center.y - s * 0.34),
+        Pos2::new(center.x + s * 0.86, center.y + s * 0.64),
+        Pos2::new(center.x - s * 0.86, center.y + s * 0.64),
+    ];
+    painter.add(Shape::closed_line(outline, st));
+
+    // Tiny centered play triangle inside folder body
+    let tri_c = Pos2::new(center.x + s * 0.05, center.y + s * 0.16);
+    let tr = s * 0.28;
+    let tri = vec![
+        Pos2::new(tri_c.x - tr * 0.58, tri_c.y - tr * 0.80),
+        Pos2::new(tri_c.x + tr * 0.86, tri_c.y),
+        Pos2::new(tri_c.x - tr * 0.58, tri_c.y + tr * 0.80),
+    ];
+    fill_fan(painter, tri_c, &tri, color);
+}
+
+/// Crisp stacked playlist lines icon for opening the local playlist drawer.
+pub fn draw_playlist(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let s = size * 0.44;
+    let st = Stroke::new((size * 0.10).max(1.6), color);
+    for dy in [-0.62_f32, 0.0, 0.62] {
+        let y = center.y + dy * s;
+        painter.circle_filled(
+            Pos2::new(center.x - s * 0.78, y),
+            (size * 0.065).max(1.3),
+            color,
+        );
+        painter.line_segment(
+            [
+                Pos2::new(center.x - s * 0.42, y),
+                Pos2::new(center.x + s * 0.86, y),
+            ],
+            st,
+        );
+    }
+}
+
+/// Crisp up/down sort arrows icon for cycling local playlist sort order.
+pub fn draw_sort_arrows(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let s = size * 0.44;
+    let st = Stroke::new((size * 0.095).max(1.5), color);
+    // Up arrow on left
+    let lx = center.x - s * 0.40;
+    painter.line_segment(
+        [Pos2::new(lx, center.y + s * 0.76), Pos2::new(lx, center.y - s * 0.72)],
+        st,
+    );
+    painter.add(Shape::line(
+        vec![
+            Pos2::new(lx - s * 0.34, center.y - s * 0.34),
+            Pos2::new(lx, center.y - s * 0.72),
+            Pos2::new(lx + s * 0.34, center.y - s * 0.34),
+        ],
+        st,
+    ));
+    // Down arrow on right
+    let rx = center.x + s * 0.40;
+    painter.line_segment(
+        [Pos2::new(rx, center.y - s * 0.76), Pos2::new(rx, center.y + s * 0.72)],
+        st,
+    );
+    painter.add(Shape::line(
+        vec![
+            Pos2::new(rx - s * 0.34, center.y + s * 0.34),
+            Pos2::new(rx, center.y + s * 0.72),
+            Pos2::new(rx + s * 0.34, center.y + s * 0.34),
+        ],
+        st,
+    ));
+}
+
+/// Crisp folder outline icon for locating a file in Explorer or choosing a folder.
+pub fn draw_folder_outline(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let s = size * 0.46;
+    let st = Stroke::new((size * 0.095).max(1.5), color);
+    let pts = vec![
+        Pos2::new(center.x - s * 0.86, center.y - s * 0.56),
+        Pos2::new(center.x - s * 0.22, center.y - s * 0.56),
+        Pos2::new(center.x - s * 0.04, center.y - s * 0.32),
+        Pos2::new(center.x + s * 0.86, center.y - s * 0.32),
+        Pos2::new(center.x + s * 0.86, center.y + s * 0.64),
+        Pos2::new(center.x - s * 0.86, center.y + s * 0.64),
+    ];
+    painter.add(Shape::closed_line(pts, st));
+}

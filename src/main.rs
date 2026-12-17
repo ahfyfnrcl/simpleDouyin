@@ -8,6 +8,7 @@ mod douyin;
 mod download;
 mod feed_history;
 mod image_cache;
+mod local_media;
 mod mpv_player;
 mod playback_diagnostics;
 mod playback_idle;
@@ -47,6 +48,8 @@ enum FetchReq {
     AuthorLikes { sec_uid: String, max_cursor: i64 },
     AuthorCollects { sec_uid: String, cursor: i64 },
     LoginCookie { raw: String },
+    LoginRemoteToken { url: String },
+    RefreshRemoteAccount { sec_uid: String },
     SwitchAccount { sec_uid: String },
     RemoveAccount { sec_uid: String },
     Logout,
@@ -77,9 +80,14 @@ enum FetchMsg {
     LoginOk {
         profile: douyin::AuthorProfile,
         accounts: Vec<douyin::SavedAccount>,
+        remote_token_url: Option<String>,
     },
     LoginErr(String),
     AccountSwitched {
+        profile: douyin::AuthorProfile,
+        accounts: Vec<douyin::SavedAccount>,
+    },
+    AccountRefreshed {
         profile: douyin::AuthorProfile,
         accounts: Vec<douyin::SavedAccount>,
     },
@@ -219,6 +227,8 @@ impl RequestVersions {
         if matches!(
             req,
             FetchReq::LoginCookie { .. }
+                | FetchReq::LoginRemoteToken { .. }
+                | FetchReq::RefreshRemoteAccount { .. }
                 | FetchReq::SwitchAccount { .. }
                 | FetchReq::RemoveAccount { .. }
                 | FetchReq::Logout
@@ -286,8 +296,11 @@ fn error_msg_for_req(req: FetchReq, err: String) -> FetchMsg {
         FetchReq::AuthorPosts { sec_uid, .. } => FetchMsg::AuthorPostsErr { sec_uid, err },
         FetchReq::AuthorLikes { sec_uid, .. } => FetchMsg::AuthorLikesErr { sec_uid, err },
         FetchReq::AuthorCollects { sec_uid, .. } => FetchMsg::AuthorCollectsErr { sec_uid, err },
-        FetchReq::LoginCookie { .. } => FetchMsg::LoginErr(err),
-        FetchReq::SwitchAccount { .. } | FetchReq::RemoveAccount { .. } | FetchReq::Logout => {
+        FetchReq::LoginCookie { .. } | FetchReq::LoginRemoteToken { .. } => FetchMsg::LoginErr(err),
+        FetchReq::RefreshRemoteAccount { .. }
+        | FetchReq::SwitchAccount { .. }
+        | FetchReq::RemoveAccount { .. }
+        | FetchReq::Logout => {
             FetchMsg::AccountSwitchErr { err }
         }
         FetchReq::LikedPosts { sec_uid, .. } => FetchMsg::LikedPostsErr { sec_uid, err },
@@ -430,9 +443,27 @@ fn spawn_fetcher(ctx: egui::Context) -> (Fetcher, Receiver<FetchResponse>) {
                     Err(err) => FetchMsg::AuthorCollectsErr { sec_uid, err },
                 },
                 FetchReq::LoginCookie { raw } => match c.set_login_cookie(&raw) {
-                    Ok((profile, accounts)) => FetchMsg::LoginOk { profile, accounts },
+                    Ok((profile, accounts)) => FetchMsg::LoginOk {
+                        profile,
+                        accounts,
+                        remote_token_url: None,
+                    },
                     Err(err) => FetchMsg::LoginErr(err),
                 },
+                FetchReq::LoginRemoteToken { url } => match c.login_from_remote_url(&url) {
+                    Ok((profile, accounts, normalized_url)) => FetchMsg::LoginOk {
+                        profile,
+                        accounts,
+                        remote_token_url: Some(normalized_url),
+                    },
+                    Err(err) => FetchMsg::LoginErr(err),
+                },
+                FetchReq::RefreshRemoteAccount { sec_uid } => {
+                    match c.refresh_remote_account(&sec_uid) {
+                        Ok((profile, accounts)) => FetchMsg::AccountRefreshed { profile, accounts },
+                        Err(err) => FetchMsg::AccountSwitchErr { err },
+                    }
+                }
                 FetchReq::SwitchAccount { sec_uid } => match c.switch_account(&sec_uid) {
                     Ok((profile, accounts)) => FetchMsg::AccountSwitched { profile, accounts },
                     Err(err) => FetchMsg::AccountSwitchErr { err },
@@ -564,6 +595,7 @@ enum ViewMode {
     HistoryPlayer,
     MixPlayer,
     DirectPlayer,
+    LocalPlayer,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -829,6 +861,26 @@ impl ViewMode {
             Self::AuthorGrid | Self::CollectionGrid(_) | Self::HistoryGrid
         )
     }
+
+    fn to_saved_tab(self) -> Option<danmaku::SavedTab> {
+        match self {
+            Self::Feed => Some(danmaku::SavedTab::Feed),
+            Self::Following => Some(danmaku::SavedTab::Following),
+            Self::CollectionGrid(CollectionKind::Liked)
+            | Self::CollectionPlayer(CollectionKind::Liked) => Some(danmaku::SavedTab::Liked),
+            Self::CollectionGrid(CollectionKind::Collected)
+            | Self::CollectionPlayer(CollectionKind::Collected) => {
+                Some(danmaku::SavedTab::Collected)
+            }
+            Self::HistoryGrid | Self::HistoryPlayer => Some(danmaku::SavedTab::History),
+            Self::LocalPlayer => Some(danmaku::SavedTab::Local),
+            Self::AuthorGrid
+            | Self::AuthorPlayer
+            | Self::AuthorDrawerPlayer
+            | Self::MixPlayer
+            | Self::DirectPlayer => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -865,6 +917,7 @@ enum LoginTab {
     #[default]
     BrowserQr,
     PasteCookie,
+    RemoteToken,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -876,6 +929,8 @@ enum PendingLoginAction {
 
 const ALBUM_SLIDE_INTERVAL: Duration = Duration::from_millis(3500);
 const ALBUM_LIVE_MAX_INTERVAL: Duration = Duration::from_millis(10_000);
+const ALBUM_LIVE_LOAD_GRACE: Duration = Duration::from_secs(4);
+const ALBUM_PHOTO_LOAD_GRACE: Duration = Duration::from_secs(4);
 
 fn album_photo_dwell(photo: &douyin::AlbumPhoto) -> Duration {
     if photo.is_live() && photo.live_duration_ms > 0 {
@@ -886,33 +941,95 @@ fn album_photo_dwell(photo: &douyin::AlbumPhoto) -> Duration {
     }
 }
 
+/// Picks the next upcoming Live Photo index inside the currently open album
+/// (`+1`, or `+2` when `+1` is static) so `standby` can pre-warm it before the
+/// user or slideshow advances. Returns `None` at the end of the album so
+/// `standby` falls back to pre-warming the next feed item.
+fn next_album_live_photo_index(album: &douyin::PhotoAlbum, cur_idx: usize) -> Option<usize> {
+    let total = album.photos.len();
+    if total <= 1 {
+        return None;
+    }
+    let cur = cur_idx.min(total - 1);
+    for offset in [1usize, 2] {
+        let idx = cur + offset;
+        if idx >= total {
+            break;
+        }
+        if album.photos[idx].is_live() {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/// Ordered neighbor indices to prefetch around `cur_idx` in an album:
+/// `+1`, `+2`, then `-1` (deduplicated, excluding `cur_idx`), so rapid forward
+/// stepping and backward stepping both hit the texture cache without loading.
+fn album_prefetch_indices(total: usize, cur_idx: usize) -> Vec<usize> {
+    if total <= 1 {
+        return Vec::new();
+    }
+    let cur = cur_idx.min(total - 1);
+    let mut out = Vec::with_capacity(3);
+    for offset in [1isize, 2, -1] {
+        let idx = ((cur as isize + offset).rem_euclid(total as isize)) as usize;
+        if idx != cur && !out.contains(&idx) {
+            out.push(idx);
+        }
+    }
+    out
+}
+
 struct AlbumPlayState {
     aweme_id: String,
     index: usize,
     paused: bool,
     last_advance: Instant,
+    /// When the current slide became active, bounding how long static photo
+    /// loading may hold back the slideshow timer.
+    photo_shown_at: Instant,
     /// Non-zero while `self.player` is playing the current 实况 (Live Photo) clip.
     live_seq: u64,
+    /// Canonical primary `photo.live_video_url` that `live_url` was synced from
+    /// (stays stable when stream recovery switches `live_url` to a backup mirror).
+    live_source_url: String,
+    /// Actual URL currently loaded in `self.player` for the active Live Photo.
     live_url: String,
+    live_loaded_at: Instant,
+    live_failed: bool,
+    live_eof_retries: u8,
     live_paused: bool,
     live_muted: bool,
     /// Non-empty while `self.album_audio` is playing the active album's background music.
     music_url: String,
 }
 
-impl Default for AlbumPlayState {
-    fn default() -> Self {
+impl AlbumPlayState {
+    fn for_album(aweme_id: String) -> Self {
+        let now = Instant::now();
         Self {
-            aweme_id: String::new(),
+            aweme_id,
             index: 0,
             paused: false,
-            last_advance: Instant::now(),
+            last_advance: now,
+            photo_shown_at: now,
             live_seq: 0,
+            live_source_url: String::new(),
             live_url: String::new(),
+            live_loaded_at: now,
+            live_failed: false,
+            live_eof_retries: 0,
             live_paused: false,
             live_muted: true,
             music_url: String::new(),
         }
+    }
+}
+
+impl Default for AlbumPlayState {
+    fn default() -> Self {
+        Self::for_album(String::new())
     }
 }
 
@@ -921,6 +1038,8 @@ struct LoginModalState {
     open: bool,
     tab: LoginTab,
     cookie_input: String,
+    remote_url: String,
+    remote_url_focus_next: bool,
     submitting: bool,
     error: Option<String>,
     browser_status: Option<String>,
@@ -1116,6 +1235,50 @@ struct WatchHistoryTracker {
     recorded: bool,
 }
 
+enum LocalDialogResult {
+    Files(Vec<std::path::PathBuf>),
+    Folder(Option<std::path::PathBuf>),
+}
+
+struct LocalPlayerState {
+    items: Vec<local_media::LocalMediaItem>,
+    index: usize,
+    source_label: String,
+    source_dir: Option<std::path::PathBuf>,
+    sort_mode: local_media::LocalSortMode,
+    return_mode: Option<ViewMode>,
+    scroll_to_current: bool,
+    load_error: Option<String>,
+    dialog_open: bool,
+    dialog_tx: Sender<LocalDialogResult>,
+    dialog_rx: Receiver<LocalDialogResult>,
+}
+
+impl Default for LocalPlayerState {
+    fn default() -> Self {
+        let (dialog_tx, dialog_rx) = channel();
+        Self {
+            items: Vec::new(),
+            index: 0,
+            source_label: String::new(),
+            source_dir: None,
+            sort_mode: local_media::LocalSortMode::NameAsc,
+            return_mode: None,
+            scroll_to_current: false,
+            load_error: None,
+            dialog_open: false,
+            dialog_tx,
+            dialog_rx,
+        }
+    }
+}
+
+impl LocalPlayerState {
+    fn current(&self) -> Option<&local_media::LocalMediaItem> {
+        self.items.get(self.index)
+    }
+}
+
 struct PlayerApp {
     egui_ctx: egui::Context,
     player: mpv_player::Player,
@@ -1154,6 +1317,9 @@ struct PlayerApp {
     account_menu_open: bool,
     direct_video: Option<douyin::FeedItem>,
     direct_return_mode: Option<ViewMode>,
+    local_player: LocalPlayerState,
+    feed_fetch_started: bool,
+    pending_restore_tab: Option<danmaku::SavedTab>,
 
     current_load_seq: u64,
     eof_handled_seq: u64,
@@ -1221,10 +1387,39 @@ impl PlayerApp {
         install_chinese_font(&cc.egui_ctx);
 
         let (fetcher, responses) = spawn_fetcher(cc.egui_ctx.clone());
-        let _ = fetcher.send(FetchReq::Feed);
+        let settings = settings_store::load_settings();
+        let startup_local_paths = local_media::collect_startup_media_paths();
+        let startup_local = if startup_local_paths.is_empty() {
+            None
+        } else {
+            Some(local_media::build_playlist_from_paths(
+                &startup_local_paths,
+                local_media::LocalSortMode::NameAsc,
+            ))
+        };
+        let launched_cli_local = matches!(startup_local, Some(Ok(_)));
+        let saved_startup_tab = if launched_cli_local {
+            danmaku::SavedTab::Local
+        } else {
+            settings.last_tab
+        };
+        let start_in_feed = !launched_cli_local && saved_startup_tab == danmaku::SavedTab::Feed;
+        let pending_restore_tab = if !launched_cli_local
+            && matches!(
+                saved_startup_tab,
+                danmaku::SavedTab::Following
+                    | danmaku::SavedTab::Liked
+                    | danmaku::SavedTab::Collected
+            ) {
+            Some(saved_startup_tab)
+        } else {
+            None
+        };
+        if start_in_feed {
+            let _ = fetcher.send(FetchReq::Feed);
+        }
         let _ = fetcher.send(FetchReq::Emojis);
 
-        let settings = settings_store::load_settings();
         let watch_history = watch_history::load_history();
         let player = mpv_player::Player::spawn(cc.egui_ctx.clone(), cc.gl.clone());
         player.set_loop(!settings.auto_next);
@@ -1235,7 +1430,15 @@ impl PlayerApp {
         let brand_icon = load_brand_texture(&cc.egui_ctx);
         let icons = ui_icons::IconSet::load(&cc.egui_ctx);
 
-        Self {
+        let initial_mode = if launched_cli_local || saved_startup_tab == danmaku::SavedTab::Local {
+            ViewMode::LocalPlayer
+        } else if saved_startup_tab == danmaku::SavedTab::History {
+            ViewMode::HistoryGrid
+        } else {
+            ViewMode::Feed
+        };
+
+        let mut app = Self {
             egui_ctx: cc.egui_ctx.clone(),
             player,
             standby,
@@ -1243,7 +1446,7 @@ impl PlayerApp {
             images,
             fetcher,
             responses,
-            mode: ViewMode::Feed,
+            mode: initial_mode,
             items: Vec::new(),
             index: 0,
             feed_offset: 0,
@@ -1270,6 +1473,9 @@ impl PlayerApp {
             account_menu_open: false,
             direct_video: None,
             direct_return_mode: None,
+            local_player: LocalPlayerState::default(),
+            feed_fetch_started: start_in_feed,
+            pending_restore_tab,
             current_load_seq: 0,
             eof_handled_seq: 0,
             stream_recovery: StreamRecoveryState::default(),
@@ -1312,8 +1518,28 @@ impl PlayerApp {
             last_fetch_err_at: None,
             last_error: None,
             toast: None,
-            fetching: true,
+            fetching: start_in_feed,
+        };
+        if let Some(res) = startup_local {
+            match res {
+                Ok(playlist) => {
+                    app.apply_local_playlist(playlist, false);
+                }
+                Err(err) => {
+                    app.show_toast(err);
+                }
+            }
+        } else if saved_startup_tab == danmaku::SavedTab::Local {
+            let sort = local_media::LocalSortMode::from_str_lossy(&app.settings.local_session.sort_mode);
+            if let Some(playlist) = local_media::restore_saved_playlist(
+                &app.settings.local_session.source_path,
+                &app.settings.local_session.last_file_path,
+                sort,
+            ) {
+                app.apply_local_playlist(playlist, false);
+            }
         }
+        app
     }
 
     fn show_toast(&mut self, msg: impl Into<String>) {
@@ -1360,8 +1586,23 @@ impl PlayerApp {
                 .as_ref()
                 .or_else(|| self.mix_state.items.get(self.mix_state.index)),
             ViewMode::DirectPlayer => self.direct_video.as_ref(),
-            ViewMode::AuthorGrid | ViewMode::CollectionGrid(_) | ViewMode::HistoryGrid => None,
+            ViewMode::LocalPlayer
+            | ViewMode::AuthorGrid
+            | ViewMode::CollectionGrid(_)
+            | ViewMode::HistoryGrid => None,
         }
+    }
+
+    fn current_local(&self) -> Option<&local_media::LocalMediaItem> {
+        if self.mode == ViewMode::LocalPlayer {
+            self.local_player.current()
+        } else {
+            None
+        }
+    }
+
+    fn has_active_media(&self) -> bool {
+        self.current().is_some() || self.current_local().is_some()
     }
 
     fn is_live_photo_active(&self) -> bool {
@@ -1413,6 +1654,9 @@ impl PlayerApp {
     fn pause_active_playback(&mut self) {
         if self.current().is_some_and(douyin::FeedItem::is_album) {
             self.album_play.paused = true;
+            if self.album_play.live_seq != 0 {
+                self.album_play.live_paused = true;
+            }
             self.album_play.last_advance = Instant::now();
             if !self.album_play.music_url.is_empty() {
                 if let Some(audio) = self.album_audio.as_mut() {
@@ -1435,18 +1679,39 @@ impl PlayerApp {
                 let ph = alb
                     .photos
                     .get(self.album_play.index.min(alb.photos.len().saturating_sub(1)))?;
-                ph.is_live()
-                    .then(|| (it.id.clone(), ph.live_video_url.clone(), !alb.music_url.is_empty()))
+                ph.is_live().then(|| {
+                    (
+                        it.id.clone(),
+                        ph.live_video_url.clone(),
+                        ph.live_candidate_urls()
+                            .into_iter()
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>(),
+                        !alb.music_url.is_empty(),
+                    )
+                })
             })
         };
 
-        if let Some((item_id, live_url, has_music)) = desired {
+        if let Some((item_id, source_url, candidates, has_music)) = desired {
             let clip_muted = self.muted || has_music;
-            if self.album_play.live_url != live_url || self.player.current_url() != live_url {
+            let source_changed = self.album_play.live_source_url != source_url;
+            let player_detached = !self.album_play.live_failed
+                && (self.album_play.live_url.is_empty()
+                    || self.player.current_url() != self.album_play.live_url);
+            if source_changed || player_detached {
+                let target_url = if self.stream_recovery.aweme_id == item_id {
+                    candidates
+                        .into_iter()
+                        .find(|u| !self.stream_recovery.tried_urls.contains(u))
+                        .unwrap_or_else(|| source_url.clone())
+                } else {
+                    source_url.clone()
+                };
                 let mut swapped_standby = false;
                 // If `self.standby` already pre-warmed this exact Live Photo clip,
                 // promote it into `self.player` so `self.standby` stays free for the next item.
-                let seq = if self.standby.current_url() == live_url
+                let seq = if self.standby.current_url() == target_url
                     && !self.standby.has_stream_error()
                 {
                     std::mem::swap(&mut self.player, &mut self.standby);
@@ -1469,7 +1734,7 @@ impl PlayerApp {
                     // Live Photo clips: its 15-frame Gaussian lookahead stalls start by ~2s.
                     self.player.load_at(
                         &item_id,
-                        &live_url,
+                        &target_url,
                         0.0,
                         self.album_play.paused,
                         clip_muted,
@@ -1482,13 +1747,17 @@ impl PlayerApp {
                 };
                 self.current_load_seq = seq;
                 self.album_play.live_seq = seq;
-                self.album_play.live_url = live_url;
+                self.album_play.live_source_url = source_url;
+                self.album_play.live_url = target_url;
+                self.album_play.live_loaded_at = Instant::now();
+                self.album_play.live_failed = false;
+                self.album_play.live_eof_retries = 0;
                 self.album_play.live_paused = self.album_play.paused;
                 self.album_play.live_muted = clip_muted;
                 if swapped_standby {
                     self.prewarm_next();
                 }
-            } else {
+            } else if !self.album_play.live_failed {
                 if self.album_play.live_paused != self.album_play.paused {
                     self.player.set_paused(self.album_play.paused);
                     self.album_play.live_paused = self.album_play.paused;
@@ -1498,13 +1767,19 @@ impl PlayerApp {
                     self.album_play.live_muted = clip_muted;
                 }
             }
-        } else if !self.album_play.live_url.is_empty() {
-            if self.player.current_url() == self.album_play.live_url {
+        } else if !self.album_play.live_url.is_empty() || !self.album_play.live_source_url.is_empty()
+        {
+            if !self.album_play.live_url.is_empty()
+                && self.player.current_url() == self.album_play.live_url
+            {
                 self.player.stop();
                 self.current_load_seq = 0;
             }
             self.album_play.live_seq = 0;
+            self.album_play.live_source_url.clear();
             self.album_play.live_url.clear();
+            self.album_play.live_failed = false;
+            self.album_play.live_eof_retries = 0;
             self.album_play.live_paused = false;
             self.album_play.live_muted = true;
         }
@@ -1527,6 +1802,56 @@ impl PlayerApp {
         self.player.toggle_pause();
     }
 
+    fn album_photo_display_url<'a>(&self, photo: &'a douyin::AlbumPhoto) -> &'a str {
+        if !photo.fallback_url.is_empty()
+            && photo.fallback_url != photo.url
+            && self.images.is_failed(&photo.url, 1280)
+        {
+            photo.fallback_url.as_str()
+        } else {
+            photo.url.as_str()
+        }
+    }
+
+    fn prefetch_album_window(
+        &mut self,
+        album: &douyin::PhotoAlbum,
+        cur_idx: usize,
+        include_current: bool,
+    ) {
+        let total = album.photos.len();
+        if total == 0 {
+            return;
+        }
+        let cur = cur_idx.min(total - 1);
+        if include_current {
+            if let Some(photo) = album.photos.get(cur) {
+                let url = self.album_photo_display_url(photo).to_owned();
+                self.images
+                    .prefetch_with_blur(&url, 1280, image_cache::FetchPriority::Immediate);
+            }
+        }
+        for idx in album_prefetch_indices(total, cur) {
+            if let Some(photo) = album.photos.get(idx) {
+                let url = self.album_photo_display_url(photo).to_owned();
+                self.images
+                    .prefetch_with_blur(&url, 1280, image_cache::FetchPriority::Prefetch);
+            }
+        }
+    }
+
+    fn select_album_photo(&mut self, next: usize) {
+        let now = Instant::now();
+        self.album_play.index = next;
+        self.album_play.last_advance = now;
+        self.album_play.photo_shown_at = now;
+        if let Some(alb) = self.current().and_then(|it| it.album.clone()) {
+            self.prefetch_album_window(&alb, next, true);
+        }
+        self.sync_album_live_clip();
+        self.prewarm_next();
+    }
+
     fn step_album_photo(&mut self, delta: isize) {
         let Some(len) = self
             .current()
@@ -1543,30 +1868,21 @@ impl PlayerApp {
             let back = (-delta) as usize % len;
             (cur + len - back) % len
         };
-        self.album_play.index = next;
-        self.album_play.last_advance = Instant::now();
-        self.sync_album_live_clip();
+        self.select_album_photo(next);
     }
 
     fn load_video_item(&mut self, item: &douyin::FeedItem, slide_dir: f32) {
         self.eof_handled_seq = 0;
+        if self.stream_recovery.aweme_id != item.id {
+            self.stream_recovery = StreamRecoveryState::default();
+        }
         self.watch_tracker = WatchHistoryTracker {
             aweme_id: item.id.clone(),
             started_at: Some(Instant::now()),
             recorded: false,
         };
         let prev_music_url = std::mem::take(&mut self.album_play.music_url);
-        self.album_play = AlbumPlayState {
-            aweme_id: item.id.clone(),
-            index: 0,
-            paused: false,
-            last_advance: Instant::now(),
-            live_seq: 0,
-            live_url: String::new(),
-            live_paused: false,
-            live_muted: true,
-            music_url: String::new(),
-        };
+        self.album_play = AlbumPlayState::for_album(item.id.clone());
 
         if let Some(album) = &item.album {
             self.slide = None;
@@ -1576,19 +1892,14 @@ impl PlayerApp {
                 if first.width > 0 && first.height > 0 {
                     self.aspect = first.width as f32 / first.height as f32;
                 }
-                let _ = self.images.get(&first.url, 1280);
-                let _ = self.images.get_blurred(&first.url);
             }
-            if let Some(second) = album.photos.get(1) {
-                let _ = self.images.get(&second.url, 1280);
-                let _ = self.images.get_blurred(&second.url);
-            }
+            self.prefetch_album_window(album, 0, true);
             if !album.music_url.is_empty() {
                 let hit_prewarmed_audio = prev_music_url.is_empty()
                     && self.album_audio.as_ref().is_some_and(|a| {
                         a.current_url() == album.music_url && !a.has_stream_error()
                     });
-                let loudness_enabled = self.settings.loudness_norm && item.loudness.is_some();
+                let loudness_enabled = item.loudness.is_some();
                 let muted = self.muted;
                 let volume = self.volume;
                 let loudness = item.loudness;
@@ -1636,10 +1947,6 @@ impl PlayerApp {
             }
         }
 
-        if self.stream_recovery.aweme_id != item.id {
-            self.stream_recovery = StreamRecoveryState::default();
-        }
-
         let (target_url, _) = item.resolve_url(&self.quality_pref);
         let hit_standby =
             self.standby.current_url() == target_url && !self.standby.has_stream_error();
@@ -1678,7 +1985,7 @@ impl PlayerApp {
                 self.volume,
                 self.speed,
                 !self.auto_next,
-                self.settings.loudness_norm,
+                true,
                 item.loudness,
             );
         } else {
@@ -1689,7 +1996,7 @@ impl PlayerApp {
                 self.volume,
                 self.speed,
                 !self.auto_next,
-                self.settings.loudness_norm,
+                true,
                 item.loudness,
             );
         }
@@ -1702,15 +2009,23 @@ impl PlayerApp {
     }
 
     fn apply_refreshed_video_urls(&mut self, fresh: &douyin::FeedItem) {
-        if fresh.id.is_empty() || fresh.play_url.is_empty() {
+        if fresh.id.is_empty() || (fresh.play_url.is_empty() && fresh.album.is_none()) {
             return;
         }
         let patch = |slot: &mut douyin::FeedItem| {
             if slot.id == fresh.id {
-                slot.play_url = fresh.play_url.clone();
-                slot.backup_urls = fresh.backup_urls.clone();
+                if !fresh.play_url.is_empty() {
+                    slot.play_url = fresh.play_url.clone();
+                    slot.backup_urls = fresh.backup_urls.clone();
+                }
                 if !fresh.qualities.is_empty() {
                     slot.qualities = fresh.qualities.clone();
+                }
+                if let Some(alb) = &fresh.album {
+                    slot.album = Some(alb.clone());
+                }
+                if !fresh.cover.is_empty() {
+                    slot.cover = fresh.cover.clone();
                 }
             }
         };
@@ -1754,6 +2069,20 @@ impl PlayerApp {
 
     fn handle_stream_error(&mut self, status: mpv_player::Status) {
         self.stream_recovery.handled_seq = self.current_load_seq;
+        if self.mode == ViewMode::LocalPlayer {
+            let msg = if let Some(item) = self.local_player.current() {
+                if !item.path.exists() {
+                    format!("文件不存在或已被移动：{}", item.file_name)
+                } else {
+                    format!("无法打开或解码本地文件：{}", item.file_name)
+                }
+            } else {
+                "无法打开或解码该本地文件".to_owned()
+            };
+            self.local_player.load_error = Some(msg.clone());
+            self.show_toast(msg);
+            return;
+        }
         let Some(cur) = self.current().cloned() else {
             return;
         };
@@ -1790,7 +2119,7 @@ impl PlayerApp {
                 self.volume,
                 self.speed,
                 !self.auto_next,
-                self.settings.loudness_norm,
+                true,
                 cur.loudness,
             );
             self.show_toast("视频流中断，正在自动断点续播…");
@@ -1818,7 +2147,7 @@ impl PlayerApp {
                 self.volume,
                 self.speed,
                 !self.auto_next,
-                self.settings.loudness_norm,
+                true,
                 cur.loudness,
             );
             self.show_toast("视频流中断，正在切换备用节点续播…");
@@ -1834,6 +2163,141 @@ impl PlayerApp {
                 aweme_id: cur.id,
             });
             self.show_toast("视频链接已失效，正在自动刷新续播…");
+        }
+    }
+
+    fn handle_live_photo_stream_error(&mut self) {
+        self.stream_recovery.handled_seq = self.album_play.live_seq;
+        let Some(cur) = self.current().cloned() else {
+            return;
+        };
+        let Some(alb) = cur.album.as_ref() else {
+            return;
+        };
+        if cur.id.is_empty() || alb.photos.is_empty() {
+            return;
+        }
+        let cur_idx = self.album_play.index.min(alb.photos.len() - 1);
+        let Some(photo) = alb.photos.get(cur_idx) else {
+            return;
+        };
+        if !photo.is_live() {
+            return;
+        }
+        if self.stream_recovery.aweme_id != cur.id {
+            self.stream_recovery.reset_for(&cur.id);
+            self.stream_recovery.handled_seq = self.album_play.live_seq;
+        }
+        let failed_url = if !self.player.current_url().is_empty() {
+            self.player.current_url().to_owned()
+        } else {
+            self.album_play.live_url.clone()
+        };
+        let clip_muted = self.muted || !alb.music_url.is_empty();
+
+        // 0) Re-opening `/aweme/v1/play` mints a fresh 302-redirected signed CDN URL.
+        if failed_url.contains("aweme/v1/play") && self.stream_recovery.gateway_reloads < 2 {
+            self.stream_recovery.gateway_reloads += 1;
+            let seq = self.player.load_at(
+                &cur.id,
+                &failed_url,
+                0.0,
+                self.album_play.paused,
+                clip_muted,
+                self.volume,
+                1.0,
+                true,
+                false,
+                None,
+            );
+            self.current_load_seq = seq;
+            self.album_play.live_seq = seq;
+            self.album_play.live_source_url = photo.live_video_url.clone();
+            self.album_play.live_url = failed_url;
+            self.album_play.live_loaded_at = Instant::now();
+            self.album_play.live_failed = false;
+            self.album_play.live_eof_retries = 0;
+            self.album_play.live_paused = self.album_play.paused;
+            self.album_play.live_muted = clip_muted;
+            return;
+        }
+
+        if !failed_url.is_empty() {
+            self.stream_recovery.tried_urls.insert(failed_url);
+        }
+
+        // 1) Try any untried backup mirror or `/aweme/v1/play` gateway for this Live Photo.
+        if let Some(next_url) = photo
+            .live_candidate_urls()
+            .into_iter()
+            .find(|u| !self.stream_recovery.tried_urls.contains(*u))
+            .map(str::to_owned)
+        {
+            let seq = self.player.load_at(
+                &cur.id,
+                &next_url,
+                0.0,
+                self.album_play.paused,
+                clip_muted,
+                self.volume,
+                1.0,
+                true,
+                false,
+                None,
+            );
+            self.current_load_seq = seq;
+            self.album_play.live_seq = seq;
+            self.album_play.live_source_url = photo.live_video_url.clone();
+            self.album_play.live_url = next_url;
+            self.album_play.live_loaded_at = Instant::now();
+            self.album_play.live_failed = false;
+            self.album_play.live_eof_retries = 0;
+            self.album_play.live_paused = self.album_play.paused;
+            self.album_play.live_muted = clip_muted;
+            return;
+        }
+
+        // 2) Refresh fresh signed CDN URLs for the whole album via read-only aweme/detail.
+        if self.stream_recovery.can_refresh_detail() {
+            self.stream_recovery.fetching_detail = true;
+            self.stream_recovery.refresh_count = self.stream_recovery.refresh_count.saturating_add(1);
+            self.stream_recovery.last_refresh_at = Some(Instant::now());
+            let _ = self.fetcher.send(FetchReq::RefreshVideoUrl {
+                aweme_id: cur.id,
+            });
+            return;
+        }
+
+        // 3) Recovery exhausted: fall back cleanly to the static photo without freezing slideshow.
+        if !self.stream_recovery.fetching_detail {
+            self.album_play.live_failed = true;
+            if !self.album_play.live_url.is_empty()
+                && self.player.current_url() == self.album_play.live_url
+            {
+                self.player.stop();
+                self.current_load_seq = 0;
+            }
+            self.album_play.live_seq = 0;
+        }
+    }
+
+    fn handle_album_audio_stream_error(&mut self) {
+        let Some(cur) = self.current().cloned() else {
+            return;
+        };
+        if cur.id.is_empty() || !cur.is_album() {
+            return;
+        }
+        if self.stream_recovery.aweme_id != cur.id {
+            self.stream_recovery.reset_for(&cur.id);
+        }
+        if self.stream_recovery.can_refresh_detail() {
+            self.stream_recovery.fetching_detail = true;
+            self.stream_recovery.refresh_count = self.stream_recovery.refresh_count.saturating_add(1);
+            self.stream_recovery.last_refresh_at = Some(Instant::now());
+            let _ = self.fetcher.send(FetchReq::RefreshVideoUrl {
+                aweme_id: cur.id,
+            });
         }
     }
 
@@ -2259,6 +2723,7 @@ impl PlayerApp {
             ViewMode::AuthorGrid => self.return_to_author_grid(),
             ViewMode::CollectionGrid(kind) => self.return_to_collection_grid(kind),
             ViewMode::HistoryGrid => self.return_to_history_grid(),
+            ViewMode::LocalPlayer => self.open_local_mode(),
             _ => self.return_to_feed(),
         }
     }
@@ -2572,7 +3037,321 @@ impl PlayerApp {
             ViewMode::AuthorGrid => self.return_to_author_grid(),
             ViewMode::CollectionGrid(kind) => self.return_to_collection_grid(kind),
             ViewMode::HistoryGrid => self.return_to_history_grid(),
+            ViewMode::LocalPlayer => self.open_local_mode(),
             _ => self.return_to_feed(),
+        }
+    }
+
+    fn open_local_mode(&mut self) {
+        self.account_menu_open = false;
+        self.close_control_popovers();
+        self.page_fullscreen = false;
+        if self.mode != ViewMode::LocalPlayer {
+            self.comments.open = false;
+            if self.mode == ViewMode::Feed {
+                self.feed_paused_by_subview = self.is_active_playback_playing();
+            }
+            self.local_player.return_mode = Some(self.mode);
+        }
+        self.mode = ViewMode::LocalPlayer;
+        self.stop_album_audio();
+        self.danmaku_overlay.clear();
+
+        if self.local_player.items.is_empty() {
+            let sort = local_media::LocalSortMode::from_str_lossy(&self.settings.local_session.sort_mode);
+            if let Some(playlist) = local_media::restore_saved_playlist(
+                &self.settings.local_session.source_path,
+                &self.settings.local_session.last_file_path,
+                sort,
+            ) {
+                self.local_player.items = playlist.items;
+                self.local_player.index = playlist.index;
+                self.local_player.source_label = playlist.source_label;
+                self.local_player.source_dir = playlist.source_dir;
+                self.local_player.sort_mode = playlist.sort_mode;
+                self.local_player.load_error = None;
+                self.local_player.scroll_to_current = true;
+            }
+        }
+
+        if let Some(cur) = self.local_player.current().cloned() {
+            let same_file = self.player.current_url() == cur.path_str
+                && !self.player.has_stream_error()
+                && self.local_player.load_error.is_none();
+            if same_file {
+                self.player.set_paused(false);
+                self.prewarm_policy.on_playback_started(false);
+                self.prewarm_next();
+            } else {
+                let idx = self.local_player.index;
+                self.play_local_index(idx, 0.0);
+            }
+        } else {
+            self.pause_active_playback();
+            self.standby.stop();
+            self.stop_prewarmed_album_audio();
+        }
+    }
+
+    fn open_local_paths(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+        preferred_sort: local_media::LocalSortMode,
+    ) {
+        match local_media::build_playlist_from_paths(&paths, preferred_sort) {
+            Ok(playlist) => {
+                self.apply_local_playlist(playlist, true);
+            }
+            Err(err) => {
+                self.show_toast(err);
+            }
+        }
+    }
+
+    fn open_downloads_folder(&mut self) {
+        let dir = download::downloads_dir();
+        if !dir.exists() {
+            self.show_toast("系统「下载」目录不存在");
+            return;
+        }
+        self.open_local_paths(vec![dir], local_media::LocalSortMode::ModifiedDesc);
+    }
+
+    fn apply_local_playlist(&mut self, playlist: local_media::LocalPlaylist, show_banner: bool) {
+        self.account_menu_open = false;
+        self.notice_modal_open = false;
+        self.jump_modal.open = false;
+        self.lightbox_url = None;
+        self.close_control_popovers();
+        if self.mode != ViewMode::LocalPlayer {
+            self.comments.open = false;
+            if self.mode == ViewMode::Feed {
+                self.feed_paused_by_subview = self.is_active_playback_playing();
+            }
+            self.local_player.return_mode = Some(self.mode);
+        }
+        let count = playlist.items.len();
+        let source = playlist.source_label.clone();
+        let target_idx = playlist.index;
+        self.local_player.items = playlist.items;
+        self.local_player.index = target_idx;
+        self.local_player.source_label = playlist.source_label;
+        self.local_player.source_dir = playlist.source_dir;
+        self.local_player.sort_mode = playlist.sort_mode;
+        self.local_player.load_error = None;
+        self.local_player.scroll_to_current = true;
+        self.mode = ViewMode::LocalPlayer;
+        self.play_local_index(target_idx, 0.0);
+        if show_banner {
+            self.show_toast(format!("已打开「{source}」· 共 {count} 个本地文件"));
+        }
+    }
+
+    fn play_local_index(&mut self, index: usize, slide_dir: f32) {
+        let len = self.local_player.items.len();
+        if len == 0 {
+            return;
+        }
+        let target = index.min(len - 1);
+        let dir = if self.mode == ViewMode::LocalPlayer && target != self.local_player.index {
+            slide_dir
+        } else {
+            0.0
+        };
+        self.mode = ViewMode::LocalPlayer;
+        self.local_player.index = target;
+        self.local_player.load_error = None;
+        self.local_player.scroll_to_current = true;
+        let Some(item) = self.local_player.items.get(target).cloned() else {
+            return;
+        };
+
+        self.eof_handled_seq = 0;
+        self.stream_recovery = StreamRecoveryState::default();
+        self.watch_tracker = WatchHistoryTracker::default();
+        self.stop_album_audio();
+        self.album_play = AlbumPlayState::default();
+        self.danmaku_overlay.clear();
+
+        let hit_standby =
+            self.standby.current_url() == item.path_str && !self.standby.has_stream_error();
+
+        if dir.abs() > 0.01 && !item.is_audio {
+            let had_frame = self.player.ready_aspect(self.current_load_seq).is_some();
+            let outgoing_tex_id = if had_frame {
+                if hit_standby {
+                    self.player.texture_id()
+                } else {
+                    self.player.request_snapshot();
+                    self.player.snapshot_texture_id()
+                }
+            } else {
+                self.slide.as_ref().and_then(|s| s.outgoing_tex_id)
+            };
+            self.slide = Some(SlideAnim {
+                dir,
+                started: Instant::now(),
+                outgoing_tex_id,
+                outgoing_aspect: self.aspect,
+            });
+        } else {
+            self.slide = None;
+            self.player.release_snapshot();
+            self.standby.release_snapshot();
+        }
+
+        if hit_standby {
+            std::mem::swap(&mut self.player, &mut self.standby);
+            self.current_load_seq = self.player.activate(
+                self.muted,
+                self.volume,
+                self.speed,
+                !self.auto_next,
+                true,
+                None,
+            );
+        } else {
+            self.current_load_seq = self.player.load_playing(
+                &item.id_key,
+                &item.path_str,
+                self.muted,
+                self.volume,
+                self.speed,
+                !self.auto_next,
+                true,
+                None,
+            );
+        }
+        self.prewarm_policy.on_playback_started(false);
+        self.prewarm_next();
+        self.dragging_progress = false;
+        self.scroll = 0.0;
+    }
+
+    fn cycle_local_sort(&mut self) {
+        if self.local_player.items.len() <= 1 {
+            return;
+        }
+        let cur_key = self.local_player.current().map(|it| it.id_key.clone());
+        let next_mode = self.local_player.sort_mode.next();
+        self.local_player.sort_mode = next_mode;
+        local_media::sort_items(&mut self.local_player.items, next_mode);
+        if let Some(key) = cur_key {
+            if let Some(pos) = self.local_player.items.iter().position(|it| it.id_key == key) {
+                self.local_player.index = pos;
+            }
+        }
+        self.local_player.scroll_to_current = true;
+        self.prewarm_next();
+        self.show_toast(format!("本地列表：按「{}」排序", next_mode.label()));
+    }
+
+    fn return_from_local(&mut self) {
+        let prev = self.local_player.return_mode.take().unwrap_or(ViewMode::Feed);
+        self.comments.open = false;
+        match prev {
+            ViewMode::Following => {
+                if !self.following_list.items.is_empty() {
+                    let idx = self.following_list.index;
+                    self.play_following_index(idx, 0.0);
+                } else {
+                    self.return_to_feed();
+                }
+            }
+            ViewMode::AuthorPlayer => {
+                let idx = self.author_page.active_index();
+                self.play_author_index(idx, 0.0);
+            }
+            ViewMode::AuthorDrawerPlayer => {
+                if !self.author_drawer.posts.is_empty() {
+                    let idx = self.author_drawer.index;
+                    self.play_author_drawer_index(idx, 0.0);
+                } else {
+                    self.return_to_feed();
+                }
+            }
+            ViewMode::CollectionPlayer(kind) => {
+                let idx = self.collection(kind).index;
+                self.play_collection_index(kind, idx, 0.0);
+            }
+            ViewMode::HistoryPlayer => {
+                let idx = self.cloud_history_list.index;
+                self.play_cloud_history_index(idx, 0.0);
+            }
+            ViewMode::MixPlayer => {
+                if let Some(playing) = self.mix_state.playing_item.clone() {
+                    if let Some(pos) = self.mix_state.position_of_id(&playing.id) {
+                        self.play_mix_index(pos, 0.0);
+                    } else {
+                        self.mode = ViewMode::MixPlayer;
+                        self.load_video_item(&playing, 0.0);
+                    }
+                } else if !self.mix_state.items.is_empty() {
+                    let idx = self.mix_state.index;
+                    self.play_mix_index(idx, 0.0);
+                } else {
+                    self.return_to_feed();
+                }
+            }
+            ViewMode::DirectPlayer => {
+                if let Some(item) = self.direct_video.clone() {
+                    self.mode = ViewMode::DirectPlayer;
+                    self.load_video_item(&item, 0.0);
+                    self.standby.stop();
+                    self.stop_prewarmed_album_audio();
+                } else {
+                    self.return_to_feed();
+                }
+            }
+            ViewMode::AuthorGrid => self.return_to_author_grid(),
+            ViewMode::CollectionGrid(kind) => self.return_to_collection_grid(kind),
+            ViewMode::HistoryGrid => self.return_to_history_grid(),
+            _ => self.return_to_feed(),
+        }
+    }
+
+    fn spawn_pick_local_files(&mut self) {
+        if self.local_player.dialog_open {
+            return;
+        }
+        self.local_player.dialog_open = true;
+        let tx = self.local_player.dialog_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let files = local_media::pick_local_files_dialog();
+            let _ = tx.send(LocalDialogResult::Files(files));
+            ctx.request_repaint();
+        });
+    }
+
+    fn spawn_pick_local_folder(&mut self) {
+        if self.local_player.dialog_open {
+            return;
+        }
+        self.local_player.dialog_open = true;
+        let tx = self.local_player.dialog_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let folder = local_media::pick_local_folder_dialog();
+            let _ = tx.send(LocalDialogResult::Folder(folder));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_local_dialog(&mut self) {
+        while let Ok(res) = self.local_player.dialog_rx.try_recv() {
+            self.local_player.dialog_open = false;
+            match res {
+                LocalDialogResult::Files(files) => {
+                    if !files.is_empty() {
+                        self.open_local_paths(files, local_media::LocalSortMode::NameAsc);
+                    }
+                }
+                LocalDialogResult::Folder(Some(dir)) => {
+                    self.open_local_paths(vec![dir], local_media::LocalSortMode::NameAsc);
+                }
+                LocalDialogResult::Folder(None) => {}
+            }
         }
     }
 
@@ -2661,6 +3440,50 @@ impl PlayerApp {
         if self.prewarm_policy.suspended || self.mode.is_grid() {
             return;
         }
+
+        // When viewing an album with an upcoming Live Photo (+1, or +2 across a static slide),
+        // dedicate `self.standby` to pre-warming that Live Photo so intra-album stepping and
+        // slideshow advances start instantly without spinning up a third OpenGL/mpv instance.
+        let mut standby_reserved_for_album_live = false;
+        if !self.listen_mode {
+            if let Some((cur_id, next_live_url)) = self.current().and_then(|it| {
+                let album = it.album.as_ref()?;
+                let next_idx = next_album_live_photo_index(album, self.album_play.index)?;
+                let ph = album.photos.get(next_idx)?;
+                let target = if self.stream_recovery.aweme_id == it.id {
+                    ph.live_candidate_urls()
+                        .into_iter()
+                        .find(|u| !self.stream_recovery.tried_urls.contains(*u))
+                        .unwrap_or(ph.live_video_url.as_str())
+                } else {
+                    ph.live_video_url.as_str()
+                };
+                (!target.is_empty() && target != self.player.current_url())
+                    .then(|| (it.id.clone(), target.to_owned()))
+            }) {
+                if self.standby.current_url() != next_live_url || self.standby.has_stream_error() {
+                    self.standby.prewarm(&cur_id, &next_live_url);
+                }
+                standby_reserved_for_album_live = true;
+            }
+        }
+
+        if self.mode == ViewMode::LocalPlayer {
+            self.stop_prewarmed_album_audio();
+            if let Some(next) = self.local_player.items.get(self.local_player.index + 1) {
+                if !next.is_audio {
+                    if self.standby.current_url() != next.path_str || self.standby.has_stream_error() {
+                        self.standby.prewarm(&next.id_key, &next.path_str);
+                    }
+                } else if !self.standby.current_url().is_empty() {
+                    self.standby.stop();
+                }
+            } else if !self.standby.current_url().is_empty() {
+                self.standby.stop();
+            }
+            return;
+        }
+
         let next_item = match self.mode {
             ViewMode::Feed => self.items.get(self.index + 1).cloned(),
             ViewMode::Following => self
@@ -2701,6 +3524,7 @@ impl PlayerApp {
                 }
             }
             ViewMode::DirectPlayer
+            | ViewMode::LocalPlayer
             | ViewMode::AuthorGrid
             | ViewMode::CollectionGrid(_)
             | ViewMode::HistoryGrid => None,
@@ -2711,16 +3535,24 @@ impl PlayerApp {
                 if next.is_album() {
                     if let Some(album) = next.album.as_ref() {
                         if let Some(first) = album.photos.first() {
-                            let _ = self.images.get(&first.url, 1280);
-                            let _ = self.images.get_blurred(&first.url);
-                            if first.is_live() {
-                                if self.standby.current_url() != first.live_video_url {
-                                    self.standby.prewarm(&next.id, &first.live_video_url);
+                            let first_url = self.album_photo_display_url(first).to_owned();
+                            self.images.prefetch_with_blur(
+                                &first_url,
+                                1280,
+                                image_cache::FetchPriority::Normal,
+                            );
+                            if !standby_reserved_for_album_live {
+                                if first.is_live() {
+                                    if self.standby.current_url() != first.live_video_url {
+                                        self.standby.prewarm(&next.id, &first.live_video_url);
+                                    }
+                                } else if !self.standby.current_url().is_empty() {
+                                    self.standby.stop();
                                 }
-                            } else if !self.standby.current_url().is_empty() {
-                                self.standby.stop();
                             }
-                        } else if !self.standby.current_url().is_empty() {
+                        } else if !standby_reserved_for_album_live
+                            && !self.standby.current_url().is_empty()
+                        {
                             self.standby.stop();
                         }
                         if self.album_play.music_url.is_empty() {
@@ -2734,15 +3566,19 @@ impl PlayerApp {
                             }
                         }
                     } else {
-                        if !self.standby.current_url().is_empty() {
+                        if !standby_reserved_for_album_live
+                            && !self.standby.current_url().is_empty()
+                        {
                             self.standby.stop();
                         }
                         self.stop_prewarmed_album_audio();
                     }
                 } else {
-                    let (next_url, _) = next.resolve_url(&self.quality_pref);
-                    if self.standby.current_url() != next_url {
-                        self.standby.prewarm(&next.id, next_url);
+                    if !standby_reserved_for_album_live {
+                        let (next_url, _) = next.resolve_url(&self.quality_pref);
+                        if self.standby.current_url() != next_url {
+                            self.standby.prewarm(&next.id, next_url);
+                        }
                     }
                     if !next.cover.is_empty()
                         && (next.height == 0 || (next.width as f32 / next.height as f32) < 1.35)
@@ -2753,7 +3589,7 @@ impl PlayerApp {
                 }
             }
             None => {
-                if !self.standby.current_url().is_empty() {
+                if !standby_reserved_for_album_live && !self.standby.current_url().is_empty() {
                     self.standby.stop();
                 }
                 self.stop_prewarmed_album_audio();
@@ -3295,6 +4131,7 @@ impl PlayerApp {
         self.close_control_popovers();
         self.login_modal.open = true;
         self.login_modal.error = None;
+        self.login_modal.remote_url_focus_next = self.login_modal.tab == LoginTab::RemoteToken;
     }
 
     fn close_login_modal(&mut self) {
@@ -3384,6 +4221,36 @@ impl PlayerApp {
         self.login_modal.submitting = true;
         self.login_modal.error = None;
         let _ = self.fetcher.send(FetchReq::LoginCookie { raw });
+    }
+
+    fn submit_login_remote_token(&mut self) {
+        if self.login_modal.submitting {
+            return;
+        }
+        let url = self.login_modal.remote_url.trim().to_owned();
+        if url.is_empty() {
+            self.login_modal.error = Some("请输入网络 Token / Cookie 接口地址".into());
+            return;
+        }
+        self.cancel_browser_login(true);
+        self.login_modal.submitting = true;
+        self.login_modal.error = None;
+        let _ = self.fetcher.send(FetchReq::LoginRemoteToken { url });
+    }
+
+    fn refresh_remote_account(&mut self, sec_uid: String, label: &str) {
+        if self.switching_account.is_some() {
+            return;
+        }
+        self.account_menu_open = false;
+        self.switching_account = Some(sec_uid.clone());
+        let name = if label.trim().is_empty() {
+            "当前账号"
+        } else {
+            label
+        };
+        self.show_toast(format!("正在从网络重新拉取 {} 的登录凭证…", name));
+        let _ = self.fetcher.send(FetchReq::RefreshRemoteAccount { sec_uid });
     }
 
     fn logout(&mut self) {
@@ -3532,6 +4399,13 @@ impl PlayerApp {
         self.page_fullscreen = false;
         self.comments.open = false;
         self.mode = ViewMode::Feed;
+        if !self.feed_fetch_started {
+            self.feed_fetch_started = true;
+            if self.items.is_empty() && !self.fetching {
+                self.fetching = true;
+                let _ = self.fetcher.send(FetchReq::Feed);
+            }
+        }
 
         // If the player still has the current feed item loaded, just resume it;
         // otherwise reload the feed item cleanly.
@@ -3742,6 +4616,16 @@ impl PlayerApp {
             ViewMode::DirectPlayer => {
                 self.show_toast("当前为链接直达视频 · 点击右侧头像看 TA 的主页，或按 Esc 返回");
             }
+            ViewMode::LocalPlayer => {
+                if self.local_player.items.is_empty() {
+                    self.show_toast("请先选择或拖入本地视频文件 / 文件夹");
+                } else if self.local_player.index + 1 < self.local_player.items.len() {
+                    let next_idx = self.local_player.index + 1;
+                    self.play_local_index(next_idx, 1.0);
+                } else {
+                    self.show_toast("已经是最后一个本地文件了");
+                }
+            }
             ViewMode::AuthorGrid | ViewMode::CollectionGrid(_) | ViewMode::HistoryGrid => {}
         }
     }
@@ -3826,6 +4710,16 @@ impl PlayerApp {
             ViewMode::DirectPlayer => {
                 self.show_toast("当前为链接直达视频 · 按 Esc 返回上一页");
             }
+            ViewMode::LocalPlayer => {
+                if self.local_player.items.is_empty() {
+                    self.show_toast("请先选择或拖入本地视频文件 / 文件夹");
+                } else if self.local_player.index == 0 {
+                    self.show_toast("已经是第一个本地文件了");
+                } else {
+                    let prev_idx = self.local_player.index - 1;
+                    self.play_local_index(prev_idx, -1.0);
+                }
+            }
             ViewMode::AuthorGrid | ViewMode::CollectionGrid(_) | ViewMode::HistoryGrid => {}
         }
     }
@@ -3845,8 +4739,51 @@ impl PlayerApp {
         let _ = self.fetcher.send(FetchReq::Feed);
     }
 
+    fn sync_saved_tab_and_local_session(&mut self) {
+        if self.pending_restore_tab.is_some() {
+            return;
+        }
+        let mut dirty = false;
+        if let Some(tab) = self.mode.to_saved_tab() {
+            if self.settings.last_tab != tab {
+                self.settings.last_tab = tab;
+                dirty = true;
+            }
+        }
+        if self.mode == ViewMode::LocalPlayer && !self.local_player.items.is_empty() {
+            let source_path = self
+                .local_player
+                .source_dir
+                .as_deref()
+                .map(local_media::clean_path_string)
+                .or_else(|| self.local_player.current().map(|it| it.path_str.clone()))
+                .unwrap_or_default();
+            let last_file_path = self
+                .local_player
+                .current()
+                .map(|it| it.path_str.clone())
+                .unwrap_or_default();
+            let sort_mode = self.local_player.sort_mode.as_str().to_owned();
+            let next_session = danmaku::LocalSessionSettings {
+                source_path,
+                last_file_path,
+                sort_mode,
+            };
+            if self.settings.local_session != next_session {
+                self.settings.local_session = next_session;
+                dirty = true;
+            }
+        }
+        if dirty {
+            self.settings_writer.schedule(&self.settings);
+        }
+    }
+
     fn maybe_fetch_more(&mut self) {
-        if self.mode == ViewMode::Feed && self.items.len() < self.index + 6 {
+        if self.pending_restore_tab.is_none()
+            && self.mode == ViewMode::Feed
+            && self.items.len() < self.index + 6
+        {
             self.request_more_feed(false);
         }
     }
@@ -3860,6 +4797,11 @@ impl PlayerApp {
             match msg {
                 FetchMsg::SessionRestored(restored) => {
                     self.saved_accounts = restored.accounts;
+                    if self.login_modal.remote_url.is_empty() {
+                        if let Some(url) = restored.last_remote_token_url {
+                            self.login_modal.remote_url = url;
+                        }
+                    }
                     if let Some(profile) = restored.active {
                         let name = profile.nickname.clone();
                         self.me = Some(profile);
@@ -3874,8 +4816,32 @@ impl PlayerApp {
                         };
                         self.show_toast(format!("「{}」登录已过期，请重新登录", label));
                     }
+                    if let Some(restore_tab) = self.pending_restore_tab.take() {
+                        if self.mode == ViewMode::Feed && !self.feed_fetch_started {
+                            if self.me.is_some() {
+                                match restore_tab {
+                                    danmaku::SavedTab::Following => self.open_following(),
+                                    danmaku::SavedTab::Liked => {
+                                        self.open_collection(CollectionKind::Liked);
+                                    }
+                                    danmaku::SavedTab::Collected => {
+                                        self.open_collection(CollectionKind::Collected);
+                                    }
+                                    _ => {}
+                                }
+                            } else if self.items.is_empty() {
+                                self.feed_fetch_started = true;
+                                self.fetching = true;
+                                let _ = self.fetcher.send(FetchReq::Feed);
+                            }
+                        }
+                    }
                 }
-                FetchMsg::LoginOk { profile, accounts } => {
+                FetchMsg::LoginOk {
+                    profile,
+                    accounts,
+                    remote_token_url,
+                } => {
                     let name = profile.nickname.clone();
                     self.login_modal.submitting = false;
                     self.login_modal.browser_session = None;
@@ -3884,6 +4850,9 @@ impl PlayerApp {
                     self.login_modal.open = false;
                     self.login_modal.error = None;
                     self.login_modal.cookie_input.clear();
+                    if let Some(url) = remote_token_url {
+                        self.login_modal.remote_url = url;
+                    }
                     self.apply_logged_in_account(profile, accounts, format!("登录成功：{}", name));
                 }
                 FetchMsg::LoginErr(err) => {
@@ -3897,6 +4866,14 @@ impl PlayerApp {
                         profile,
                         accounts,
                         format!("已切换到账号：{}", name),
+                    );
+                }
+                FetchMsg::AccountRefreshed { profile, accounts } => {
+                    let name = profile.nickname.clone();
+                    self.apply_logged_in_account(
+                        profile,
+                        accounts,
+                        format!("已从网络刷新登录凭证：{}", name),
                     );
                 }
                 FetchMsg::AccountSwitchErr { err } => {
@@ -4395,36 +5372,117 @@ impl PlayerApp {
                     self.stream_recovery.fetching_detail = false;
                     self.apply_refreshed_video_urls(&fresh);
                     if self.current().is_some_and(|c| c.id == fresh.id) {
-                        let candidates = fresh.resolve_candidate_urls(&self.quality_pref);
-                        let chosen = candidates
-                            .iter()
-                            .find(|u| !self.stream_recovery.tried_urls.contains(u.as_str()))
-                            .or_else(|| candidates.first())
-                            .cloned()
-                            .unwrap_or_else(|| fresh.resolve_url(&self.quality_pref).0.to_owned());
-                        if !chosen.is_empty() {
-                            self.stream_recovery.tried_urls.insert(chosen.clone());
-                            self.slide = None;
-                            self.current_load_seq = self.player.load_at(
-                                &fresh.id,
-                                &chosen,
-                                self.stream_recovery.resume_pos,
-                                self.stream_recovery.resume_paused,
-                                self.muted,
-                                self.volume,
-                                self.speed,
-                                !self.auto_next,
-                                self.settings.loudness_norm,
-                                fresh.loudness,
-                            );
+                        if let Some(alb) = &fresh.album {
+                            if !alb.music_url.is_empty()
+                                && (self.album_play.music_url != alb.music_url
+                                    || self
+                                        .album_audio
+                                        .as_ref()
+                                        .is_some_and(mpv_player::Player::has_stream_error))
+                            {
+                                let loudness_enabled = fresh.loudness.is_some();
+                                let paused = self.album_play.paused;
+                                let muted = self.muted;
+                                let volume = self.volume;
+                                let loudness = fresh.loudness;
+                                let audio = self.ensure_album_audio();
+                                audio.load_at(
+                                    &fresh.id,
+                                    &alb.music_url,
+                                    0.0,
+                                    paused,
+                                    muted,
+                                    volume,
+                                    1.0,
+                                    true,
+                                    loudness_enabled,
+                                    loudness,
+                                );
+                                self.album_play.music_url = alb.music_url.clone();
+                            }
+                            if !self.mode.is_grid() && !self.listen_mode && !alb.photos.is_empty() {
+                                let cur_idx = self.album_play.index.min(alb.photos.len() - 1);
+                                if let Some(ph) = alb.photos.get(cur_idx) {
+                                    if ph.is_live() {
+                                        let candidates = ph.live_candidate_urls();
+                                        let chosen = candidates
+                                            .iter()
+                                            .find(|u| !self.stream_recovery.tried_urls.contains(**u))
+                                            .or_else(|| candidates.first())
+                                            .copied()
+                                            .unwrap_or(ph.live_video_url.as_str())
+                                            .to_owned();
+                                        if !chosen.is_empty() {
+                                            let clip_muted = self.muted || !alb.music_url.is_empty();
+                                            let seq = self.player.load_at(
+                                                &fresh.id,
+                                                &chosen,
+                                                0.0,
+                                                self.album_play.paused,
+                                                clip_muted,
+                                                self.volume,
+                                                1.0,
+                                                true,
+                                                false,
+                                                None,
+                                            );
+                                            self.current_load_seq = seq;
+                                            self.album_play.live_seq = seq;
+                                            self.album_play.live_source_url =
+                                                ph.live_video_url.clone();
+                                            self.album_play.live_url = chosen;
+                                            self.album_play.live_loaded_at = Instant::now();
+                                            self.album_play.live_failed = false;
+                                            self.album_play.live_eof_retries = 0;
+                                            self.album_play.live_paused = self.album_play.paused;
+                                            self.album_play.live_muted = clip_muted;
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            let candidates = fresh.resolve_candidate_urls(&self.quality_pref);
+                            let chosen = candidates
+                                .iter()
+                                .find(|u| !self.stream_recovery.tried_urls.contains(u.as_str()))
+                                .or_else(|| candidates.first())
+                                .cloned()
+                                .unwrap_or_else(|| fresh.resolve_url(&self.quality_pref).0.to_owned());
+                            if !chosen.is_empty() {
+                                self.stream_recovery.tried_urls.insert(chosen.clone());
+                                self.slide = None;
+                                self.current_load_seq = self.player.load_at(
+                                    &fresh.id,
+                                    &chosen,
+                                    self.stream_recovery.resume_pos,
+                                    self.stream_recovery.resume_paused,
+                                    self.muted,
+                                    self.volume,
+                                    self.speed,
+                                    !self.auto_next,
+                                    true,
+                                    fresh.loudness,
+                                );
+                            }
                         }
                     }
                 }
                 FetchMsg::RefreshVideoUrlErr { aweme_id, err } => {
                     self.stream_recovery.fetching_detail = false;
                     eprintln!("refresh video url ({aweme_id}): {err}");
-                    if self.current().is_some_and(|c| c.id == aweme_id) {
-                        self.show_toast("视频流中断，刷新链接失败");
+                    if let Some(cur) = self.current() {
+                        if cur.id == aweme_id {
+                            if cur.is_album() {
+                                if self.album_play.live_seq != 0 && self.player.has_stream_error() {
+                                    self.album_play.live_failed = true;
+                                    self.player.stop();
+                                    self.current_load_seq = 0;
+                                    self.album_play.live_seq = 0;
+                                }
+                            } else {
+                                self.show_toast("视频流中断，刷新链接失败");
+                            }
+                        }
                     }
                 }
             }
@@ -4466,27 +5524,6 @@ impl PlayerApp {
 
     fn any_control_popover_open(&self) -> bool {
         self.speed_open || self.quality_open || self.volume_open || self.danmaku_open
-    }
-
-    fn toggle_loudness_norm(&mut self) {
-        self.settings.loudness_norm = !self.settings.loudness_norm;
-        self.settings_writer.schedule(&self.settings);
-        let is_album = self.current().is_some_and(douyin::FeedItem::is_album);
-        let meta = self.current().and_then(|it| it.loudness);
-        if is_album {
-            if !self.album_play.music_url.is_empty() {
-                if let Some(audio) = self.album_audio.as_mut() {
-                    audio.set_loudness(self.settings.loudness_norm && meta.is_some(), meta);
-                }
-            }
-        } else {
-            self.player.set_loudness(self.settings.loudness_norm, meta);
-        }
-        self.show_toast(if self.settings.loudness_norm {
-            "音量均衡：已开启"
-        } else {
-            "音量均衡：已关闭"
-        });
     }
 
     fn toggle_danmaku(&mut self) {
@@ -4675,7 +5712,7 @@ impl PlayerApp {
                     self.volume,
                     self.speed,
                     !self.auto_next,
-                    self.settings.loudness_norm,
+                    true,
                     item.loudness,
                 );
             }
@@ -4711,6 +5748,7 @@ impl PlayerApp {
             clean_key,
             danmaku_key,
             jump_key,
+            open_local_key,
             esc,
             wheel_line,
             wheel_px,
@@ -4744,11 +5782,19 @@ impl PlayerApp {
                 i.key_pressed(egui::Key::C),
                 i.key_pressed(egui::Key::D),
                 i.modifiers.command && i.key_pressed(egui::Key::K),
+                i.modifiers.command && i.key_pressed(egui::Key::O),
                 i.key_pressed(egui::Key::Escape),
                 line_y,
                 px_y,
             )
         });
+
+        if open_local_key && !self.login_modal.open && self.lightbox_url.is_none() {
+            self.notice_modal_open = false;
+            self.jump_modal.open = false;
+            self.spawn_pick_local_files();
+            return;
+        }
 
         if jump_key && !self.login_modal.open && self.lightbox_url.is_none() {
             self.notice_modal_open = false;
@@ -4793,6 +5839,8 @@ impl PlayerApp {
                 self.return_from_mix();
             } else if self.mode == ViewMode::DirectPlayer {
                 self.return_from_direct();
+            } else if self.mode == ViewMode::LocalPlayer {
+                self.return_from_local();
             } else if self.mode.is_grid() {
                 self.return_to_feed();
             } else if self.fullscreen {
@@ -4848,7 +5896,7 @@ impl PlayerApp {
                 self.clear_mode = !self.clear_mode;
                 self.show_toast(if self.clear_mode { "已开启清屏" } else { "已退出清屏" });
             }
-            if danmaku_key {
+            if danmaku_key && self.mode != ViewMode::LocalPlayer {
                 self.toggle_danmaku();
             }
         }
@@ -4956,6 +6004,15 @@ impl PlayerApp {
                     "观看历史"
                 }
                 ViewMode::MixPlayer | ViewMode::DirectPlayer => "返回上页",
+                ViewMode::LocalPlayer => {
+                    if self.local_player.return_mode == Some(ViewMode::Feed)
+                        || self.local_player.return_mode.is_none()
+                    {
+                        "返回推荐"
+                    } else {
+                        "返回上页"
+                    }
+                }
                 ViewMode::Following
                 | ViewMode::AuthorGrid
                 | ViewMode::CollectionGrid(_)
@@ -4977,6 +6034,7 @@ impl PlayerApp {
                     ViewMode::HistoryPlayer => self.return_to_history_grid(),
                     ViewMode::MixPlayer => self.return_from_mix(),
                     ViewMode::DirectPlayer => self.return_from_direct(),
+                    ViewMode::LocalPlayer => self.return_from_local(),
                     _ => self.return_to_feed(),
                 }
             }
@@ -5029,6 +6087,29 @@ impl PlayerApp {
                         .unwrap_or("抖音用户");
                     format!("链接直达 · @{who}")
                 }
+                ViewMode::LocalPlayer => {
+                    if self.local_player.items.is_empty() {
+                        "本地播放".to_owned()
+                    } else {
+                        let short_src = if self.local_player.source_label.chars().count() > 14 {
+                            format!(
+                                "{}…",
+                                self.local_player
+                                    .source_label
+                                    .chars()
+                                    .take(14)
+                                    .collect::<String>()
+                            )
+                        } else {
+                            self.local_player.source_label.clone()
+                        };
+                        format!(
+                            "本地 · {short_src} · {} / {}",
+                            self.local_player.index + 1,
+                            self.local_player.items.len()
+                        )
+                    }
+                }
                 ViewMode::Feed => String::new(),
             };
             let heading_galley = painter.layout_no_wrap(
@@ -5045,6 +6126,54 @@ impl PlayerApp {
                 heading_galley,
                 Color32::WHITE,
             );
+            if self.mode == ViewMode::LocalPlayer && bar_rect.width() >= 760.0 {
+                let mut px = back_rect.right() + 14.0 + heading_w + 12.0;
+                let max_x = bar_rect.right() - 400.0;
+                let actions = [
+                    ("top_local_open_files", "选文件", 54.0_f32, "选择本地视频/音频文件 (Ctrl+O)", 0u8),
+                    ("top_local_open_folder", "选文件夹", 64.0_f32, "选择文件夹扫描视频", 1u8),
+                    ("top_local_open_dl", "下载目录", 64.0_f32, "打开系统「下载」目录（按最新排序）", 2u8),
+                ];
+                for (id_s, label, w, tip, act) in actions {
+                    if px + w > max_x {
+                        break;
+                    }
+                    let btn_r = Rect::from_min_size(
+                        Pos2::new(px, bar_rect.center().y - 12.0),
+                        Vec2::new(w, 24.0),
+                    );
+                    let resp = ui
+                        .interact(btn_r, ui.make_persistent_id(id_s), Sense::click())
+                        .on_hover_text(tip);
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    painter.rect_filled(
+                        btn_r,
+                        CornerRadius::same(12),
+                        if resp.hovered() {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+                        } else {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 14)
+                        },
+                    );
+                    painter.text(
+                        btn_r.center(),
+                        Align2::CENTER_CENTER,
+                        label,
+                        FontId::proportional(11.2),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 224),
+                    );
+                    if resp.clicked() {
+                        match act {
+                            0 => self.spawn_pick_local_files(),
+                            1 => self.spawn_pick_local_folder(),
+                            _ => self.open_downloads_folder(),
+                        }
+                    }
+                    px += w + 6.0;
+                }
+            }
             if self.mode == ViewMode::Following {
                 let ref_rect = Rect::from_min_size(
                     Pos2::new(back_rect.right() + 14.0 + heading_w + 12.0, bar_rect.center().y - 12.0),
@@ -5426,7 +6555,7 @@ impl PlayerApp {
 
     /// Floating vertical navigation capsule on the left (matching MyDouyin's dock).
     fn draw_dock(&mut self, ui: &mut egui::Ui, area: Rect) -> bool {
-        let item_count = 6;
+        let item_count = 7;
         let btn_size = 36.0;
         let gap = 5.0;
         let pad_y = 8.0;
@@ -5605,7 +6734,41 @@ impl PlayerApp {
         }
         y += btn_size + gap;
 
-        // 6. Listen mode (听抖音)
+        // 6. Local video player (本地视频)
+        let in_local = self.mode == ViewMode::LocalPlayer;
+        let (r, resp) = dock_btn(
+            ui,
+            "dock_local",
+            y,
+            in_local,
+            true,
+            "本地视频（支持拖拽文件/文件夹或 Ctrl+O）",
+        );
+        ui_icons::draw_local_folder(
+            ui.painter(),
+            r.center(),
+            19.0,
+            if in_local {
+                ui_icons::ACCENT
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 195)
+            },
+        );
+        if resp.clicked() {
+            if !in_local {
+                self.open_local_mode();
+            } else if self.local_player.items.is_empty() {
+                self.spawn_pick_local_files();
+            } else {
+                self.comments.open = !self.comments.open;
+                if self.comments.open {
+                    self.local_player.scroll_to_current = true;
+                }
+            }
+        }
+        y += btn_size + gap;
+
+        // 7. Listen mode (听抖音)
         let (r, resp) = dock_btn(ui, "dock_listen", y, self.listen_mode, true, "听抖音（仅音频）");
         ui_icons::paint_icon(
             ui.painter(),
@@ -7899,6 +9062,7 @@ impl PlayerApp {
         let mut open_cookie_modal = false;
         let mut do_logout = false;
         let mut switch_to: Option<(String, String)> = None;
+        let mut refresh_remote: Option<(String, String)> = None;
         let mut remove_uid: Option<String> = None;
 
         let panel_w = 272.0;
@@ -8234,6 +9398,19 @@ impl PlayerApp {
                         ui.add_space(6.0);
                         ui.separator();
                         ui.add_space(4.0);
+                        if let Some(ref me) = me {
+                            let has_remote_url = saved_accounts
+                                .iter()
+                                .any(|a| a.sec_uid == me.sec_uid && a.token_url.is_some());
+                            if has_remote_url
+                                && switching_uid.is_none()
+                                && menu_item(ui, "刷新网络 Token", false)
+                            {
+                                refresh_remote =
+                                    Some((me.sec_uid.clone(), me.nickname.clone()));
+                                close_menu = true;
+                            }
+                        }
                         if menu_item(ui, "+ 添加 / 更新账号", false) {
                             open_cookie_modal = true;
                             close_menu = true;
@@ -8259,6 +9436,8 @@ impl PlayerApp {
         }
         if let Some(uid) = remove_uid {
             self.remove_saved_account(uid);
+        } else if let Some((uid, name)) = refresh_remote {
+            self.refresh_remote_account(uid, &name);
         } else if let Some((uid, name)) = switch_to {
             self.switch_account(uid, &name);
         } else if let Some(kind) = go_collection {
@@ -8303,12 +9482,15 @@ impl PlayerApp {
         let mut want_submit = false;
         let mut want_clear = false;
         let mut want_paste_btn = false;
+        let mut want_remote_submit = false;
+        let mut want_remote_clear = false;
+        let mut want_remote_paste = false;
         let mut want_start_browser = false;
         let mut want_cancel_browser = false;
         let mut switch_tab: Option<LoginTab> = None;
 
         let browser_active = self.login_modal.browser_session.is_some();
-        let modal_w = (screen.width() - 48.0).clamp(340.0, 540.0);
+        let modal_w = (screen.width() - 48.0).clamp(340.0, 560.0);
         egui::Area::new(card_id)
             .order(egui::Order::Foreground)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -8356,12 +9538,13 @@ impl PlayerApp {
 
                         ui.add_space(10.0);
 
-                        // Mode tabs: Browser QR Login vs Manual Cookie Import
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
+                        // Mode tabs: Browser QR Login vs Manual Cookie Import vs Remote Token URL
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                             for (tab, label) in [
                                 (LoginTab::BrowserQr, "扫码登录（推荐）"),
                                 (LoginTab::PasteCookie, "手动导入 Cookie"),
+                                (LoginTab::RemoteToken, "网络拉取 Token"),
                             ] {
                                 let active = self.login_modal.tab == tab;
                                 let g = ui.painter().layout_no_wrap(
@@ -8658,45 +9841,196 @@ impl PlayerApp {
                                                 want_clear = true;
                                             }
                                             ui.add_space(4.0);
-                                            if pill_button(ui, "取消") && !self.login_modal.submitting {
-                                                want_close = true;
-                                            }
-                                        },
-                                    );
-                                });
-                            }
-                        }
-                    });
-            });
+                                             if pill_button(ui, "取消") && !self.login_modal.submitting {
+                                                 want_close = true;
+                                             }
+                                         },
+                                     );
+                                 });
+                             }
+                             LoginTab::RemoteToken => {
+                                 egui::Frame::NONE
+                                     .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 10))
+                                     .corner_radius(CornerRadius::same(10))
+                                     .inner_margin(egui::Margin::symmetric(12, 10))
+                                     .show(ui, |ui| {
+                                         ui.spacing_mut().item_spacing.y = 4.0;
+                                         for line in [
+                                             "1. 输入返回抖音 Cookie / Token 的 HTTP(S) 接口地址（如自建同步服务）",
+                                             "2. 支持纯文本 Cookie、Cookie-Editor JSON 数组，或包含 cookie / token 字段的 JSON",
+                                             "3. 仅向你填写的地址发 GET 请求拉取，凭证仅存本机，过期后支持自动重新拉取",
+                                         ] {
+                                             ui.label(
+                                                 egui::RichText::new(line)
+                                                     .font(FontId::proportional(12.0))
+                                                     .color(Color32::from_rgba_unmultiplied(255, 255, 255, 185)),
+                                             );
+                                         }
+                                     });
 
-        if want_close {
-            self.close_login_modal();
-        } else if let Some(tab) = switch_tab {
-            if tab != LoginTab::BrowserQr {
-                self.cancel_browser_login(true);
-            }
-            self.login_modal.tab = tab;
-            self.login_modal.error = None;
-        } else if want_start_browser {
-            self.start_browser_login(ctx.clone());
-        } else if want_cancel_browser {
-            self.cancel_browser_login(true);
-        } else if want_paste_btn {
-            match read_windows_clipboard() {
-                Some(text) if !text.trim().is_empty() => {
-                    self.login_modal.cookie_input = text;
-                    self.login_modal.error = None;
-                }
-                _ => {
-                    self.login_modal.error = Some("剪贴板为空或不包含文本".into());
-                }
-            }
-        } else if want_clear {
-            self.login_modal.cookie_input.clear();
-            self.login_modal.error = None;
-        } else if want_submit {
-            self.submit_login_cookie();
-        }
+                                 ui.add_space(12.0);
+
+                                 // Single-line URL input box
+                                 egui::Frame::NONE
+                                     .fill(Color32::from_rgb(0x0d, 0x0e, 0x13))
+                                     .stroke(Stroke::new(
+                                         1.0,
+                                         Color32::from_rgba_unmultiplied(255, 255, 255, 36),
+                                     ))
+                                     .corner_radius(CornerRadius::same(10))
+                                     .inner_margin(egui::Margin::symmetric(10, 9))
+                                     .show(ui, |ui| {
+                                         let resp = ui.add(
+                                             egui::TextEdit::singleline(
+                                                 &mut self.login_modal.remote_url,
+                                             )
+                                             .id(ui.make_persistent_id("remote_token_url_edit"))
+                                             .frame(egui::Frame::NONE)
+                                             .desired_width(f32::INFINITY)
+                                             .font(FontId::monospace(12.0))
+                                             .hint_text(
+                                                 "例如：http://127.0.0.1:8080/cookies/1",
+                                             )
+                                             .text_color(Color32::from_rgba_unmultiplied(
+                                                 255, 255, 255, 235,
+                                             )),
+                                         );
+                                         if self.login_modal.remote_url_focus_next {
+                                             resp.request_focus();
+                                             self.login_modal.remote_url_focus_next = false;
+                                         }
+                                         if resp.lost_focus()
+                                             && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                             && !self.login_modal.submitting
+                                         {
+                                             want_remote_submit = true;
+                                         }
+                                     });
+
+                                 if let Some(err) = &self.login_modal.error {
+                                     ui.add_space(8.0);
+                                     ui.label(
+                                         egui::RichText::new(err)
+                                             .font(FontId::proportional(12.0))
+                                             .color(Color32::from_rgb(0xff, 0x7b, 0x89)),
+                                     );
+                                 }
+
+                                 ui.add_space(14.0);
+
+                                 ui.horizontal(|ui| {
+                                     ui.label(
+                                         egui::RichText::new("登录态仍为纯只读，不发写请求")
+                                             .font(FontId::proportional(11.0))
+                                             .color(Color32::from_rgba_unmultiplied(255, 255, 255, 105)),
+                                     );
+                                     ui.with_layout(
+                                         egui::Layout::right_to_left(egui::Align::Center),
+                                         |ui| {
+                                             let submit_label = if self.login_modal.submitting {
+                                                 "拉取验证中…"
+                                             } else {
+                                                 "拉取并登录"
+                                             };
+                                             let g = ui.painter().layout_no_wrap(
+                                                 submit_label.to_owned(),
+                                                 FontId::proportional(12.5),
+                                                 Color32::WHITE,
+                                             );
+                                             let (r, resp) = ui.allocate_exact_size(
+                                                 Vec2::new(g.size().x + 26.0, 30.0),
+                                                 Sense::click(),
+                                             );
+                                             if resp.hovered() && !self.login_modal.submitting {
+                                                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                             }
+                                             let bg = if self.login_modal.submitting {
+                                                 ui_icons::ACCENT.linear_multiply(0.55)
+                                             } else if resp.hovered() {
+                                                 Color32::from_rgb(0xff, 0x42, 0x67)
+                                             } else {
+                                                 ui_icons::ACCENT
+                                             };
+                                             ui.painter().rect_filled(r, CornerRadius::same(15), bg);
+                                             ui.painter().galley(
+                                                 Pos2::new(
+                                                     r.center().x - g.size().x * 0.5,
+                                                     r.center().y - g.size().y * 0.5,
+                                                 ),
+                                                 g,
+                                                 Color32::WHITE,
+                                             );
+                                             if resp.clicked() && !self.login_modal.submitting {
+                                                 want_remote_submit = true;
+                                             }
+
+                                             ui.add_space(8.0);
+                                             if pill_button(ui, "粘贴地址") && !self.login_modal.submitting {
+                                                 want_remote_paste = true;
+                                             }
+                                             ui.add_space(4.0);
+                                             if !self.login_modal.remote_url.is_empty()
+                                                 && !self.login_modal.submitting
+                                                 && pill_button(ui, "清空")
+                                             {
+                                                 want_remote_clear = true;
+                                             }
+                                             ui.add_space(4.0);
+                                             if pill_button(ui, "取消") && !self.login_modal.submitting {
+                                                 want_close = true;
+                                             }
+                                         },
+                                     );
+                                 });
+                             }
+                         }
+                     });
+             });
+
+         if want_close {
+             self.close_login_modal();
+         } else if let Some(tab) = switch_tab {
+             if tab != LoginTab::BrowserQr {
+                 self.cancel_browser_login(true);
+             }
+             self.login_modal.tab = tab;
+             self.login_modal.error = None;
+             self.login_modal.remote_url_focus_next = tab == LoginTab::RemoteToken;
+         } else if want_start_browser {
+             self.start_browser_login(ctx.clone());
+         } else if want_cancel_browser {
+             self.cancel_browser_login(true);
+         } else if want_paste_btn {
+             match read_windows_clipboard() {
+                 Some(text) if !text.trim().is_empty() => {
+                     self.login_modal.cookie_input = text;
+                     self.login_modal.error = None;
+                 }
+                 _ => {
+                     self.login_modal.error = Some("剪贴板为空或不包含文本".into());
+                 }
+             }
+         } else if want_clear {
+             self.login_modal.cookie_input.clear();
+             self.login_modal.error = None;
+         } else if want_submit {
+             self.submit_login_cookie();
+         } else if want_remote_paste {
+             match read_windows_clipboard() {
+                 Some(text) if !text.trim().is_empty() => {
+                     self.login_modal.remote_url = text.trim().to_owned();
+                     self.login_modal.error = None;
+                 }
+                 _ => {
+                     self.login_modal.error = Some("剪贴板为空或不包含文本".into());
+                 }
+             }
+         } else if want_remote_clear {
+             self.login_modal.remote_url.clear();
+             self.login_modal.error = None;
+         } else if want_remote_submit {
+             self.submit_login_remote_token();
+         }
     }
 
     fn draw_notice_modal(
@@ -8854,7 +10188,7 @@ impl PlayerApp {
                                 ui.add_space(4.0);
                                 ui.label(
                                     egui::RichText::new(
-                                        "simpleDouyin 基于 egui + libmpv 原生硬件加速直出，支持精选推荐、关注页信息流、我的喜欢 / 我的收藏、作者主页与合集、抖音图集（含配乐与存图）、分享链接 / 抖音号直达、多档画质（最高 4K/2K）、实时弹幕、评论区（含动态表情包）以及听抖音与本地下载。",
+                                        "simpleDouyin 基于 egui + libmpv 原生硬件加速直出，支持精选推荐、关注页信息流、我的喜欢 / 我的收藏、作者主页与合集、抖音图集（含配乐与存图）、分享链接 / 抖音号直达、多档画质（最高 4K/2K）、实时弹幕、评论区（含动态表情包）、听抖音与无水印下载，并内置本地视频刷片模式（支持拖拽文件/文件夹或命令行打开）。",
                                     )
                                     .font(FontId::proportional(12.2))
                                     .color(Color32::from_rgba_unmultiplied(255, 255, 255, 185)),
@@ -8870,7 +10204,7 @@ impl PlayerApp {
                                 );
                                 ui.add_space(6.0);
 
-                                let shortcuts: [(&str, &str); 12] = [
+                                let shortcuts: [(&str, &str); 14] = [
                                     ("↓ / J / 滚轮下", "下一个视频"),
                                     ("↑ / K / 滚轮上", "上一个视频"),
                                     ("Space", "播放 / 暂停"),
@@ -8881,6 +10215,8 @@ impl PlayerApp {
                                     ("C", "清屏模式"),
                                     ("D", "开启 / 关闭弹幕"),
                                     ("Ctrl + K", "链接直达 / 找人"),
+                                    ("Ctrl + O", "打开本地视频"),
+                                    ("拖入文件/文件夹", "本地刷片播放"),
                                     ("F8", "性能诊断面板"),
                                     ("Esc", "返回 / 关闭弹窗"),
                                 ];
@@ -9674,41 +11010,53 @@ impl PlayerApp {
 
         // Advance album slideshow timer when playing
         let mut album_auto_next = false;
+        let mut album_photo_changed = false;
         if let Some((ref alb_id, ref alb)) = current_album {
             if self.album_play.aweme_id != *alb_id {
-                self.album_play = AlbumPlayState {
-                    aweme_id: alb_id.clone(),
-                    index: 0,
-                    paused: false,
-                    last_advance: Instant::now(),
-                    live_seq: 0,
-                    live_url: String::new(),
-                    live_paused: false,
-                    live_muted: true,
-                    music_url: String::new(),
-                };
+                self.album_play = AlbumPlayState::for_album(alb_id.clone());
             }
             let total = alb.photos.len();
             if total > 0 && self.album_play.index >= total {
                 self.album_play.index = 0;
+                self.album_play.photo_shown_at = Instant::now();
+                album_photo_changed = true;
             }
-            let dwell = alb
-                .photos
-                .get(self.album_play.index)
+            let cur_photo = alb.photos.get(self.album_play.index);
+            let dwell = cur_photo
                 .map(album_photo_dwell)
                 .unwrap_or(ALBUM_SLIDE_INTERVAL);
-            if !self.album_play.paused && (total > 1 || self.auto_next) {
+            // Hold the slide dwell timer until a static photo finishes loading
+            // (bounded by ALBUM_PHOTO_LOAD_GRACE so a broken photo never stalls).
+            let waiting_static_photo = cur_photo.is_some_and(|p| {
+                if p.is_live() {
+                    return false;
+                }
+                let url = self.album_photo_display_url(p);
+                !self.images.has_texture(url, 1280) && !self.images.is_failed(url, 1280)
+            });
+            if !self.album_play.paused
+                && waiting_static_photo
+                && self.album_play.photo_shown_at.elapsed() < ALBUM_PHOTO_LOAD_GRACE
+            {
+                self.album_play.last_advance = Instant::now();
+                ui.ctx().request_repaint_after(Duration::from_millis(80));
+            } else if !self.album_play.paused && (total > 1 || self.auto_next) {
                 let elapsed = self.album_play.last_advance.elapsed();
                 if elapsed >= dwell {
+                    let now = Instant::now();
                     if self.album_play.index + 1 < total {
                         self.album_play.index += 1;
-                        self.album_play.last_advance = Instant::now();
+                        self.album_play.last_advance = now;
+                        self.album_play.photo_shown_at = now;
+                        album_photo_changed = true;
                     } else if self.auto_next {
-                        self.album_play.last_advance = Instant::now();
+                        self.album_play.last_advance = now;
                         album_auto_next = true;
                     } else if total > 1 {
                         self.album_play.index = 0;
-                        self.album_play.last_advance = Instant::now();
+                        self.album_play.last_advance = now;
+                        self.album_play.photo_shown_at = now;
+                        album_photo_changed = true;
                     }
                     ui.ctx().request_repaint();
                 } else {
@@ -9721,6 +11069,9 @@ impl PlayerApp {
             }
         }
         self.sync_album_live_clip();
+        if album_photo_changed {
+            self.prewarm_next();
+        }
         let live_clip_seq = if is_album && !self.listen_mode {
             self.album_play.live_seq
         } else {
@@ -9749,8 +11100,15 @@ impl PlayerApp {
         } else {
             None
         };
-        if live_clip_seq != 0 && live_ready_aspect.is_none() && !self.album_play.paused {
-            // Start the slide dwell timer once the Live Photo clip's first frame is ready.
+        if live_clip_seq != 0
+            && live_ready_aspect.is_none()
+            && !self.album_play.paused
+            && !self.album_play.live_failed
+            && !status.stream_error
+            && self.album_play.live_loaded_at.elapsed() < ALBUM_LIVE_LOAD_GRACE
+        {
+            // Start the slide dwell timer once the Live Photo clip's first frame is ready,
+            // bounded so a slow or failed clip never freezes the album slideshow forever.
             self.album_play.last_advance = Instant::now();
         }
         let ready_aspect = if is_album {
@@ -9790,10 +11148,17 @@ impl PlayerApp {
         if !self.listen_mode && fit_contain(stage, backdrop_aspect).width() + 8.0 < stage.width() {
             let blur_src = active_album_photo
                 .as_ref()
-                .map(|p| p.url.clone())
+                .map(|p| self.album_photo_display_url(p).to_owned())
                 .or_else(|| self.current().map(|it| it.cover.clone()));
             if let Some(cover_url) = blur_src {
-                if let Some(blur_tex) = self.images.get_blurred(&cover_url) {
+                // Static album photos derive their blurred backdrop from the main
+                // fetch below, so peek cache here instead of issuing a second HTTP GET.
+                let blur_tex = if active_album_photo.is_some() && live_ready_aspect.is_none() {
+                    self.images.peek_blurred(&cover_url)
+                } else {
+                    self.images.get_blurred(&cover_url)
+                };
+                if let Some(blur_tex) = blur_tex {
                     image_cache::paint_ambient_backdrop(
                         &painter,
                         stage,
@@ -9824,7 +11189,40 @@ impl PlayerApp {
         // 2) Incoming / current video or photo album
         let in_rect = stage.translate(Vec2::new(0.0, incoming_offset_y));
         let video_tex_id = ready_aspect.and_then(|_| self.player.texture_id());
-        if self.listen_mode {
+        let local_item = self.current_local().cloned();
+        let is_local_empty = self.mode == ViewMode::LocalPlayer && self.local_player.items.is_empty();
+        let is_local_audio = local_item.as_ref().is_some_and(|it| it.is_audio);
+        if is_local_empty {
+            // Empty-state interactive card is drawn below `stage_video_hit` so its buttons win hit-testing.
+        } else if self.mode == ViewMode::LocalPlayer && self.local_player.load_error.is_some() {
+            let err_text = self.local_player.load_error.clone().unwrap_or_default();
+            let c = in_rect.center();
+            painter.circle_filled(
+                c - Vec2::new(0.0, 32.0),
+                28.0,
+                Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 28),
+            );
+            ui_icons::draw_close(
+                &painter,
+                c - Vec2::new(0.0, 32.0),
+                20.0,
+                ui_icons::ACCENT,
+            );
+            painter.text(
+                c + Vec2::new(0.0, 14.0),
+                Align2::CENTER_CENTER,
+                err_text,
+                bold_font(14.5),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 232),
+            );
+            painter.text(
+                c + Vec2::new(0.0, 40.0),
+                Align2::CENTER_CENTER,
+                "按 ↓ / 滚轮切换下一条，或拖入新的视频文件",
+                FontId::proportional(12.2),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 145),
+            );
+        } else if self.listen_mode || is_local_audio {
             ui_icons::vertical_gradient(
                 &painter,
                 in_rect,
@@ -9850,21 +11248,43 @@ impl PlayerApp {
                 Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 32)),
             );
             ui_icons::paint_icon(&painter, &self.icons.headphones, c, 44.0, Color32::WHITE, false);
-            painter.text(
-                c + Vec2::new(0.0, 70.0),
-                Align2::CENTER_CENTER,
-                "听抖音中",
-                FontId::proportional(16.0),
-                Color32::WHITE,
-            );
-            if let Some(item) = self.current() {
+            if let Some(ref local) = local_item {
+                painter.text(
+                    c + Vec2::new(0.0, 70.0),
+                    Align2::CENTER_CENTER,
+                    if local.is_audio { "本地音频" } else { "纯音频模式" },
+                    FontId::proportional(15.5),
+                    Color32::WHITE,
+                );
+                let short_name = if local.name.chars().count() > 36 {
+                    format!("{}…", local.name.chars().take(36).collect::<String>())
+                } else {
+                    local.name.clone()
+                };
                 painter.text(
                     c + Vec2::new(0.0, 96.0),
                     Align2::CENTER_CENTER,
-                    format!("@{}", item.author),
+                    short_name,
                     FontId::proportional(13.0),
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 150),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 175),
                 );
+            } else {
+                painter.text(
+                    c + Vec2::new(0.0, 70.0),
+                    Align2::CENTER_CENTER,
+                    "听抖音中",
+                    FontId::proportional(16.0),
+                    Color32::WHITE,
+                );
+                if let Some(item) = self.current() {
+                    painter.text(
+                        c + Vec2::new(0.0, 96.0),
+                        Align2::CENTER_CENTER,
+                        format!("@{}", item.author),
+                        FontId::proportional(13.0),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 150),
+                    );
+                }
             }
         } else if let Some((_, ref alb)) = current_album {
             let total = alb.photos.len();
@@ -9880,12 +11300,12 @@ impl PlayerApp {
                         Color32::WHITE,
                     );
                 } else {
-                    let show_url = if self.images.is_failed(&photo.url, 1280) {
-                        photo.fallback_url.as_str()
-                    } else {
-                        photo.url.as_str()
-                    };
-                    if let Some(tex) = self.images.get(show_url, 1280) {
+                    let show_url = self.album_photo_display_url(photo).to_owned();
+                    if let Some(tex) = self.images.get_priority_with_blur(
+                        &show_url,
+                        1280,
+                        image_cache::FetchPriority::Immediate,
+                    ) {
                         image_cache::paint_contain_image(
                             &painter,
                             in_rect,
@@ -9894,7 +11314,7 @@ impl PlayerApp {
                             Color32::WHITE,
                         );
                     } else {
-                        let msg = if self.images.is_failed(show_url, 1280) {
+                        let msg = if self.images.is_failed(&show_url, 1280) {
                             "图集图片加载失败".to_owned()
                         } else {
                             format!("正在载入图集第 {} / {} 张…", cur_idx + 1, total)
@@ -9908,12 +11328,8 @@ impl PlayerApp {
                         );
                     }
                 }
-                // Preload the next photo (and its blurred backdrop) in the album for instant transitions
-                if total > 1 {
-                    let next_p = &alb.photos[(cur_idx + 1) % total];
-                    let _ = self.images.get(&next_p.url, 1280);
-                    let _ = self.images.get_blurred(&next_p.url);
-                }
+                // Preload nearby photos (+1, +2, -1) with derived blurred backdrops in FIFO order.
+                self.prefetch_album_window(alb, cur_idx, false);
             }
         } else if let Some(tex_id) = video_tex_id {
             let placed = fit_contain(in_rect, self.aspect);
@@ -9924,7 +11340,9 @@ impl PlayerApp {
                 Color32::WHITE,
             );
         } else {
-            let loading_msg = if self.mode == ViewMode::Following && self.following_list.items.is_empty() {
+            let loading_msg = if let Some(ref local) = local_item {
+                format!("正在载入 {} …", local.file_name)
+            } else if self.mode == ViewMode::Following && self.following_list.items.is_empty() {
                 if let Some(err) = &self.following_list.error {
                     format!("关注页加载失败：{err}")
                 } else if self.following_list.loading {
@@ -9963,7 +11381,7 @@ impl PlayerApp {
         }
 
         // 3) Scrolling danmaku overlay (rendered above video, below popovers/controls)
-        if !self.listen_mode && !is_album {
+        if !self.listen_mode && !is_album && self.mode != ViewMode::LocalPlayer {
             self.sync_danmaku_fetches(status);
             if slide_state.is_none() {
                 self.danmaku_overlay.paint(
@@ -10035,7 +11453,11 @@ impl PlayerApp {
         } else {
             status.paused
         };
-        if is_paused && self.current().is_some() && slide_state.is_none() {
+        if is_paused
+            && self.has_active_media()
+            && self.local_player.load_error.is_none()
+            && slide_state.is_none()
+        {
             let c = stage.center();
             painter.circle_filled(c, 34.0, Color32::from_black_alpha(120));
             painter.circle_stroke(
@@ -10053,6 +11475,9 @@ impl PlayerApp {
 
         // Caption & Right Rail (hidden in clean mode & page_fullscreen)
         let mut overlay_clicked = false;
+        if is_local_empty && self.draw_local_empty_stage(ui, &painter, stage) {
+            overlay_clicked = true;
+        }
         let mut open_author_req: Option<(String, String, String)> = None;
         let mut open_author_drawer_req: Option<(String, String, String)> = None;
         let mut open_mix_req: Option<douyin::MixInfo> = None;
@@ -10198,10 +11623,19 @@ impl PlayerApp {
             }
         }
         if show_overlays {
-            if let Some(item) = self.current().cloned() {
-                let caption_shift = slide_state
-                    .map(|(dir, eased)| dir * 18.0 * (1.0 - eased))
-                    .unwrap_or(0.0);
+            let caption_shift = slide_state
+                .map(|(dir, eased)| dir * 18.0 * (1.0 - eased))
+                .unwrap_or(0.0);
+            if let Some(ref local) = local_item {
+                self.draw_local_caption(
+                    &painter,
+                    stage.translate(Vec2::new(0.0, caption_shift)),
+                    local,
+                );
+                if self.draw_local_right_rail(ui, &painter, stage, local) {
+                    overlay_clicked = true;
+                }
+            } else if let Some(item) = self.current().cloned() {
                 let (cap_author, cap_mix) = self.draw_caption(
                     ui,
                     &painter,
@@ -10261,7 +11695,7 @@ impl PlayerApp {
         } else if video_resp.clicked() && !overlay_clicked {
             if self.any_control_popover_open() {
                 self.close_control_popovers();
-            } else {
+            } else if self.has_active_media() {
                 self.toggle_playback();
             }
         }
@@ -10291,23 +11725,25 @@ impl PlayerApp {
             }
         }
 
-        if let Some(err) = &self.last_error {
-            let banner = Rect::from_min_size(
-                Pos2::new(stage.left() + 16.0, stage.top() + 14.0),
-                Vec2::new((stage.width() - 32.0).min(460.0), 28.0),
-            );
-            painter.rect_filled(
-                banner,
-                CornerRadius::same(8),
-                Color32::from_rgba_unmultiplied(180, 35, 55, 210),
-            );
-            painter.text(
-                Pos2::new(banner.left() + 10.0, banner.center().y),
-                Align2::LEFT_CENTER,
-                err,
-                FontId::proportional(12.0),
-                Color32::WHITE,
-            );
+        if self.mode != ViewMode::LocalPlayer {
+            if let Some(err) = &self.last_error {
+                let banner = Rect::from_min_size(
+                    Pos2::new(stage.left() + 16.0, stage.top() + 14.0),
+                    Vec2::new((stage.width() - 32.0).min(460.0), 28.0),
+                );
+                painter.rect_filled(
+                    banner,
+                    CornerRadius::same(8),
+                    Color32::from_rgba_unmultiplied(180, 35, 55, 210),
+                );
+                painter.text(
+                    Pos2::new(banner.left() + 10.0, banner.center().y),
+                    Align2::LEFT_CENTER,
+                    err,
+                    FontId::proportional(12.0),
+                    Color32::WHITE,
+                );
+            }
         }
 
         if let Some(toast) = &self.toast {
@@ -10349,6 +11785,290 @@ impl PlayerApp {
                 egui::StrokeKind::Inside,
             );
         }
+    }
+
+    /// Interactive empty state shown in LocalPlayer before any local file/folder is loaded.
+    fn draw_local_empty_stage(
+        &mut self,
+        ui: &mut egui::Ui,
+        painter: &egui::Painter,
+        stage: Rect,
+    ) -> bool {
+        let card_w = (stage.width() - 96.0).clamp(280.0, 440.0);
+        let card_h = 236.0;
+        let card = Rect::from_center_size(stage.center() - Vec2::new(0.0, 18.0), Vec2::new(card_w, card_h));
+        let card_resp = ui.interact(card, ui.make_persistent_id("local_empty_card_bg"), Sense::click());
+        painter.rect_filled(card, CornerRadius::same(16), Color32::from_rgb(0x14, 0x15, 0x1b));
+        painter.rect_stroke(
+            card,
+            CornerRadius::same(16),
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
+            egui::StrokeKind::Inside,
+        );
+
+        let icon_c = Pos2::new(card.center().x, card.top() + 46.0);
+        painter.circle_filled(icon_c, 26.0, Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 24));
+        ui_icons::draw_local_folder(painter, icon_c, 26.0, ui_icons::ACCENT);
+
+        painter.text(
+            Pos2::new(card.center().x, card.top() + 92.0),
+            Align2::CENTER_CENTER,
+            "本地视频刷片模式",
+            bold_font(16.0),
+            Color32::WHITE,
+        );
+        painter.text(
+            Pos2::new(card.center().x, card.top() + 118.0),
+            Align2::CENTER_CENTER,
+            "拖入任意视频文件或文件夹到窗口即可播放",
+            FontId::proportional(12.5),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 175),
+        );
+        painter.text(
+            Pos2::new(card.center().x, card.top() + 138.0),
+            Align2::CENTER_CENTER,
+            "单文件自动扫描同目录 · 滚轮 / ↑↓ 秒切",
+            FontId::proportional(11.5),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 120),
+        );
+
+        let btn_y = card.top() + 168.0;
+        let btn_h = 34.0;
+        let gap = 10.0;
+        let total_w = (card_w - 40.0).max(220.0);
+        let btn_w = ((total_w - gap * 2.0) / 3.0).max(68.0);
+        let start_x = card.center().x - (btn_w * 3.0 + gap * 2.0) * 0.5;
+        let mut clicked_any = false;
+
+        let buttons = [
+            ("local_empty_files", "选择文件", true, 0u8),
+            ("local_empty_folder", "选择文件夹", false, 1u8),
+            ("local_empty_downloads", "下载目录", false, 2u8),
+        ];
+        for (i, (id_s, label, primary, act)) in buttons.into_iter().enumerate() {
+            let r = Rect::from_min_size(
+                Pos2::new(start_x + (btn_w + gap) * i as f32, btn_y),
+                Vec2::new(btn_w, btn_h),
+            );
+            let resp = ui.interact(r, ui.make_persistent_id(id_s), Sense::click());
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let fill = if primary {
+                if resp.hovered() {
+                    Color32::from_rgb(0xff, 0x45, 0x69)
+                } else {
+                    ui_icons::ACCENT
+                }
+            } else if resp.hovered() {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 32)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 16)
+            };
+            painter.rect_filled(r, CornerRadius::same(10), fill);
+            painter.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(12.2),
+                Color32::WHITE,
+            );
+            if resp.clicked() {
+                clicked_any = true;
+                match act {
+                    0 => self.spawn_pick_local_files(),
+                    1 => self.spawn_pick_local_folder(),
+                    _ => self.open_downloads_folder(),
+                }
+            }
+        }
+        clicked_any || card_resp.clicked()
+    }
+
+    fn draw_local_caption(
+        &self,
+        painter: &egui::Painter,
+        stage: Rect,
+        item: &local_media::LocalMediaItem,
+    ) {
+        let left = stage.left() + 20.0;
+        let max_w = (stage.width() - 120.0).max(160.0);
+        let controls_top = stage.bottom() - 62.0;
+
+        let mut meta_parts = vec![
+            item.dir_name.clone(),
+            format!("{} / {}", self.local_player.index + 1, self.local_player.items.len()),
+        ];
+        if !item.ext_upper.is_empty() {
+            meta_parts.push(item.ext_upper.clone());
+        }
+        meta_parts.push(local_media::format_file_size(item.size_bytes));
+        let diag = self.player.diagnostics();
+        if let (Some(w), Some(h)) = (diag.sample.width, diag.sample.height) {
+            if w > 0 && h > 0 {
+                meta_parts.push(format!("{w}×{h}"));
+            }
+        }
+        let meta_line = meta_parts.join("  ·  ");
+
+        let mut name_job = egui::text::LayoutJob::single_section(
+            item.name.clone(),
+            egui::TextFormat::simple(bold_font(15.5), Color32::WHITE),
+        );
+        name_job.wrap = egui::text::TextWrapping {
+            max_width: max_w,
+            max_rows: 2,
+            break_anywhere: true,
+            overflow_character: Some('…'),
+        };
+        let name_galley = painter.layout_job(name_job);
+        let meta_y = controls_top - 24.0;
+        let name_top = meta_y - 6.0 - name_galley.size().y;
+
+        painter.galley_with_override_text_color(
+            Pos2::new(left, name_top + 1.2),
+            Arc::clone(&name_galley),
+            Color32::from_black_alpha(155),
+        );
+        painter.galley(Pos2::new(left, name_top), name_galley, Color32::WHITE);
+
+        shadow_text(
+            painter,
+            Pos2::new(left, meta_y),
+            &meta_line,
+            FontId::proportional(12.2),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 185),
+        );
+    }
+
+    fn draw_local_right_rail(
+        &mut self,
+        ui: &mut egui::Ui,
+        painter: &egui::Painter,
+        stage: Rect,
+        item: &local_media::LocalMediaItem,
+    ) -> bool {
+        let compact = stage.height() < 560.0;
+        let icon_sz: f32 = if compact { 22.0 } else { 24.0 };
+        let step_y: f32 = if compact { 52.0 } else { 60.0 };
+        let cx = stage.right() - 42.0;
+        let bottom_center_y = stage.bottom() - 92.0;
+        let mut any_clicked = false;
+        let default_txt_col = Color32::from_rgba_unmultiplied(255, 255, 255, 238);
+
+        let mut rail_slot = |idx_from_bottom: usize,
+                             id_str: &str,
+                             label: &str,
+                             label_col: Color32,
+                             tip: &str,
+                             draw_fn: &dyn Fn(&egui::Painter, Pos2)|
+         -> bool {
+            let cy = bottom_center_y - (idx_from_bottom as f32) * step_y;
+            let hit = Rect::from_center_size(Pos2::new(cx, cy + 5.0), Vec2::new(56.0, step_y - 4.0));
+            let resp = ui
+                .interact(hit, ui.make_persistent_id(id_str), Sense::click())
+                .on_hover_text(tip);
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                painter.circle_filled(
+                    Pos2::new(cx, cy),
+                    icon_sz * 0.72,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 34),
+                );
+            }
+            draw_fn(painter, Pos2::new(cx, cy));
+            if !label.is_empty() {
+                shadow_text_centered(
+                    painter,
+                    Pos2::new(cx, cy + icon_sz * 0.54 + 4.0),
+                    label,
+                    FontId::proportional(if compact { 11.0 } else { 11.8 }),
+                    label_col,
+                );
+            }
+            if resp.clicked() {
+                any_clicked = true;
+                true
+            } else {
+                false
+            }
+        };
+
+        // 0 (bottom): Audio-only / listen mode
+        let ic_headphones = self.icons.headphones.clone();
+        let listen_col = if self.listen_mode { ui_icons::ACCENT } else { Color32::WHITE };
+        if rail_slot(
+            0,
+            "local_rail_listen",
+            if self.listen_mode { "恢复画面" } else { "仅音频" },
+            if self.listen_mode { ui_icons::ACCENT } else { default_txt_col },
+            "切换纯音频模式",
+            &|p, c| ui_icons::paint_icon(p, &ic_headphones, c, icon_sz, listen_col, true),
+        ) {
+            self.listen_mode = !self.listen_mode;
+            self.show_toast(if self.listen_mode {
+                "已切换为纯音频播放"
+            } else {
+                "已恢复视频画面"
+            });
+        }
+
+        // 1: Reveal current file in Explorer
+        if rail_slot(
+            1,
+            "local_rail_reveal",
+            "定位",
+            default_txt_col,
+            "在资源管理器中定位当前文件",
+            &|p, c| ui_icons::draw_locate(p, c, icon_sz * 0.92, Color32::WHITE),
+        ) {
+            download::open_in_explorer(Some(&item.path));
+        }
+
+        // 2: Open local files
+        if rail_slot(
+            2,
+            "local_rail_open",
+            "打开",
+            default_txt_col,
+            "选择新的本地视频文件 (Ctrl+O)",
+            &|p, c| ui_icons::draw_folder_outline(p, c, icon_sz * 0.96, Color32::WHITE),
+        ) {
+            self.spawn_pick_local_files();
+        }
+
+        // 3: Cycle sort order
+        let sort_label = self.local_player.sort_mode.label();
+        if rail_slot(
+            3,
+            "local_rail_sort",
+            sort_label,
+            default_txt_col,
+            "切换排序方式（名称 / 最新 / 大小）",
+            &|p, c| ui_icons::draw_sort_arrows(p, c, icon_sz * 0.92, Color32::WHITE),
+        ) {
+            self.cycle_local_sort();
+        }
+
+        // 4 (top): Toggle playlist drawer
+        let list_open = self.comments.open;
+        let list_col = if list_open { ui_icons::ACCENT } else { Color32::WHITE };
+        let count_label = format!("{}/{}", self.local_player.index + 1, self.local_player.items.len());
+        if rail_slot(
+            4,
+            "local_rail_playlist",
+            &count_label,
+            if list_open { ui_icons::ACCENT } else { default_txt_col },
+            "展开 / 收起本地播放列表",
+            &|p, c| ui_icons::draw_playlist(p, c, icon_sz * 0.94, list_col),
+        ) {
+            self.comments.open = !self.comments.open;
+            if self.comments.open {
+                self.local_player.scroll_to_current = true;
+            }
+        }
+
+        any_clicked
     }
 
     /// Returns `(author_clicked, clicked_mix)`.
@@ -10875,7 +12595,302 @@ impl PlayerApp {
         (any_clicked, author_clicked)
     }
 
+    fn draw_local_playlist_panel(&mut self, ui: &mut egui::Ui, panel_rect: Rect) {
+        let radius = CornerRadius::same(12);
+        let painter = ui.painter().clone();
+        painter.rect_filled(panel_rect, radius, ui_icons::PANEL_BG);
+        painter.rect_stroke(
+            panel_rect,
+            radius,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
+            egui::StrokeKind::Inside,
+        );
+
+        let clipped = painter.with_clip_rect(panel_rect);
+        let header_h = 46.0;
+        let header_rect = Rect::from_min_max(
+            panel_rect.min,
+            Pos2::new(panel_rect.right(), panel_rect.top() + header_h),
+        );
+
+        // Title + count
+        let title_g = clipped.layout_no_wrap(
+            "本地列表".to_owned(),
+            bold_font(15.0),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 242),
+        );
+        let tx = header_rect.left() + 16.0;
+        let tw = title_g.size().x;
+        clipped.galley(
+            Pos2::new(tx, header_rect.center().y - title_g.size().y * 0.5),
+            title_g,
+            Color32::WHITE,
+        );
+        let count_txt = format!("{}", self.local_player.items.len());
+        clipped.text(
+            Pos2::new(tx + tw + 6.0, header_rect.center().y + 0.5),
+            Align2::LEFT_CENTER,
+            count_txt,
+            FontId::proportional(12.5),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 130),
+        );
+
+        // Close button
+        let close_r = Rect::from_center_size(
+            Pos2::new(header_rect.right() - 22.0, header_rect.center().y),
+            Vec2::splat(28.0),
+        );
+        let close_resp = ui
+            .interact(close_r, ui.make_persistent_id("local_list_close"), Sense::click())
+            .on_hover_text("关闭侧栏 (Esc)");
+        if close_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            clipped.rect_filled(
+                close_r,
+                CornerRadius::same(8),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+            );
+        }
+        ui_icons::draw_close(
+            &clipped,
+            close_r.center(),
+            13.0,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 185),
+        );
+        if close_resp.clicked() {
+            self.comments.open = false;
+        }
+
+        // Sort cycle chip to the left of close button
+        let sort_r = Rect::from_min_size(
+            Pos2::new(close_r.left() - 68.0, header_rect.center().y - 12.0),
+            Vec2::new(60.0, 24.0),
+        );
+        let sort_resp = ui
+            .interact(sort_r, ui.make_persistent_id("local_list_sort_chip"), Sense::click())
+            .on_hover_text("切换排序方式（名称 / 最新 / 大小）");
+        if sort_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        clipped.rect_filled(
+            sort_r,
+            CornerRadius::same(12),
+            if sort_resp.hovered() {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 14)
+            },
+        );
+        clipped.text(
+            sort_r.center(),
+            Align2::CENTER_CENTER,
+            self.local_player.sort_mode.chip_label(),
+            FontId::proportional(11.2),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 225),
+        );
+        if sort_resp.clicked() {
+            self.cycle_local_sort();
+        }
+
+        clipped.line_segment(
+            [
+                Pos2::new(panel_rect.left(), header_rect.bottom()),
+                Pos2::new(panel_rect.right(), header_rect.bottom()),
+            ],
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 16)),
+        );
+
+        // Quick action bar (选文件 / 选文件夹 / 下载目录)
+        let toolbar_h = 38.0;
+        let toolbar_rect = Rect::from_min_max(
+            Pos2::new(panel_rect.left() + 12.0, header_rect.bottom() + 4.0),
+            Pos2::new(panel_rect.right() - 12.0, header_rect.bottom() + toolbar_h),
+        );
+        let mut bx = toolbar_rect.left();
+        let quick_actions = [
+            ("local_drawer_files", "选文件", 56.0_f32, 0u8),
+            ("local_drawer_folder", "选文件夹", 66.0_f32, 1u8),
+            ("local_drawer_dl", "下载目录", 66.0_f32, 2u8),
+        ];
+        for (id_s, lbl, bw, act) in quick_actions {
+            if bx + bw > toolbar_rect.right() {
+                break;
+            }
+            let r = Rect::from_min_size(
+                Pos2::new(bx, toolbar_rect.center().y - 12.0),
+                Vec2::new(bw, 24.0),
+            );
+            let resp = ui.interact(r, ui.make_persistent_id(id_s), Sense::click());
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            clipped.rect_filled(
+                r,
+                CornerRadius::same(12),
+                if resp.hovered() {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 14)
+                },
+            );
+            clipped.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                lbl,
+                FontId::proportional(11.2),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 224),
+            );
+            if resp.clicked() {
+                match act {
+                    0 => self.spawn_pick_local_files(),
+                    1 => self.spawn_pick_local_folder(),
+                    _ => self.open_downloads_folder(),
+                }
+            }
+            bx += bw + 6.0;
+        }
+
+        let body_rect = Rect::from_min_max(
+            Pos2::new(panel_rect.left() + 6.0, toolbar_rect.bottom() + 4.0),
+            Pos2::new(panel_rect.right() - 6.0, panel_rect.bottom() - 8.0),
+        );
+        if body_rect.width() < 120.0 || body_rect.height() < 40.0 {
+            return;
+        }
+
+        let mut pick_idx: Option<usize> = None;
+        let active_idx = self.local_player.index;
+        let scroll_to_cur = std::mem::take(&mut self.local_player.scroll_to_current);
+        let row_w = (body_rect.width() - 12.0).max(100.0);
+
+        let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body_rect));
+        egui::ScrollArea::vertical()
+            .id_salt("local_playlist_scroll")
+            .auto_shrink([false, false])
+            .show(&mut body_ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                if self.local_player.items.is_empty() {
+                    ui.add_space(24.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            egui::RichText::new("暂无本地文件\n拖入视频或点击上方按钮打开")
+                                .font(FontId::proportional(12.5))
+                                .color(Color32::from_rgba_unmultiplied(255, 255, 255, 130)),
+                        );
+                    });
+                    return;
+                }
+                for (idx, item) in self.local_player.items.iter().enumerate() {
+                    let is_active = idx == active_idx;
+                    let (row_rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(row_w, 50.0), Sense::click());
+                    if is_active && scroll_to_cur {
+                        ui.scroll_to_rect(row_rect, Some(egui::Align::Center));
+                    }
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    let bg = if is_active {
+                        Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 32)
+                    } else if resp.hovered() {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 16)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 6)
+                    };
+                    let p = ui.painter();
+                    p.rect_filled(row_rect, CornerRadius::same(9), bg);
+                    if is_active {
+                        p.rect_filled(
+                            Rect::from_min_size(
+                                Pos2::new(row_rect.left() + 3.0, row_rect.top() + 10.0),
+                                Vec2::new(3.0, row_rect.height() - 20.0),
+                            ),
+                            CornerRadius::same(2),
+                            ui_icons::ACCENT,
+                        );
+                    }
+
+                    // Index number
+                    p.text(
+                        Pos2::new(row_rect.left() + 22.0, row_rect.center().y),
+                        Align2::CENTER_CENTER,
+                        format!("{}", idx + 1),
+                        FontId::proportional(11.5),
+                        if is_active {
+                            ui_icons::ACCENT
+                        } else {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 115)
+                        },
+                    );
+
+                    // Filename (1 line truncated)
+                    let text_left = row_rect.left() + 38.0;
+                    let text_max_w = (row_rect.right() - text_left - 10.0).max(40.0);
+                    let mut name_job = egui::text::LayoutJob::single_section(
+                        item.name.clone(),
+                        egui::TextFormat::simple(
+                            if is_active {
+                                bold_font(12.8)
+                            } else {
+                                FontId::proportional(12.6)
+                            },
+                            if is_active {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 224)
+                            },
+                        ),
+                    );
+                    name_job.wrap = egui::text::TextWrapping {
+                        max_width: text_max_w,
+                        max_rows: 1,
+                        break_anywhere: true,
+                        overflow_character: Some('…'),
+                    };
+                    let ng = p.layout_job(name_job);
+                    p.galley(Pos2::new(text_left, row_rect.top() + 8.0), ng, Color32::WHITE);
+
+                    // Sub-line: ext + size
+                    let sub = format!(
+                        "{}  ·  {}",
+                        if item.ext_upper.is_empty() {
+                            "MEDIA"
+                        } else {
+                            item.ext_upper.as_str()
+                        },
+                        local_media::format_file_size(item.size_bytes)
+                    );
+                    p.text(
+                        Pos2::new(text_left, row_rect.bottom() - 12.0),
+                        Align2::LEFT_CENTER,
+                        sub,
+                        FontId::proportional(10.8),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 128),
+                    );
+
+                    if resp.clicked() {
+                        pick_idx = Some(idx);
+                    }
+                }
+            });
+
+        if let Some(idx) = pick_idx {
+            let dir = if idx > active_idx {
+                1.0
+            } else if idx < active_idx {
+                -1.0
+            } else {
+                0.0
+            };
+            self.play_local_index(idx, dir);
+        }
+    }
+
     fn draw_comments_panel(&mut self, ui: &mut egui::Ui, panel_rect: Rect) {
+        if self.mode == ViewMode::LocalPlayer {
+            self.draw_local_playlist_panel(ui, panel_rect);
+            return;
+        }
         let radius = CornerRadius::same(12);
         let painter = ui.painter().clone();
         painter.rect_filled(panel_rect, radius, ui_icons::PANEL_BG);
@@ -11374,8 +13389,14 @@ impl PlayerApp {
                                             } else {
                                                 primary_url
                                             };
-                                        let peek_size =
-                                            self.images.peek_resolution(display_url, max_dim);
+                                        let peek_size = self
+                                            .images
+                                            .peek_resolution(display_url, max_dim)
+                                            .or_else(|| {
+                                                pic.fallback_url().and_then(|fb| {
+                                                    self.images.peek_resolution(fb, max_dim)
+                                                })
+                                            });
                                         let box_size = if pic.is_sticker {
                                             if let Some(ts) = peek_size {
                                                 let max_side = 104.0;
@@ -11411,21 +13432,50 @@ impl PlayerApp {
                                         let is_visible = ui.is_rect_visible(pr);
                                         let near_visible =
                                             ui.clip_rect().expand(260.0).intersects(pr);
-                                        let tex = if is_visible {
-                                            self.images.get_with_animate(display_url, max_dim, true)
-                                        } else if near_visible {
-                                            self.images.get_with_animate(
+                                        if !is_visible {
+                                            if near_visible {
+                                                self.images.get_with_animate(
+                                                    display_url,
+                                                    max_dim,
+                                                    false,
+                                                );
+                                            }
+                                            continue;
+                                        }
+
+                                        // Visible comment images/GIFs use FIFO Prefetch priority so
+                                        // off-screen LIFO thumbnails/avatars do not starve them.
+                                        let fallback_placeholder = pic
+                                            .fallback_url()
+                                            .filter(|&fb| fb != display_url);
+                                        let has_primary = self
+                                            .images
+                                            .get_with_priority(
                                                 display_url,
                                                 max_dim,
+                                                true,
+                                                image_cache::FetchPriority::Prefetch,
+                                            )
+                                            .is_some();
+                                        let tex = if has_primary {
+                                            self.images.get_with_priority(
+                                                display_url,
+                                                max_dim,
+                                                true,
+                                                image_cache::FetchPriority::Prefetch,
+                                            )
+                                        } else if let Some(fb) = fallback_placeholder {
+                                            // While a large animated sticker/GIF is still downloading,
+                                            // show its tiny static thumbnail at low Normal priority.
+                                            self.images.get_with_priority(
+                                                fb,
+                                                max_dim,
                                                 false,
-                                            );
-                                            None
+                                                image_cache::FetchPriority::Normal,
+                                            )
                                         } else {
                                             None
                                         };
-                                        if !is_visible {
-                                            continue;
-                                        }
 
                                         let rad = CornerRadius::same(8);
                                         if presp.hovered() {
@@ -12113,22 +14163,24 @@ impl PlayerApp {
                                     "图文".to_owned()
                                 }
                             });
-                            let post_tip = {
-                                let clean = post.desc.replace(['\r', '\n'], " ");
-                                let trimmed = clean.trim();
-                                if trimmed.is_empty() {
-                                    if is_playing {
-                                        "正在播放".to_owned()
-                                    } else {
-                                        "点击播放".to_owned()
-                                    }
+                            let post_title = post
+                                .desc
+                                .replace(['\r', '\n'], " ")
+                                .split_whitespace()
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            let post_tip = if post_title.is_empty() {
+                                if is_playing {
+                                    "正在播放".to_owned()
                                 } else {
-                                    let short: String = trimmed.chars().take(72).collect();
-                                    if trimmed.chars().count() > 72 {
-                                        format!("{short}…")
-                                    } else {
-                                        short
-                                    }
+                                    "点击播放".to_owned()
+                                }
+                            } else {
+                                let short: String = post_title.chars().take(72).collect();
+                                if post_title.chars().count() > 72 {
+                                    format!("{short}…")
+                                } else {
+                                    short
                                 }
                             };
 
@@ -12166,21 +14218,78 @@ impl PlayerApp {
                                 );
                             }
 
-                            // Bottom dark scrim for like count and album badge
-                            ui_icons::vertical_gradient(
-                                p,
-                                Rect::from_min_max(
-                                    Pos2::new(card_rect.left(), card_rect.bottom() - 36.0),
-                                    card_rect.max,
-                                ),
-                                Color32::TRANSPARENT,
-                                Color32::from_black_alpha(185),
-                            );
+                            // Layout compact 2-line title overlay above the heart/like row
+                            let title_x = card_rect.left() + 5.0;
+                            let title_max_w = (card_w - 10.0).max(20.0);
+                            let title_bottom = card_rect.bottom() - 20.5;
+                            let title_galley = if !post_title.is_empty() && card_w >= 56.0 {
+                                let mut title_job = egui::text::LayoutJob::single_section(
+                                    post_title,
+                                    egui::TextFormat::simple(
+                                        FontId::proportional(10.0),
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 238),
+                                    ),
+                                );
+                                title_job.wrap = egui::text::TextWrapping {
+                                    max_width: title_max_w,
+                                    max_rows: 2,
+                                    break_anywhere: true,
+                                    overflow_character: Some('…'),
+                                };
+                                Some(p.layout_job(title_job))
+                            } else {
+                                None
+                            };
+                            let title_top = title_galley
+                                .as_ref()
+                                .map(|g| (title_bottom - g.size().y).max(card_rect.top() + 24.0));
+
+                            // Bottom dark scrim for title, like count, and album badge
+                            if let Some(t_top) = title_top {
+                                let scrim_mid =
+                                    (t_top + 2.0).max(card_rect.top()).min(card_rect.bottom());
+                                let scrim_top = (t_top - 18.0)
+                                    .max(card_rect.top() + card_h * 0.28)
+                                    .min(scrim_mid);
+                                ui_icons::vertical_gradient(
+                                    p,
+                                    Rect::from_min_max(
+                                        Pos2::new(card_rect.left(), scrim_top),
+                                        Pos2::new(card_rect.right(), scrim_mid),
+                                    ),
+                                    Color32::TRANSPARENT,
+                                    Color32::from_black_alpha(140),
+                                );
+                                ui_icons::vertical_gradient(
+                                    p,
+                                    Rect::from_min_max(
+                                        Pos2::new(card_rect.left(), scrim_mid),
+                                        card_rect.max,
+                                    ),
+                                    Color32::from_black_alpha(140),
+                                    Color32::from_black_alpha(212),
+                                );
+                            } else {
+                                ui_icons::vertical_gradient(
+                                    p,
+                                    Rect::from_min_max(
+                                        Pos2::new(card_rect.left(), card_rect.bottom() - 36.0),
+                                        card_rect.max,
+                                    ),
+                                    Color32::TRANSPARENT,
+                                    Color32::from_black_alpha(185),
+                                );
+                            }
 
                             // Playing state scrim + centered "播放中" indicator
                             if is_playing {
                                 p.rect_filled(card_rect, card_rad, Color32::from_black_alpha(128));
-                                let center = card_rect.center();
+                                let center_y = if let Some(t_top) = title_top {
+                                    card_rect.top() + ((t_top - card_rect.top()) * 0.52).max(24.0)
+                                } else {
+                                    card_rect.center().y
+                                };
+                                let center = Pos2::new(card_rect.center().x, center_y);
                                 // Subtle 3-bar accent equalizer above text
                                 let eq_base_y = center.y - 8.0;
                                 for (dx, h) in [(-6.0, 6.0), (0.0, 11.0), (6.0, 8.0)] {
@@ -12225,6 +14334,27 @@ impl PlayerApp {
                                     "置顶",
                                     bold_font(10.0),
                                     Color32::from_rgb(0x16, 0x16, 0x16),
+                                );
+                            }
+
+                            // Compact 2-line title overlay above the heart/like row
+                            if let (Some(galley), Some(t_top)) = (title_galley, title_top) {
+                                let text_clip = Rect::from_min_max(
+                                    card_rect.min,
+                                    Pos2::new(card_rect.right(), title_bottom + 1.0),
+                                )
+                                .intersect(p.clip_rect());
+                                let tp = p.with_clip_rect(text_clip);
+                                let title_pos = Pos2::new(title_x, t_top);
+                                tp.galley_with_override_text_color(
+                                    title_pos + Vec2::new(0.0, 1.0),
+                                    Arc::clone(&galley),
+                                    Color32::from_black_alpha(165),
+                                );
+                                tp.galley(
+                                    title_pos,
+                                    galley,
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 238),
                                 );
                             }
 
@@ -12908,9 +15038,7 @@ impl PlayerApp {
                 if let Some(p) = prog_resp.interact_pointer_pos() {
                     let frac = frac_from_x(p.x);
                     let picked = ((frac * total as f32).floor() as usize).min(total - 1);
-                    self.album_play.index = picked;
-                    self.album_play.last_advance = Instant::now();
-                    self.sync_album_live_clip();
+                    self.select_album_photo(picked);
                 }
             }
 
@@ -13204,11 +15332,17 @@ impl PlayerApp {
             let (vol_r, vol_resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
             vol_anchor = Some(vol_r);
             if vol_resp.hovered() || self.volume_open {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                if vol_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
                 ui.painter().rect_filled(
                     vol_r,
                     CornerRadius::same(8),
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+                    if self.volume_open {
+                        Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 42)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+                    },
                 );
             }
             ui_icons::draw_volume(
@@ -13216,14 +15350,13 @@ impl PlayerApp {
                 vol_r.center(),
                 17.0,
                 self.muted || self.volume <= 0.1,
-                Color32::WHITE,
+                if self.volume_open {
+                    ui_icons::ACCENT
+                } else {
+                    Color32::WHITE
+                },
             );
-            let vol_hint = if self.settings.loudness_norm {
-                "音量（右键静音 · 音量均衡已开）"
-            } else {
-                "音量（右键静音）"
-            };
-            let vol_resp = vol_resp.on_hover_text(vol_hint);
+            let vol_resp = vol_resp.on_hover_text("音量（右键静音）");
             if vol_resp.clicked() {
                 let next = !self.volume_open;
                 self.close_control_popovers();
@@ -13233,50 +15366,95 @@ impl PlayerApp {
                 self.toggle_muted(false);
             }
 
-            // Quality selector (智能 / 4K / 2K / 1080P / 720P / 540P)
-            let q_label = self
-                .current()
-                .map(|it| it.resolve_url(&self.quality_pref).1.to_owned())
-                .unwrap_or_else(|| self.quality_pref.clone());
-            let q_active = self.quality_pref != "智能";
-            let q_w = if q_label.len() >= 5 { 56.0 } else { 46.0 };
-            let (q_r, q_resp) = ui.allocate_exact_size(Vec2::new(q_w, 28.0), Sense::click());
-            quality_anchor = Some(q_r);
-            if q_resp.hovered() || self.quality_open {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                ui.painter().rect_filled(
-                    q_r,
-                    CornerRadius::same(8),
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+            // Quality selector (Douyin) or local format/resolution pill (LocalPlayer)
+            if self.mode == ViewMode::LocalPlayer {
+                let diag = self.player.diagnostics();
+                let res_label = match diag.sample.height {
+                    Some(h) if h >= 2000 => "4K".to_owned(),
+                    Some(h) if h >= 1300 => "2K".to_owned(),
+                    Some(h) if h >= 1000 => "1080P".to_owned(),
+                    Some(h) if h >= 680 => "720P".to_owned(),
+                    Some(h) if h > 0 => format!("{h}P"),
+                    _ => self
+                        .current_local()
+                        .map(|it| it.ext_upper.clone())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "本地".to_owned()),
+                };
+                let q_w = if res_label.len() >= 5 { 56.0 } else { 46.0 };
+                let (q_r, q_resp) = ui.allocate_exact_size(Vec2::new(q_w, 28.0), Sense::click());
+                if q_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    ui.painter().rect_filled(
+                        q_r,
+                        CornerRadius::same(8),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+                    );
+                }
+                ui.painter().text(
+                    q_r.center(),
+                    Align2::CENTER_CENTER,
+                    &res_label,
+                    FontId::proportional(12.5),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 215),
                 );
-            }
-            ui.painter().text(
-                q_r.center(),
-                Align2::CENTER_CENTER,
-                &q_label,
-                FontId::proportional(12.5),
-                if q_active {
-                    ui_icons::ACCENT
+                let q_resp = if q_resp.hovered() {
+                    q_resp.on_hover_text(format!(
+                        "本地播放 · {}\n点击或按 F8 打开播放诊断",
+                        self.player.decode_label()
+                    ))
                 } else {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 215)
-                },
-            );
-            let q_resp = if q_resp.hovered() {
-                q_resp.on_hover_text(format!(
-                    "切换清晰度 · {}\n右键或 F8 打开播放诊断",
-                    self.player.decode_label()
-                ))
+                    q_resp
+                };
+                if q_resp.clicked() || q_resp.secondary_clicked() {
+                    self.close_control_popovers();
+                    self.diagnostics_open = !self.diagnostics_open;
+                }
             } else {
-                q_resp
-            };
-            if q_resp.secondary_clicked() {
-                self.close_control_popovers();
-                self.diagnostics_open = true;
-            }
-            if q_resp.clicked() {
-                let next = !self.quality_open;
-                self.close_control_popovers();
-                self.quality_open = next;
+                let q_label = self
+                    .current()
+                    .map(|it| it.resolve_url(&self.quality_pref).1.to_owned())
+                    .unwrap_or_else(|| self.quality_pref.clone());
+                let q_active = self.quality_pref != "智能";
+                let q_w = if q_label.len() >= 5 { 56.0 } else { 46.0 };
+                let (q_r, q_resp) = ui.allocate_exact_size(Vec2::new(q_w, 28.0), Sense::click());
+                quality_anchor = Some(q_r);
+                if q_resp.hovered() || self.quality_open {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    ui.painter().rect_filled(
+                        q_r,
+                        CornerRadius::same(8),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+                    );
+                }
+                ui.painter().text(
+                    q_r.center(),
+                    Align2::CENTER_CENTER,
+                    &q_label,
+                    FontId::proportional(12.5),
+                    if q_active {
+                        ui_icons::ACCENT
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 215)
+                    },
+                );
+                let q_resp = if q_resp.hovered() {
+                    q_resp.on_hover_text(format!(
+                        "切换清晰度 · {}\n右键或 F8 打开播放诊断",
+                        self.player.decode_label()
+                    ))
+                } else {
+                    q_resp
+                };
+                if q_resp.secondary_clicked() {
+                    self.close_control_popovers();
+                    self.diagnostics_open = true;
+                }
+                if q_resp.clicked() {
+                    let next = !self.quality_open;
+                    self.close_control_popovers();
+                    self.quality_open = next;
+                }
             }
 
             // Speed
@@ -13313,41 +15491,43 @@ impl PlayerApp {
                 self.speed_open = next;
             }
 
-            // Danmaku settings trigger (sliders icon) + toggle chip
-            let (dm_cfg_r, dm_cfg_resp) = ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::click());
-            danmaku_anchor = Some(dm_cfg_r);
-            if dm_cfg_resp.hovered() || self.danmaku_open {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                ui.painter().rect_filled(
-                    dm_cfg_r,
-                    CornerRadius::same(8),
+            // Danmaku settings trigger (sliders icon) + toggle chip (Douyin modes only)
+            if self.mode != ViewMode::LocalPlayer {
+                let (dm_cfg_r, dm_cfg_resp) = ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::click());
+                danmaku_anchor = Some(dm_cfg_r);
+                if dm_cfg_resp.hovered() || self.danmaku_open {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    ui.painter().rect_filled(
+                        dm_cfg_r,
+                        CornerRadius::same(8),
+                        if self.danmaku_open {
+                            Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 42)
+                        } else {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+                        },
+                    );
+                }
+                ui_icons::draw_sliders(
+                    ui.painter(),
+                    dm_cfg_r.center(),
+                    15.0,
                     if self.danmaku_open {
-                        Color32::from_rgba_unmultiplied(0xfe, 0x2c, 0x55, 42)
+                        ui_icons::ACCENT
                     } else {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 215)
                     },
                 );
-            }
-            ui_icons::draw_sliders(
-                ui.painter(),
-                dm_cfg_r.center(),
-                15.0,
-                if self.danmaku_open {
-                    ui_icons::ACCENT
-                } else {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 215)
-                },
-            );
-            if dm_cfg_resp.on_hover_text("弹幕设置").clicked() {
-                let next = !self.danmaku_open;
-                self.close_control_popovers();
-                self.danmaku_open = next;
-            }
+                if dm_cfg_resp.on_hover_text("弹幕设置").clicked() {
+                    let next = !self.danmaku_open;
+                    self.close_control_popovers();
+                    self.danmaku_open = next;
+                }
 
-            if stage.width() >= 520.0 {
-                let mut dm_on = self.settings.danmaku.enabled;
-                if ui_icons::toggle_chip(ui, "弹幕", &mut dm_on) {
-                    self.toggle_danmaku();
+                if stage.width() >= 520.0 {
+                    let mut dm_on = self.settings.danmaku.enabled;
+                    if ui_icons::toggle_chip(ui, "弹幕", &mut dm_on) {
+                        self.toggle_danmaku();
+                    }
                 }
             }
 
@@ -13506,133 +15686,172 @@ impl PlayerApp {
     }
 
     fn draw_volume_popover(&mut self, ctx: &egui::Context, id: egui::Id, anchor: Rect) {
-        let menu_w = 112.0;
-        let menu_h = 224.0;
+        let menu_w = 232.0;
+        let inner_w = menu_w - 24.0;
+        // Exact total height: top/bottom margin (16) + volume row (28)
+        let menu_h = 44.0;
         let max_x = (ctx.content_rect().right() - menu_w - 8.0).max(8.0);
+        // Right-align slightly past the volume button so the card clears the right action rail,
+        // and lift cleanly above the bottom progress bar.
         let pos = Pos2::new(
-            (anchor.center().x - menu_w * 0.5).clamp(8.0, max_x),
-            (anchor.top() - menu_h - 10.0).max(8.0),
+            (anchor.right() + 10.0 - menu_w).clamp(8.0, max_x),
+            (anchor.top() - menu_h - 22.0).max(8.0),
         );
-        let loudness_meta = self.current().and_then(|it| it.loudness);
-        let mut toggle_norm = false;
 
         egui::Area::new(id)
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .show(ctx, |ui| {
-                egui::Frame::new()
+                let frame_resp = egui::Frame::new()
                     .fill(ui_icons::POPOVER_BG)
-                    .stroke(Stroke::new(1.0, ui_icons::POPOVER_BORDER))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(egui::Margin::symmetric(8, 8))
+                    .stroke(Stroke::new(
+                        1.0,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+                    ))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(egui::Margin::symmetric(12, 8))
                     .show(ui, |ui| {
-                        ui.set_min_width(menu_w - 16.0);
-                        ui.vertical_centered(|ui| {
-                            let shown_vol =
-                                if self.muted { 0 } else { self.volume.round() as i32 };
-                            ui.label(
-                                egui::RichText::new(format!("{shown_vol}%"))
-                                    .font(FontId::proportional(12.0))
-                                    .color(Color32::from_rgba_unmultiplied(255, 255, 255, 230)),
-                            );
+                        ui.set_width(inner_w);
+                        ui.spacing_mut().item_spacing.y = 0.0;
 
-                            let (sl_rect, sl_resp) = ui.allocate_exact_size(
-                                Vec2::new(28.0, 96.0),
-                                Sense::click_and_drag(),
-                            );
-                            if sl_resp.hovered() || sl_resp.dragged() {
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                            }
-                            let top_y = sl_rect.top() + 8.0;
-                            let bot_y = sl_rect.bottom() - 8.0;
-                            if sl_resp.clicked() || sl_resp.dragged() {
-                                if let Some(p) = sl_resp.interact_pointer_pos() {
-                                    let frac = ((bot_y - p.y) / (bot_y - top_y)).clamp(0.0, 1.0);
-                                    self.set_volume((frac as f64) * 100.0);
-                                }
-                            }
-                            let frac = if self.muted {
-                                0.0
-                            } else {
-                                (self.volume / 100.0) as f32
-                            };
-                            let knob_y = bot_y - (bot_y - top_y) * frac;
-                            let cx = sl_rect.center().x;
+                        // Compact horizontal volume control [mute] [===o---] [43%]
+                        let (row1_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(inner_w, 28.0), Sense::hover());
+                        let cy = row1_rect.center().y;
 
-                            let track_bg = Rect::from_min_max(
-                                Pos2::new(cx - 2.0, top_y),
-                                Pos2::new(cx + 2.0, bot_y),
-                            );
+                        let m_rect = Rect::from_min_size(
+                            Pos2::new(row1_rect.left(), cy - 13.0),
+                            Vec2::splat(26.0),
+                        );
+                        let m_resp = ui.interact(
+                            m_rect,
+                            ui.make_persistent_id("vol_popover_mute"),
+                            Sense::click(),
+                        );
+                        if m_resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             ui.painter().rect_filled(
-                                track_bg,
-                                CornerRadius::same(2),
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 50),
-                            );
-                            let track_fg = Rect::from_min_max(
-                                Pos2::new(cx - 2.0, knob_y),
-                                Pos2::new(cx + 2.0, bot_y),
-                            );
-                            ui.painter()
-                                .rect_filled(track_fg, CornerRadius::same(2), ui_icons::ACCENT);
-                            ui.painter()
-                                .circle_filled(Pos2::new(cx, knob_y), 6.5, Color32::WHITE);
-
-                            let (m_rect, m_resp) =
-                                ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
-                            if m_resp.hovered() {
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                ui.painter().rect_filled(
-                                    m_rect,
-                                    CornerRadius::same(7),
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 22),
-                                );
-                            }
-                            ui_icons::draw_volume(
-                                ui.painter(),
-                                m_rect.center(),
-                                14.0,
-                                self.muted,
-                                Color32::WHITE,
-                            );
-                            if m_resp.on_hover_text("静音切换 (M)").clicked() {
-                                self.toggle_muted(false);
-                            }
-
-                            ui.add_space(4.0);
-                            let (sep_r, _) =
-                                ui.allocate_exact_size(Vec2::new(menu_w - 22.0, 1.0), Sense::hover());
-                            ui.painter().rect_filled(
-                                sep_r,
-                                CornerRadius::ZERO,
+                                m_rect,
+                                CornerRadius::same(7),
                                 Color32::from_rgba_unmultiplied(255, 255, 255, 22),
                             );
-                            ui.add_space(4.0);
-
-                            // Loudness normalization toggle pill
-                            let mut norm = self.settings.loudness_norm;
-                            if ui_icons::toggle_chip(ui, "音量均衡", &mut norm) {
-                                toggle_norm = true;
-                            }
-                            let norm_hint = if !self.settings.loudness_norm {
-                                "原声直出".to_owned()
-                            } else if let Some(m) = loudness_meta {
-                                let db = mpv_player::compute_loudness_gain_db(m);
-                                format!("{:.1}LUFS ({:+.1}dB)", m.lufs, db)
+                        }
+                        let is_muted = self.muted || self.volume <= 0.1;
+                        ui_icons::draw_volume(
+                            ui.painter(),
+                            m_rect.center(),
+                            14.5,
+                            is_muted,
+                            if is_muted {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 130)
                             } else {
-                                "动态均衡中".to_owned()
-                            };
-                            ui.label(
-                                egui::RichText::new(norm_hint)
-                                    .font(FontId::proportional(10.0))
-                                    .color(Color32::from_rgba_unmultiplied(255, 255, 255, 118)),
-                            );
-                        });
-                    });
-            });
+                                Color32::WHITE
+                            },
+                        );
+                        if m_resp.on_hover_text("静音切换 (M)").clicked() {
+                            self.toggle_muted(false);
+                        }
 
-        if toggle_norm {
-            self.toggle_loudness_norm();
-        }
+                        let pct_w = 38.0;
+                        let sl_rect = Rect::from_min_max(
+                            Pos2::new(m_rect.right() + 6.0, cy - 12.0),
+                            Pos2::new((row1_rect.right() - pct_w).max(m_rect.right() + 24.0), cy + 12.0),
+                        );
+                        let sl_resp = ui.interact(
+                            sl_rect,
+                            ui.make_persistent_id("vol_popover_slider"),
+                            Sense::click_and_drag(),
+                        );
+                        if sl_resp.hovered() || sl_resp.dragged() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        let left = sl_rect.left() + 6.0;
+                        let right = (sl_rect.right() - 6.0).max(left + 1.0);
+                        if sl_resp.clicked() || sl_resp.dragged() {
+                            if let Some(p) = sl_resp.interact_pointer_pos() {
+                                let frac = ((p.x - left) / (right - left)).clamp(0.0, 1.0);
+                                self.set_volume((frac as f64) * 100.0);
+                            }
+                        }
+
+                        let frac = if self.muted {
+                            0.0
+                        } else {
+                            (self.volume / 100.0) as f32
+                        };
+                        let knob_x = left + (right - left) * frac;
+                        ui.painter().rect_filled(
+                            Rect::from_min_max(Pos2::new(left, cy - 2.0), Pos2::new(right, cy + 2.0)),
+                            CornerRadius::same(2),
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 46),
+                        );
+                        if frac > 0.0 {
+                            ui.painter().rect_filled(
+                                Rect::from_min_max(
+                                    Pos2::new(left, cy - 2.0),
+                                    Pos2::new(knob_x, cy + 2.0),
+                                ),
+                                CornerRadius::same(2),
+                                ui_icons::ACCENT,
+                            );
+                        }
+                        let knob_r = if sl_resp.hovered() || sl_resp.dragged() {
+                            6.5
+                        } else {
+                            5.5
+                        };
+                        ui.painter()
+                            .circle_filled(Pos2::new(knob_x, cy), knob_r, Color32::WHITE);
+
+                        let shown_vol = if self.muted {
+                            0
+                        } else {
+                            self.volume.round() as i32
+                        };
+                        ui.painter().text(
+                            Pos2::new(row1_rect.right() - 1.0, cy),
+                            Align2::RIGHT_CENTER,
+                            format!("{shown_vol}%"),
+                            FontId::proportional(12.0),
+                            if is_muted {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 130)
+                            } else {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 225)
+                            },
+                        );
+                    });
+
+                // Support mouse wheel volume adjustment while hovering the popover
+                if ui.rect_contains_pointer(frame_resp.response.rect) {
+                    let wheel_step = ui.input(|i| {
+                        let mut line_y = 0.0f32;
+                        let mut px_y = 0.0f32;
+                        for ev in &i.events {
+                            if let egui::Event::MouseWheel { unit, delta, .. } = ev {
+                                match unit {
+                                    egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
+                                        line_y += delta.y;
+                                    }
+                                    egui::MouseWheelUnit::Point => {
+                                        px_y += delta.y;
+                                    }
+                                }
+                            }
+                        }
+                        if line_y != 0.0 {
+                            (line_y as f64) * 5.0
+                        } else if px_y != 0.0 {
+                            (px_y as f64) * 0.15
+                        } else {
+                            0.0
+                        }
+                    });
+                    if wheel_step.abs() > 0.01 {
+                        let base = if self.muted { 0.0 } else { self.volume };
+                        self.set_volume((base + wheel_step).clamp(0.0, 100.0));
+                    }
+                }
+            });
     }
 
     fn draw_danmaku_popover(&mut self, ctx: &egui::Context, id: egui::Id, anchor: Rect) {
@@ -13900,7 +16119,28 @@ impl PlayerApp {
                     Pos2::new(bg_rect.left() + pad, bg_rect.top() + pad),
                     Pos2::new(bg_rect.right() - pad, bg_rect.bottom() - pad),
                 );
-                if let Some(tex) = self.images.get(&url, 1280) {
+                let lightbox_ready = self
+                    .images
+                    .get_with_priority(
+                        &url,
+                        1280,
+                        true,
+                        image_cache::FetchPriority::Immediate,
+                    )
+                    .is_some();
+                let lightbox_tex = if lightbox_ready {
+                    self.images.get_with_priority(
+                        &url,
+                        1280,
+                        true,
+                        image_cache::FetchPriority::Immediate,
+                    )
+                } else {
+                    // Show any already-cached list resolution (including animations) immediately
+                    // while the 1280px version loads in the background.
+                    self.images.peek_any_cached(&url, true)
+                };
+                if let Some(tex) = lightbox_tex {
                     image_cache::paint_contain_image(
                         ui.painter(),
                         max_box,
@@ -14311,20 +16551,64 @@ impl eframe::App for PlayerApp {
 
         self.pump_network();
         self.poll_downloads();
+        self.poll_local_dialog();
         self.images.pump(&ctx);
         self.maybe_fetch_more();
+        self.sync_saved_tab_and_local_session();
+
+        let (has_hovered_files, dropped_paths) = ctx.input(|i| {
+            let hovered = !i.raw.hovered_files.is_empty();
+            let dropped: Vec<std::path::PathBuf> = i
+                .raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect();
+            (hovered, dropped)
+        });
+        if !dropped_paths.is_empty() {
+            self.open_local_paths(dropped_paths, local_media::LocalSortMode::NameAsc);
+        }
 
         let status = self.player.status();
         self.sync_prewarm_policy(&ctx, status);
         self.maybe_record_watch_history(status);
 
-        if !self.mode.is_grid()
-            && !self.current().is_some_and(douyin::FeedItem::is_album)
-            && status.stream_error
-            && status.load_seq == self.current_load_seq
-            && self.stream_recovery.handled_seq != self.current_load_seq
-        {
-            self.handle_stream_error(status);
+        if !self.mode.is_grid() {
+            let cur_is_album = self.current().is_some_and(douyin::FeedItem::is_album);
+            if cur_is_album {
+                if self.album_play.live_seq != 0 && status.load_seq == self.album_play.live_seq {
+                    if status.stream_error
+                        && self.stream_recovery.handled_seq != self.album_play.live_seq
+                    {
+                        self.handle_live_photo_stream_error();
+                    } else if !status.stream_error
+                        && status.eof_reached
+                        && !self.album_play.paused
+                    {
+                        if self.album_play.live_eof_retries == 0 {
+                            self.album_play.live_eof_retries = 1;
+                            self.player.seek_absolute(0.0);
+                            self.player.set_paused(false);
+                        } else if self.stream_recovery.handled_seq != self.album_play.live_seq {
+                            self.handle_live_photo_stream_error();
+                        }
+                    }
+                }
+                if !self.album_play.music_url.is_empty()
+                    && self
+                        .album_audio
+                        .as_ref()
+                        .is_some_and(mpv_player::Player::has_stream_error)
+                {
+                    self.handle_album_audio_stream_error();
+                }
+            } else if status.stream_error
+                && status.load_seq == self.current_load_seq
+                && self.stream_recovery.handled_seq != self.current_load_seq
+            {
+                self.handle_stream_error(status);
+            }
         }
 
         if !self.mode.is_grid()
@@ -14443,7 +16727,9 @@ impl eframe::App for PlayerApp {
             Pos2::new(stage_right.max(stage_left + 120.0), full_rect.bottom() - bottom_margin),
         );
 
-        if self.mode.is_grid() && !self.album_play.live_url.is_empty() {
+        if self.mode.is_grid()
+            && (!self.album_play.live_url.is_empty() || !self.album_play.live_source_url.is_empty())
+        {
             self.sync_album_live_clip();
         }
         match self.mode {
@@ -14493,7 +16779,8 @@ impl eframe::App for PlayerApp {
             | ViewMode::CollectionPlayer(_)
             | ViewMode::HistoryPlayer
             | ViewMode::MixPlayer
-            | ViewMode::DirectPlayer => {
+            | ViewMode::DirectPlayer
+            | ViewMode::LocalPlayer => {
                 let ppp = ctx.pixels_per_point();
                 let vw = (stage_rect.width() * ppp).round().max(320.0) as u32;
                 let vh = (stage_rect.height() * ppp).round().max(240.0) as u32;
@@ -14540,6 +16827,48 @@ impl eframe::App for PlayerApp {
             );
         }
 
+        if has_hovered_files {
+            egui::Area::new(ui.make_persistent_id("local_drop_overlay"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(full_rect.min)
+                .interactable(false)
+                .show(&ctx, |ui| {
+                    let p = ui.painter();
+                    p.rect_filled(full_rect, CornerRadius::ZERO, Color32::from_black_alpha(170));
+                    let card = Rect::from_center_size(
+                        full_rect.center(),
+                        Vec2::new((full_rect.width() - 64.0).clamp(240.0, 400.0), 148.0),
+                    );
+                    p.rect_filled(card, CornerRadius::same(16), Color32::from_rgb(0x18, 0x19, 0x20));
+                    p.rect_stroke(
+                        card,
+                        CornerRadius::same(16),
+                        Stroke::new(2.0, ui_icons::ACCENT),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui_icons::draw_local_folder(
+                        p,
+                        Pos2::new(card.center().x, card.top() + 48.0),
+                        34.0,
+                        ui_icons::ACCENT,
+                    );
+                    p.text(
+                        Pos2::new(card.center().x, card.top() + 92.0),
+                        Align2::CENTER_CENTER,
+                        "松开鼠标即可播放本地视频 / 文件夹",
+                        bold_font(15.0),
+                        Color32::WHITE,
+                    );
+                    p.text(
+                        Pos2::new(card.center().x, card.top() + 118.0),
+                        Align2::CENTER_CENTER,
+                        "支持单文件自动同目录连播 · 滚轮 / ↑↓ 秒切",
+                        FontId::proportional(12.0),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 165),
+                    );
+                });
+        }
+
         // Subtle outer border for borderless window when unmaximized
         if !self.fullscreen && !is_maximized {
             ui.painter().rect_stroke(
@@ -14555,6 +16884,7 @@ impl eframe::App for PlayerApp {
         if let Some(session) = self.login_modal.browser_session.take() {
             session.cancel_and_join();
         }
+        self.sync_saved_tab_and_local_session();
         self.settings_writer.flush();
         self.watch_history_writer.flush();
         self.player.destroy_gl(gl);
@@ -15305,5 +17635,49 @@ mod mix_tests {
             AuthorLocateStep::NotFoundGuest
         );
         assert!(st.locate_target_id.is_none());
+    }
+
+    #[test]
+    fn album_prefetch_indices_orders_next_two_then_previous() {
+        assert_eq!(album_prefetch_indices(0, 0), Vec::<usize>::new());
+        assert_eq!(album_prefetch_indices(1, 0), Vec::<usize>::new());
+        assert_eq!(album_prefetch_indices(2, 0), vec![1]);
+        assert_eq!(album_prefetch_indices(2, 1), vec![0]);
+        assert_eq!(album_prefetch_indices(3, 0), vec![1, 2]);
+        assert_eq!(album_prefetch_indices(5, 0), vec![1, 2, 4]);
+        assert_eq!(album_prefetch_indices(5, 2), vec![3, 4, 1]);
+        assert_eq!(album_prefetch_indices(5, 4), vec![0, 1, 3]);
+    }
+
+    #[test]
+    fn next_album_live_photo_index_picks_upcoming_live_and_yields_at_end() {
+        let mk_photo = |live: &str| douyin::AlbumPhoto {
+            url: "https://a/img.webp".into(),
+            fallback_url: "https://a/img.jpg".into(),
+            download_url: "https://a/img.jpg".into(),
+            width: 1080,
+            height: 1440,
+            live_video_url: live.into(),
+            live_backup_urls: Vec::new(),
+            live_duration_ms: if live.is_empty() { 0 } else { 2500 },
+        };
+        let album = douyin::PhotoAlbum {
+            photos: vec![
+                mk_photo("https://a/l0.mp4"),
+                mk_photo(""),
+                mk_photo("https://a/l2.mp4"),
+                mk_photo("https://a/l3.mp4"),
+            ],
+            music_url: String::new(),
+            music_title: String::new(),
+        };
+        // Skips +1 static photo to pre-warm +2 live photo.
+        assert_eq!(next_album_live_photo_index(&album, 0), Some(2));
+        // On static slide 1, pre-warms immediate next live photo 2.
+        assert_eq!(next_album_live_photo_index(&album, 1), Some(2));
+        // On live photo 2, pre-warms live photo 3.
+        assert_eq!(next_album_live_photo_index(&album, 2), Some(3));
+        // At last slide, returns None so standby pre-warms the next feed item.
+        assert_eq!(next_album_live_photo_index(&album, 3), None);
     }
 }

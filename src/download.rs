@@ -461,9 +461,15 @@ pub fn open_in_explorer(file: Option<&Path>) {
     {
         if let Some(p) = file {
             if p.exists() {
-                let _ = std::process::Command::new("explorer.exe")
-                    .arg(format!("/select,{}", p.display()))
-                    .spawn();
+                let target = normalize_windows_shell_path(p);
+                std::thread::spawn(move || {
+                    if !reveal_file_via_shell_api(&target) {
+                        use std::os::windows::process::CommandExt;
+                        let _ = std::process::Command::new("explorer.exe")
+                            .raw_arg(format!("/select,\"{}\"", target))
+                            .spawn();
+                    }
+                });
                 return;
             }
         }
@@ -474,6 +480,72 @@ pub fn open_in_explorer(file: Option<&Path>) {
     #[cfg(not(windows))]
     {
         let _ = file;
+    }
+}
+
+#[cfg(any(test, windows))]
+fn normalize_windows_shell_path(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = resolved.to_string_lossy();
+    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(s) = raw.strip_prefix(r"\\?\") {
+        s.to_owned()
+    } else {
+        raw.into_owned()
+    };
+    stripped.replace('/', "\\")
+}
+
+#[cfg(windows)]
+fn reveal_file_via_shell_api(path: &str) -> bool {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
+        fn CoUninitialize();
+    }
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ILCreateFromPathW(psz_path: *const u16) -> *mut c_void;
+        fn ILFree(pidl: *mut c_void);
+        fn SHOpenFolderAndSelectItems(
+            pidl_folder: *const c_void,
+            cidl: u32,
+            apidl: *const *const c_void,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    let wide: Vec<u16> = std::ffi::OsStr::new(path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let co_hr = CoInitializeEx(
+            ptr::null_mut(),
+            COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+        );
+        let should_uninit = co_hr == 0 || co_hr == 1;
+        let pidl = ILCreateFromPathW(wide.as_ptr());
+        let ok = if !pidl.is_null() {
+            let hr = SHOpenFolderAndSelectItems(pidl, 0, ptr::null(), 0);
+            ILFree(pidl);
+            hr >= 0
+        } else {
+            false
+        };
+        if should_uninit {
+            CoUninitialize();
+        }
+        ok
     }
 }
 
@@ -642,6 +714,14 @@ mod tests {
         assert_eq!(
             p.file_name().unwrap().to_str().unwrap(),
             "张三 - 今天天气真好#生活_7123456.mp4"
+        );
+    }
+
+    #[test]
+    fn windows_shell_path_normalizes_slashes_and_verbatim_prefix() {
+        assert_eq!(
+            normalize_windows_shell_path(Path::new(r"\\?\C:\Users\lin/Downloads/a - b, c.mp4")),
+            r"C:\Users\lin\Downloads\a - b, c.mp4"
         );
     }
 }

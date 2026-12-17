@@ -95,10 +95,6 @@ pub enum Command {
     SetVolume(f64),
     SetSpeed(f64),
     SetLoop(bool),
-    SetLoudness {
-        enabled: bool,
-        meta: Option<LoudnessMeta>,
-    },
     Shutdown,
 }
 
@@ -1046,9 +1042,6 @@ impl Player {
     pub fn set_loop(&self, enabled: bool) {
         let _ = self.commands.send(Command::SetLoop(enabled));
     }
-    pub fn set_loudness(&self, enabled: bool, meta: Option<LoudnessMeta>) {
-        let _ = self.commands.send(Command::SetLoudness { enabled, meta });
-    }
     pub fn status(&self) -> Status {
         *self.status.lock().expect("status lock")
     }
@@ -1248,6 +1241,8 @@ fn run_worker(
         let c_loop = prop("loop-file");
         let c_af = prop("af");
         let c_path = prop("path");
+        let c_playlist0_id = prop("playlist/0/id");
+        let c_idle_active = prop("idle-active");
         let c_demux_max = prop("demuxer-max-bytes");
         let c_demux_back = prop("demuxer-max-back-bytes");
         let c_demux_ahead = prop("demuxer-readahead-secs");
@@ -1303,7 +1298,10 @@ fn run_worker(
         let mut src_h = 0i64;
         let mut current_seq = 0u64;
         let mut target_url = String::new();
+        let mut expected_entry_id = 0i64;
         let mut target_entry_id = 0i64;
+        let mut last_seen_entry_id = 0i64;
+        let mut want_loop_file = true;
         let mut started_target = false;
         let mut playback_ready = false;
         let mut stream_error = false;
@@ -1358,29 +1356,33 @@ fn run_worker(
                             &mut pflag as *mut i32 as *mut c_void,
                         );
                         apply_demuxer_budget(start_paused);
+                        // Always apply loop-file, speed, and volume even when starting paused
+                        // (e.g. switching to a Live Photo while paused) so unpausing never
+                        // inherits stale loop/speed settings from a previous video.
+                        let _ = sys::mpv_set_property(
+                            handle,
+                            c_volume.as_ptr(),
+                            sys::mpv_format_MPV_FORMAT_DOUBLE,
+                            &mut volume as *mut f64 as *mut c_void,
+                        );
+                        let _ = sys::mpv_set_property(
+                            handle,
+                            c_speed.as_ptr(),
+                            sys::mpv_format_MPV_FORMAT_DOUBLE,
+                            &mut speed as *mut f64 as *mut c_void,
+                        );
+                        let _ = sys::mpv_set_property_string(
+                            handle,
+                            c_loop.as_ptr(),
+                            if loop_file { c_inf.as_ptr() } else { c_no.as_ptr() },
+                        );
                         if !start_paused {
-                            let _ = sys::mpv_set_property(
-                                handle,
-                                c_volume.as_ptr(),
-                                sys::mpv_format_MPV_FORMAT_DOUBLE,
-                                &mut volume as *mut f64 as *mut c_void,
-                            );
-                            let _ = sys::mpv_set_property(
-                                handle,
-                                c_speed.as_ptr(),
-                                sys::mpv_format_MPV_FORMAT_DOUBLE,
-                                &mut speed as *mut f64 as *mut c_void,
-                            );
-                            let _ = sys::mpv_set_property_string(
-                                handle,
-                                c_loop.as_ptr(),
-                                if loop_file { c_inf.as_ptr() } else { c_no.as_ptr() },
-                            );
                             apply_loudness(loudness_norm, loudness);
                         } else {
                             apply_loudness(false, None);
                         }
 
+                        let prev_expected_entry_id = expected_entry_id;
                         let mut args = [
                             CString::new("loadfile").unwrap().into_raw(),
                             CString::new(url.as_str()).unwrap().into_raw(),
@@ -1394,15 +1396,31 @@ fn run_worker(
                         for a in args.iter().take(3) {
                             drop(CString::from_raw(*a));
                         }
+                        let mut next_entry_id = 0i64;
+                        let id_rc = sys::mpv_get_property(
+                            handle,
+                            c_playlist0_id.as_ptr(),
+                            sys::mpv_format_MPV_FORMAT_INT64,
+                            &mut next_entry_id as *mut i64 as *mut c_void,
+                        );
 
                         src_w = 0;
                         src_h = 0;
                         current_seq = seq;
                         target_url = url;
-                        target_entry_id = 0;
+                        expected_entry_id = if id_rc >= 0
+                            && next_entry_id > 0
+                            && next_entry_id != prev_expected_entry_id
+                        {
+                            next_entry_id
+                        } else {
+                            0
+                        };
+                        target_entry_id = expected_entry_id;
+                        want_loop_file = loop_file;
                         started_target = false;
                         playback_ready = false;
-                        stream_error = false;
+                        stream_error = rc < 0;
                         is_standby = start_paused;
                         paused_for_poll = start_paused;
                         loaded_at = Instant::now();
@@ -1416,8 +1434,11 @@ fn run_worker(
                             s.dur = 0.0;
                             s.paused = start_paused;
                             s.eof_reached = false;
-                            s.stream_error = false;
+                            s.stream_error = stream_error;
                             s.load_seq = seq;
+                        }
+                        if stream_error && !is_standby {
+                            ctx.request_repaint();
                         }
                     }
                     Command::Activate {
@@ -1431,6 +1452,7 @@ fn run_worker(
                         diagnostics.lock().unwrap().mark_action("预热转为播放");
                         is_standby = false;
                         paused_for_poll = false;
+                        want_loop_file = loop_file;
                         loaded_at = Instant::now();
                         apply_demuxer_budget(false);
                         let _ = sys::mpv_set_property_string(
@@ -1463,9 +1485,21 @@ fn run_worker(
                             sys::mpv_format_MPV_FORMAT_FLAG,
                             &mut unpaused as *mut i32 as *mut c_void,
                         );
+                        let mut idle_active = 0i32;
+                        let idle_rc = sys::mpv_get_property(
+                            handle,
+                            c_idle_active.as_ptr(),
+                            sys::mpv_format_MPV_FORMAT_FLAG,
+                            &mut idle_active as *mut i32 as *mut c_void,
+                        );
+                        if !stream_error && started_target && idle_rc >= 0 && idle_active != 0 {
+                            stream_error = true;
+                        }
                         if let Ok(mut s) = status.lock() {
                             s.paused = false;
                             s.eof_reached = false;
+                            s.stream_error = stream_error;
+                            s.load_seq = current_seq;
                         }
                         ctx.request_repaint();
                     }
@@ -1482,6 +1516,7 @@ fn run_worker(
                         let _ = sys::mpv_command(handle, args.as_mut_ptr() as *mut *const i8);
                         drop(CString::from_raw(args[0]));
                         target_url.clear();
+                        expected_entry_id = 0;
                         target_entry_id = 0;
                         started_target = false;
                         playback_ready = false;
@@ -1579,14 +1614,12 @@ fn run_worker(
                         );
                     }
                     Command::SetLoop(enabled) => {
+                        want_loop_file = enabled;
                         let _ = sys::mpv_set_property_string(
                             handle,
                             c_loop.as_ptr(),
                             if enabled { c_inf.as_ptr() } else { c_no.as_ptr() },
                         );
-                    }
-                    Command::SetLoudness { enabled, meta } => {
-                        apply_loudness(enabled, meta);
                     }
                 }
             }
@@ -1638,34 +1671,53 @@ fn run_worker(
                         }
                     }
                 } else if id == sys::mpv_event_id_MPV_EVENT_START_FILE {
-                    let raw = sys::mpv_get_property_string(handle, c_path.as_ptr());
-                    let matched = if !raw.is_null() {
-                        let s = std::ffi::CStr::from_ptr(raw).to_string_lossy().into_owned();
-                        sys::mpv_free(raw as *mut c_void);
-                        s == target_url
+                    let ev_entry_id = if !(*ev).data.is_null() {
+                        (*((*ev).data as *const sys::mpv_event_start_file)).playlist_entry_id
                     } else {
-                        false
+                        0
                     };
+                    let matched = if expected_entry_id > 0 && ev_entry_id > 0 {
+                        ev_entry_id == expected_entry_id
+                    } else {
+                        let raw = sys::mpv_get_property_string(handle, c_path.as_ptr());
+                        if !raw.is_null() {
+                            let s = std::ffi::CStr::from_ptr(raw).to_string_lossy().into_owned();
+                            sys::mpv_free(raw as *mut c_void);
+                            s == target_url
+                        } else {
+                            // If a fast HTTP 403/404 already ended the file and returned mpv to
+                            // idle before this queued START_FILE was drained, `path` is NULL.
+                            !target_url.is_empty()
+                                && !started_target
+                                && ev_entry_id > last_seen_entry_id
+                        }
+                    };
+                    if ev_entry_id > last_seen_entry_id {
+                        last_seen_entry_id = ev_entry_id;
+                    }
                     if matched {
                         started_target = true;
                         playback_ready = false;
                         stream_error = false;
-                        target_entry_id = if !(*ev).data.is_null() {
-                            (*((*ev).data as *const sys::mpv_event_start_file)).playlist_entry_id
-                        } else {
-                            0
-                        };
+                        target_entry_id = ev_entry_id;
                         src_w = 0;
                         src_h = 0;
                     }
                 } else if id == sys::mpv_event_id_MPV_EVENT_END_FILE {
-                    if started_target && !stream_error && !(*ev).data.is_null() {
+                    if !stream_error && !(*ev).data.is_null() {
                         let ef = &*((*ev).data as *const sys::mpv_event_end_file);
-                        let same_entry =
-                            target_entry_id == 0 || ef.playlist_entry_id == target_entry_id;
-                        if same_entry
-                            && ef.reason == sys::mpv_end_file_reason_MPV_END_FILE_REASON_ERROR
-                        {
+                        let same_entry = if expected_entry_id > 0 && ef.playlist_entry_id > 0 {
+                            ef.playlist_entry_id == expected_entry_id
+                        } else {
+                            started_target
+                                && (target_entry_id == 0 || ef.playlist_entry_id == target_entry_id)
+                        };
+                        let unexpected_end = ef.reason
+                            == sys::mpv_end_file_reason_MPV_END_FILE_REASON_ERROR
+                            || (want_loop_file
+                                && !is_standby
+                                && ef.reason == sys::mpv_end_file_reason_MPV_END_FILE_REASON_EOF);
+                        if same_entry && unexpected_end {
                             stream_error = true;
                             if let Ok(mut s) = status.lock() {
                                 s.stream_error = true;
@@ -1827,11 +1879,14 @@ fn is_recoverable_stream_error(level: &str, prefix: &str, text: &str) -> bool {
     }
     let is_http_layer = pref.contains("curl") || pref.contains("ffmpeg") || pref.contains("http");
     is_http_layer
-        && (lower.contains("http error 403")
+        && (lower.contains("http error 401")
+            || lower.contains("http error 403")
             || lower.contains("http error 404")
             || lower.contains("http error 410")
+            || lower.contains("server returned 401")
             || lower.contains("server returned 403")
-            || lower.contains("server returned 404"))
+            || lower.contains("server returned 404")
+            || lower.contains("server returned 410"))
 }
 
 #[cfg(any(test, target_os = "windows"))]
@@ -1849,8 +1904,10 @@ mod tests {
 
     #[test]
     fn recoverable_stream_error_matches_404_and_partial_file() {
+        assert!(is_recoverable_stream_error("error", "curl", "HTTP error 401"));
         assert!(is_recoverable_stream_error("error", "curl", "HTTP error 404"));
         assert!(is_recoverable_stream_error("error", "curl", "HTTP error 403"));
+        assert!(is_recoverable_stream_error("error", "curl", "HTTP error 410"));
         assert!(is_recoverable_stream_error(
             "error",
             "ffmpeg/demuxer",
@@ -1861,8 +1918,76 @@ mod tests {
             "ffmpeg/http",
             "Server returned 404 Not Found"
         ));
+        assert!(is_recoverable_stream_error(
+            "error",
+            "ffmpeg/http",
+            "Server returned 410 Gone"
+        ));
         assert!(!is_recoverable_stream_error("warn", "curl", "HTTP error 404"));
         assert!(!is_recoverable_stream_error("error", "vo/gpu", "shader compile warning"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn fast_http_403_sets_stream_error_in_standby_and_active_modes() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                        let mut buf = [0u8; 512];
+                        let _ = stream.read(&mut buf);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut player = super::Player::spawn_audio_only(eframe::egui::Context::default());
+        let url1 = format!("http://{addr}/expired_standby.mp4");
+        let seq1 = player.prewarm("live_standby", &url1);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline && !player.has_stream_error() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let st1 = player.status();
+        assert!(
+            st1.stream_error && st1.load_seq == seq1,
+            "standby prewarm should report stream_error on fast HTTP 403, got {st1:?}"
+        );
+
+        let url2 = format!("http://{addr}/expired_active.mp4");
+        let seq2 = player.load_playing("live_active", &url2, true, 50.0, 1.0, true, false, None);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline && !player.has_stream_error() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let st2 = player.status();
+        assert!(
+            st2.stream_error && st2.load_seq == seq2,
+            "active playback should report stream_error on fast HTTP 403, got {st2:?}"
+        );
+
+        player.destroy_gl(None);
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
     }
 
     #[test]
