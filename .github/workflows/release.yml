@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v0.1.8)'
+        description: 'Release tag name (e.g. v0.1.10)'
         required: true
-        default: 'v0.1.8'
+        default: 'v0.1.10'
 
 permissions:
   contents: write
@@ -36,7 +36,7 @@ jobs:
           } else {
             $tag = "${{ github.ref_name }}".Trim()
           }
-          if (-not $tag) { $tag = "v0.1.8" }
+          if (-not $tag) { $tag = "v0.1.10" }
           Write-Output "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Host "Release tag: $tag"
 
@@ -173,10 +173,12 @@ jobs:
             '- **便携版**：下载 `simpleDouyin-' + $tag + '-windows-x86_64.zip`，解压后直接双击 `simpleDouyin.exe` 运行（已内置 `libmpv-2.dll` 与 ANGLE D3D11 运行库，无黑框启动）。',
             "",
             "### 本版本更新",
-            "- **浏览器扫码登录加固**：修复 Edge 被重启或扫码窗口被提前关闭时可能卡住、丢失 Cookie 的问题",
-            "- **评论区与合集抽屉渲染优化**：列表按视口裁剪，长评论 / 长合集滚动时不再整表重排，播放时帧率更稳",
-            "- **表情富文本排版优化**：评论与弹幕的图文混排改用字宽缓存测算，去掉每帧逐字测量",
-            "- **图片缓存提速**：缓存查询改为借用 key 免分配，LRU 淘汰由线性扫描改为 O(1)",
+            "- **本地视频刷片模式**：支持拖拽文件/文件夹、原生文件/文件夹选择框（`Ctrl+O`）、命令行传参直开以及一键打开「下载目录」；单文件自动扫描同目录，支持滚轮 / `↑↓` 秒切（复用双 `libmpv` 预热与滑屏动画）、名称/最新/大小排序、本地列表侧栏、纯音频模式与 Windows Shell API 精准文件定位",
+            "- **记住上次退出 Tab 与本地会话**：自动持久化上次退出时的页面（本地视频 / 推荐 / 关注 / 喜欢 / 收藏 / 观看历史）以及本地播放目录、排序方式与当前文件，下次启动无缝恢复",
+            "- **多账号切换与远程 Token 登录**：支持本地保存多组只读账号会话一键切换，并新增远程 Cookie/Token 链接登录与刷新",
+            "- **双标签观看历史**：左侧停靠栏新增「观看历史」，支持本地持久化记录与登录态云端只读历史",
+            "- **TA 的作品侧边抽屉**：观看视频时点击右侧作者头像可直接展开 TA 的作品侧栏，自动定位当前作品并连续播放",
+            "- **性能与稳定性优化**：启用 HTTP gzip、延迟游客 `ttwid` 注册、优化图片渐进解码与优先级队列、独立音频实例播放图集配乐，并修复文件定位含空格/逗号时误跳「文档」目录的问题",
             "",
             "### 主要特性",
             "- 原生 GPU 零回传硬解 + 纯内存不写盘双引擎（按 `F8` 查看实时渲染器、硬解状态与丢帧增量）+ 双 mpv 纯内存预热（`cache-on-disk=no`）",
